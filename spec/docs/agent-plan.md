@@ -8,7 +8,7 @@ It covers branch `zee/agent-interface` only, with no new engineering features th
 **Decided with the user**
 - Agents connect to **one MCP server that is part of zee**, through Zed's current agent panel. MCP is the open standard that Codex, Claude and Zed's agent already use to call tools. The server runs inside the zee app, so there is nothing to install or host, and it passes each request on to SolidCraft, Kelvin or a simulator.
 - Each workbench has a **short skill**: a text file, read through the same server, that tells the agent how to work with that tool.
-- Agents edit freely, but **ask before saving, exporting or running programs**, and before changing requirements.
+- Agents edit freely, but **ask before saving, exporting or running programs**, and before changing requirements. Saves and exports can be allowed **always**, or **always for a file type**.
 - Changes appear live, and one undo reverses a whole request. **Later, noted in the spec:** accepting previews before changes are made, and undoing only certain steps of a request.
 - Designs can be open **without a tab**. **By default, two background jobs** run at once and the rest wait in a queue shared by all agents. The limit is a setting, with a warning that raising it can slow the Mac.
 - **`advance`** runs a simulation for N simulated seconds, or **5 seconds** if no number is given.
@@ -49,8 +49,8 @@ Codex / Claude / Zed Agent ── MCP ──> zee's MCP server ──> EngineSes
 | `run_commands` | Runs one or more commands on a design | By class |
 | `check` | The engine's checks and measurements | No |
 | `picture` | An image of the design | No |
-| `undo` | Reverses the agent's last request | No |
-| `save`, `export` | Write files | **Yes** |
+| `undo` | Reverses the agent's last request | If later work would go too, or by the file's label |
+| `save`, `export` | Write files | **Yes**, until always allowed |
 | `start_job`, `job` | Start, read or stop background work, including `advance` | By class |
 | `notes` | Reads and writes project notes | For requirements |
 
@@ -58,7 +58,7 @@ Codex / Claude / Zed Agent ── MCP ──> zee's MCP server ──> EngineSes
 
 **Asking:** the question appears in the agent's conversation through `AcpThread::request_tool_call_authorization`. For clients outside the panel, zee shows it in its window.
 
-**Undo:** `EngineSession` records who made each undo step. `undo` steps back over the agent's request only if nothing newer sits on top. Otherwise it says whose change is in the way and changes nothing. In the panel, a request is one user message. For outside clients, it is one `run_commands` call.
+**Undo:** `EngineSession` records who made each undo step. `undo` steps back over the agent's request freely if nothing newer sits on top. Otherwise it asks first and names the changes that would go too. A file can be labelled **Ask Before Undoing** or **Never Undo**; only a person can change a label. In the panel, a request is one user message. For outside clients, it is one `run_commands` call.
 
 **Project notes:** one Markdown file beside the `.zee` file, with goals, requirements (`R-1`), decisions (`D-1`) and things not to change.
 
@@ -78,7 +78,7 @@ In `spec/docs/requirements.xml`:
 Small experiments, kept as tests where useful:
 1. Codex in zee sees a server with one harmless tool (one short prompt).
 2. Zee can show its own permission question in a Codex conversation.
-3. One undo reverses a request of several commands in SolidCraft, Kelvin and one simulator. If the user has edited since, it changes nothing and says why, so the user's work is never undone by the agent.
+3. One undo reverses a request of several commands in SolidCraft, Kelvin and one simulator. If the user has edited since, zee notices before anything is undone, so that it can ask.
 
 *Done when:* all three work. If one fails, I come back with options before building on it.
 
@@ -89,6 +89,7 @@ Small experiments, kept as tests where useful:
 - Headless opening: move the engine selection and trust check out of `Design::connect` (`engineering_workbench/src/design.rs`) so tabs and the server share them. Restricted projects stay blocked.
 - **Unsaved headless work counts when zee quits**, just like an open tab.
 - Jobs with the shared queue, a list to open or stop them, and the limit on the **Engineering** settings page (default 2, with its warning).
+- Permission answers for saves and exports (once, always for this file type, always), listed in the settings, and the undo labels in a file's right-click menu.
 - Skills for both workbenches, based on the engines' own guidance, and the activity log.
 - **Dummy tool test:** a tiny tool is added from its folder alone.
 
