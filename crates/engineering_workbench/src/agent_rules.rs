@@ -1,0 +1,91 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
+
+use fs::Fs;
+use gpui::App;
+use settings::{
+    AllowedSaves, RegisterSetting, Settings, SettingsContent, UndoLabelContent,
+    update_settings_file,
+};
+
+pub use settings::UndoLabelContent as UndoLabel;
+
+/// What a person lets agents do. Read it with `get_global` only: the settings of
+/// a project come with its files, so they must not give permissions.
+#[derive(Clone, Debug, Default, RegisterSetting)]
+pub struct AgentRules {
+    allowed_saves: Vec<AllowedSaves>,
+    undo_labels: BTreeMap<String, UndoLabelContent>,
+}
+
+impl Settings for AgentRules {
+    fn from_settings(content: &SettingsContent) -> Self {
+        let content = content.engineering_agents.clone().unwrap_or_default();
+        Self {
+            allowed_saves: content.allowed_saves.unwrap_or_default(),
+            undo_labels: content.undo_labels.unwrap_or_default(),
+        }
+    }
+}
+
+impl AgentRules {
+    /// Whether an agent can save and export files of these types in a project
+    /// without asking.
+    pub fn allows_saves(&self, project: &Path, file_types: &BTreeSet<String>) -> bool {
+        let is_allowed = |file_type: &String| {
+            self.allowed_saves.iter().any(|allowed| {
+                let allowed_type = allowed.file_type.as_ref();
+                Path::new(&allowed.project) == project
+                    && allowed_type.is_none_or(|allowed| allowed.eq_ignore_ascii_case(file_type))
+            })
+        };
+        !file_types.is_empty() && file_types.iter().all(is_allowed)
+    }
+
+    pub fn undo_label(&self, file: &Path) -> Option<UndoLabel> {
+        self.undo_labels.get(&*file.to_string_lossy()).copied()
+    }
+}
+
+/// Remembers that agents save and export without asking: files of some types, or
+/// all of them.
+pub fn allow_saves(
+    project: &Path,
+    file_types: Option<BTreeSet<String>>,
+    fs: Arc<dyn Fs>,
+    cx: &App,
+) {
+    let project = project.to_string_lossy().into_owned();
+    update_settings_file(fs, cx, move |content, _| {
+        let content = content.engineering_agents.get_or_insert_default();
+        let allowed = content.allowed_saves.get_or_insert_default();
+        let file_types = match file_types {
+            Some(file_types) => file_types.into_iter().map(Some).collect(),
+            None => vec![None],
+        };
+        for file_type in file_types {
+            let saves = AllowedSaves {
+                project: project.clone(),
+                file_type,
+            };
+            if !allowed.contains(&saves) {
+                allowed.push(saves);
+            }
+        }
+    });
+}
+
+pub fn set_undo_label(file: &Path, label: Option<UndoLabel>, fs: Arc<dyn Fs>, cx: &App) {
+    let file = file.to_string_lossy().into_owned();
+    update_settings_file(fs, cx, move |content, _| {
+        let content = content.engineering_agents.get_or_insert_default();
+        let labels = content.undo_labels.get_or_insert_default();
+        match label {
+            Some(label) => labels.insert(file, label),
+            None => labels.remove(&file),
+        };
+    });
+}

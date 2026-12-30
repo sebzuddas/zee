@@ -1299,6 +1299,9 @@ impl ProjectPanel {
 
             let has_pasteable_content = self.has_pasteable_content(cx);
             let mut open_with = workbenches_for_entry(entry, worktree, cx);
+            let is_design = open_with
+                .iter()
+                .any(|kind| *kind != WorkbenchKind::Programming);
             open_with.retain(|kind| *kind != self.workbench);
             let project_path = ProjectPath {
                 worktree_id,
@@ -1310,6 +1313,7 @@ impl ProjectPanel {
             } else {
                 self.combinations(&project_path, cx)
             };
+            let design_file = worktree.absolutize(&entry.path);
             let project = self.project.clone();
             let design_path = project_path.clone();
             let this = cx.weak_entity();
@@ -1333,7 +1337,12 @@ impl ProjectPanel {
                 } else {
                     menu
                 };
-                let menu = if has_own_entries || has_designs {
+                let menu = if is_design && is_local {
+                    designs::add_undo_menu(menu, design_file, cx)
+                } else {
+                    menu
+                };
+                let menu = if has_own_entries || has_designs || is_design {
                     menu.separator()
                 } else {
                     menu

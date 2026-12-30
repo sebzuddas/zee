@@ -110,9 +110,13 @@ impl<C: WorkbenchCanvas> SerializableItem for WorkbenchView<C> {
         &mut self,
         workspace: &mut Workspace,
         item_id: ItemId,
-        _closing: bool,
+        closing: bool,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
+        // Only the path is stored, so the person has to decide about changes.
+        if closing && self.design().read(cx).is_dirty(cx) {
+            return None;
+        }
         let workspace_id = workspace.database_id()?;
         let db = DesignViewDb::global(cx);
         let path = self.design().read(cx).abs_path().clone();

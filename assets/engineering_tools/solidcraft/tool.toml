@@ -1,5 +1,5 @@
 # How agents work with this tool. A command follows the entry with its exact
-# name. Otherwise it follows the first of refused, outside, write, read, and
+# name. Otherwise it follows the first of refused, outside, export, write, read, and
 # edit with a pattern that matches. A command without any entry asks.
 title = "Mechanical CAD"
 engine = "SolidCraft"
@@ -25,8 +25,9 @@ edit = [
   "document.metadata.remove", "file.insert_step", "file.insert_mesh", "file.insert_gerber", "pulley.*",
   "shaft_spline.*",
 ]
+export = ["*.export*"]
 write = [
-  "*.export*", "*.save*", "file.*", "drawing.print", "drawing.open_file", "library.*",
+  "*.save*", "file.*", "drawing.print", "drawing.open_file", "library.*",
   "markup.*", "component.extract", "component.split_all", "component.replace_with_link",
   "assembly.propagate", "drawing.template.import",
 ]

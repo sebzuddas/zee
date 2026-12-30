@@ -735,6 +735,8 @@ fn main() {
         study_workbench::init(cx);
         circuit_workbench::init(cx);
         engineering_agent::init(cx);
+        #[cfg(target_os = "macos")]
+        engineering_workbench::ask_before_quitting(|cx| cx.dispatch_action(&zed_actions::Quit), cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);
 

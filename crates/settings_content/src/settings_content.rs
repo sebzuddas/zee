@@ -408,6 +408,9 @@ pub struct SettingsContent {
     /// The settings for the image viewer.
     pub image_viewer: Option<ImageViewerSettingsContent>,
 
+    /// What agents may do with engineering designs.
+    pub engineering_agents: Option<EngineeringAgentsSettingsContent>,
+
     /// The settings for Mechanical CAD.
     pub mechanical_cad: Option<MechanicalCadSettingsContent>,
 
@@ -580,7 +583,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
-        global_lsp_settings, image_viewer, markdown_preview, mechanical_cad, repl, helix_mode, hide_mouse,
+        global_lsp_settings, image_viewer, markdown_preview, engineering_agents, mechanical_cad, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
         node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
         title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
@@ -1563,6 +1566,54 @@ pub struct ImageViewerSettingsContent {
     ///
     /// Default: "binary"
     pub unit: Option<ImageFileSizeUnit>,
+}
+
+/// What agents may do with engineering designs.
+#[with_fallible_options]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
+pub struct EngineeringAgentsSettingsContent {
+    /// Files that agents save and export without asking. Zee adds to this list
+    /// when you answer Always. Only your own settings count, not those of a
+    /// project.
+    ///
+    /// Default: []
+    pub allowed_saves: Option<Vec<AllowedSaves>>,
+    /// Whether agents can undo in a file, by its path. Without a label, an agent
+    /// undoes its own work, and asks if that would undo later work too.
+    ///
+    /// Default: {}
+    pub undo_labels: Option<BTreeMap<String, UndoLabelContent>>,
+}
+
+/// The files of a project that agents save and export without asking.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq, Eq)]
+pub struct AllowedSaves {
+    /// The folder of the project.
+    pub project: String,
+    /// The extension of the files, such as "sc". Every type if it is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_type: Option<String>,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UndoLabelContent {
+    /// Agents ask before every undo.
+    AskBeforeUndoing,
+    /// Agents cannot undo.
+    NeverUndo,
 }
 
 /// The settings for Mechanical CAD.

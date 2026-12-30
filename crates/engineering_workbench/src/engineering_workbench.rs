@@ -2,7 +2,9 @@
 //! engine session, the tab around the canvas, and the controls that work the
 //! same for every engine. Nothing here names an engine or a discipline.
 
+mod agent_rules;
 mod apply;
+mod background;
 mod bill_of_materials;
 pub mod camera;
 mod chart;
@@ -17,6 +19,8 @@ mod materials;
 pub mod native_canvas;
 mod persistence;
 mod project_bill;
+#[cfg(target_os = "macos")]
+mod quit;
 mod scope;
 mod search_picker;
 mod side_panel;
@@ -40,7 +44,9 @@ use workspace::{
     register_serializable_item, register_workbench,
 };
 
+pub use agent_rules::{AgentRules, UndoLabel, allow_saves, set_undo_label};
 pub use apply::{Applied, applied_line};
+pub use background::{BackgroundDesigns, open_in_background, register_discipline, show};
 pub use bill_of_materials::{BILL_FOLDER, BillLine, BillOfMaterials, render_bill};
 pub use chart::{
     Axis, Chart, ChartCursor, ChartEvent, ChartHandle, ChartHold, ChartLine, ChartMark, Shape,
@@ -54,6 +60,8 @@ pub use materials::{
     MaterialLibrary, Materials, NewMaterial, OpenMaterialLibrary, open_material_library,
 };
 pub use project_bill::{BillSource, BuiltDesign, ProjectBill, open_project_bill};
+#[cfg(target_os = "macos")]
+pub use quit::ask_before_quitting;
 pub use scope::{Plot, Scope, render_scopes};
 pub use search_picker::{SearchChoice, SearchPicker, search_picker};
 pub use side_panel::PanelButton;
@@ -69,6 +77,7 @@ pub use workbench_view::{
 /// Adds what does not belong to one workbench.
 pub fn init(cx: &mut App) {
     materials::init(cx);
+    background::init(cx);
 }
 
 /// Creates the files of a new design at a path without an extension, and
@@ -79,6 +88,7 @@ pub type CreateDesign = fn(PathBuf, BackgroundExecutor) -> BoxFuture<'static, Re
 pub fn register<C: WorkbenchCanvas, A: Action + Default>(create: CreateDesign, cx: &mut App) {
     register_serializable_item::<WorkbenchView<C>>(cx);
     side_panel::SidePanel::register::<C>(cx);
+    register_discipline(C::DISCIPLINE, cx);
     register_workbench(
         C::DISCIPLINE.kind,
         Workbench {

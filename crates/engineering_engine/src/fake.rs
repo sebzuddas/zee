@@ -10,8 +10,8 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 use crate::{
-    CommandDefinition, Connection, DesignState, EngineAdapter, OpenedProject, Recovery, SaveMode,
-    SaveOutcome,
+    CommandDefinition, Connection, DesignDocument, DesignState, EngineAdapter, OpenedProject,
+    Recovery, SaveMode, SaveOutcome,
 };
 
 /// An engine inside the test process. Its one command, `edit`, raises the
@@ -95,8 +95,16 @@ impl EngineAdapter for FakeEngine {
     fn state<'a>(&'a self, connection: &'a Connection) -> BoxFuture<'a, Result<DesignState>> {
         async move {
             let state = self.run(connection, "state", json!({})).await?;
+            let revision = state["revision"].as_u64().context("no revision")?;
             Ok(DesignState {
-                revision: state["revision"].as_u64().context("no revision")?,
+                revision,
+                documents: vec![DesignDocument {
+                    path: "design.sc".into(),
+                    kind: "design".into(),
+                    item_count: 0,
+                    is_modified: revision > 0,
+                    pages: Vec::new(),
+                }],
                 ..DesignState::default()
             })
         }
@@ -116,8 +124,16 @@ impl EngineAdapter for FakeEngine {
         .boxed()
     }
 
-    fn save<'a>(&'a self, _: &'a Connection, _: SaveMode) -> BoxFuture<'a, Result<SaveOutcome>> {
-        futures::future::ready(Ok(SaveOutcome::default())).boxed()
+    fn save<'a>(
+        &'a self,
+        connection: &'a Connection,
+        _: SaveMode,
+    ) -> BoxFuture<'a, Result<SaveOutcome>> {
+        async move {
+            self.run(connection, "reopen", json!({})).await?;
+            Ok(SaveOutcome::default())
+        }
+        .boxed()
     }
 
     fn recover<'a>(&'a self, _: &'a Connection, _: Recovery) -> BoxFuture<'a, Result<()>> {

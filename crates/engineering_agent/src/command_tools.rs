@@ -1,19 +1,25 @@
-use std::path::{Component, Path};
+use std::{
+    collections::BTreeSet,
+    path::{Component, Path},
+    sync::Arc,
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use context_server::listener::{Caller, McpServerTool, ToolResponse};
 use context_server::types::{ToolAnnotations, ToolResponseContent};
 use engineering_engine::{Author, CommandDefinition, EngineSession};
+use engineering_workbench::{AgentRules, UndoLabel};
 use gpui::{App, AsyncApp, Entity, WeakEntity};
 use project::Project;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use settings::Settings as _;
 
 use crate::{
-    AgentServer, Conversation,
+    AgentServer, Conversation, Saves,
     tool_folder::{Permission, ToolFolder},
-    tools::{conversation, find_design},
+    tools::{conversation, find_design, worktree_folder},
 };
 
 const FOUND_COMMANDS: usize = 10;
@@ -276,7 +282,7 @@ struct CommandReply {
 }
 
 /// Whether a text in the arguments names a file that is not in the project.
-fn leaves_project(value: &Value, folders: &[std::sync::Arc<Path>]) -> bool {
+fn leaves_project(value: &Value, folders: &[Arc<Path>]) -> bool {
     match value {
         Value::String(text) => {
             let path = Path::new(text);
@@ -293,13 +299,32 @@ fn leaves_project(value: &Value, folders: &[std::sync::Arc<Path>]) -> bool {
     }
 }
 
+struct Question {
+    text: String,
+    /// The type of the file that is written, if the person can allow it for good.
+    file_type: Option<String>,
+}
+
+/// The type of the one file that an export writes, if its place is an ordinary
+/// one in the project.
+fn exported_type(arguments: &Value, folders: &[Arc<Path>]) -> Option<String> {
+    let path = Path::new(arguments["path"].as_str()?);
+    let is_hidden = path.components().any(|component| {
+        matches!(component, Component::Normal(name) if name.to_string_lossy().starts_with('.'))
+    });
+    if is_hidden || leaves_project(arguments, folders) {
+        return None;
+    }
+    Some(path.extension()?.to_string_lossy().to_lowercase())
+}
+
 /// What the person has to allow, or why agents cannot do this at all.
 fn questions(
     commands: &[CommandInput],
     tool: &ToolFolder,
     session: &EngineSession,
-    folders: &[std::sync::Arc<Path>],
-) -> Result<Vec<String>> {
+    folders: &[Arc<Path>],
+) -> Result<Vec<Question>> {
     let mut questions = Vec::new();
     for CommandInput { command, arguments } in commands {
         let mut definitions = session.commands().iter();
@@ -309,6 +334,7 @@ fn questions(
         }
         let is_read_only = definition.is_some_and(|definition| definition.read_only);
         let arguments = Value::Object(arguments.clone());
+        let mut file_type = None;
         let reason = match tool.permission(command, is_read_only) {
             Some(Permission::Refused) => bail!(
                 "Agents cannot run {command}. Use the tools of Zee to save, to undo, and to run \
@@ -318,11 +344,21 @@ fn questions(
                 "uses a file outside the project"
             }
             Some(Permission::Read | Permission::Edit) => continue,
+            Some(Permission::Export) if leaves_project(&arguments, folders) => {
+                "writes a file outside the project"
+            }
+            Some(Permission::Export) => {
+                file_type = exported_type(&arguments, folders);
+                "writes a file"
+            }
             Some(Permission::Write) => "writes files",
             Some(Permission::Outside) => "can go online or run a program",
             None => "is not known to be safe",
         };
-        questions.push(format!("{command} ({reason})"));
+        questions.push(Question {
+            text: format!("{command} ({reason})"),
+            file_type,
+        });
     }
     Ok(questions)
 }
@@ -380,9 +416,17 @@ impl McpServerTool for RunCommands {
             let details = commands.iter().map(|CommandInput { command, arguments }| {
                 json!({ "command": command, "arguments": arguments })
             });
-            let question = format!("Run {} on {design}", questions.join(", "));
+            let texts: Vec<_> = questions.iter().map(|it| it.text.as_str()).collect();
+            let question = format!("Run {} on {design}", texts.join(", "));
+            let file_types = questions.iter().map(|question| question.file_type.clone());
+            let file_types: Option<BTreeSet<_>> = file_types.collect();
+            let folder = cx.update(|cx| worktree_folder(&project, session.read(cx).project(), cx));
+            let saves = folder.zip(file_types).map(|(project, file_types)| Saves {
+                project,
+                file_types,
+            });
             conversation
-                .ask(question, Some(details.collect()), cx)
+                .ask(question, Some(details.collect()), saves, cx)
                 .await?;
         }
 
@@ -549,11 +593,31 @@ impl McpServerTool for Undo {
         let conversation = conversation(&self.0, &caller, cx)?;
         let project = conversation.project()?;
         let session = cx.update(|cx| find_design(&project, &design, cx))?;
+        let label = session.read_with(cx, |session, cx| {
+            let folder = session.project().parent().unwrap_or(session.project());
+            let documents = session.state().documents.iter();
+            let files = documents.map(|document| folder.join(document.path.as_ref()));
+            let rules = AgentRules::get_global(cx);
+            files
+                .chain([session.project().to_path_buf()])
+                .filter_map(|file| rules.undo_label(&file))
+                .max()
+        });
+        if label == Some(UndoLabel::NeverUndo) {
+            bail!(
+                "The person labelled this file Never Undo, so only they can undo. Tell them what \
+                 to undo, or make a new change that puts it right."
+            );
+        }
         let current = conversation.request(cx)?;
         let request = session.read_with(cx, |session, _| {
             session.last_request_of(&current.conversation).cloned()
         });
         let request = request.context("You have changed nothing here that can be undone.")?;
+        if label == Some(UndoLabel::AskBeforeUndoing) {
+            let question = format!("Undo what the agent did in {design}");
+            conversation.ask(question, None, None, cx).await?;
+        }
         let mut allowed = Vec::new();
         loop {
             let undone = session.update(cx, |session, cx| {
@@ -571,7 +635,7 @@ impl McpServerTool for Undo {
                 undone.steps,
                 names_of(&undone.others)
             );
-            conversation.ask(question, None, cx).await?;
+            conversation.ask(question, None, None, cx).await?;
             allowed = undone.others;
         }
     }
@@ -598,8 +662,6 @@ impl Conversation {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
 
     #[test]

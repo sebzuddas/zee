@@ -21,6 +21,7 @@ assets.workspace = true
 collections.workspace = true
 context_server.workspace = true
 engineering_engine.workspace = true
+engineering_workbench.workspace = true
 extension.workspace = true
 gpui.workspace = true
 log.workspace = true
@@ -29,6 +30,7 @@ project.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+settings.workspace = true
 toml.workspace = true
 util.workspace = true
 uuid.workspace = true
@@ -36,8 +38,11 @@ uuid.workspace = true
 [dev-dependencies]
 acp_thread = { workspace = true, features = ["test-support"] }
 engineering_engine = { workspace = true, features = ["test-support"] }
+fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
+paths.workspace = true
 project = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
 smol.workspace = true
 tempfile.workspace = true
+workspace = { workspace = true, features = ["test-support"] }

@@ -117,6 +117,10 @@ impl Design {
         this
     }
 
+    pub fn kind(&self) -> WorkbenchKind {
+        self.discipline.kind
+    }
+
     pub fn abs_path(&self) -> &Arc<Path> {
         &self.abs_path
     }

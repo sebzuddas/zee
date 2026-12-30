@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use db::kvp::KeyValueStore;
-use engineering_workbench::{BillSource, BuiltDesign, open_project_bill};
+use engineering_workbench::{
+    AgentRules, BillSource, BuiltDesign, UndoLabel, open_project_bill, set_undo_label,
+};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TomlError, value};
 use ui::Disclosure;
 
@@ -341,6 +343,26 @@ fn design_workbench(file: &RelPath, cx: &App) -> Option<WorkbenchKind> {
     kinds
         .into_iter()
         .find(|kind| *kind != WorkbenchKind::Programming)
+}
+
+/// Lets a person label a file, so that agents ask before they undo in it or
+/// cannot undo at all.
+pub(super) fn add_undo_menu(menu: ContextMenu, file: PathBuf, cx: &App) -> ContextMenu {
+    let current = AgentRules::get_global(cx).undo_label(&file);
+    menu.submenu("Undo by Agents", move |mut menu, _, _| {
+        for (title, label) in [
+            ("Allow", None),
+            ("Ask Before Undoing", Some(UndoLabel::AskBeforeUndoing)),
+            ("Never Undo", Some(UndoLabel::NeverUndo)),
+        ] {
+            let file = file.clone();
+            let is_current = label == current;
+            menu = menu.toggleable_entry(title, is_current, IconPosition::Start, None, {
+                move |_, cx| set_undo_label(&file, label, <dyn fs::Fs>::global(cx), cx)
+            });
+        }
+        menu
+    })
 }
 
 impl ProjectPanel {

@@ -140,7 +140,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, AtomicUsize},
+        atomic::{self, AtomicBool, AtomicUsize},
     },
     time::Duration,
 };
@@ -1306,6 +1306,18 @@ pub fn combine_files(
     file_combiners(dropped, target, cx)
         .into_iter()
         .any(|combine| (combine.offer)(project, dropped, target, window, cx))
+}
+
+type PrepareToClose = fn(&mut Workspace, &mut Window, &mut Context<Workspace>) -> Task<Result<()>>;
+
+struct BeforeClosing(PrepareToClose);
+
+impl Global for BeforeClosing {}
+
+/// Runs before a workspace asks about unsaved items, so that work without a tab
+/// can get one.
+pub fn before_closing(prepare: PrepareToClose, cx: &mut App) {
+    cx.set_global(BeforeClosing(prepare));
 }
 
 #[derive(Default)]
@@ -4061,6 +4073,14 @@ impl Workspace {
                         Ok::<_, anyhow::Error>(())
                     });
                 }
+            }
+
+            let prepared = this.update_in(cx, |this, window, cx| {
+                let prepare = cx.try_global::<BeforeClosing>()?.0;
+                Some(prepare(this, window, cx))
+            })?;
+            if let Some(prepared) = prepared {
+                prepared.await?;
             }
 
             // Hot-exit silently writes dirty buffers to the DB; only allow it
@@ -13165,6 +13185,13 @@ pub fn reload(cx: &mut App) {
     .detach_and_log_err(cx);
 }
 
+static IS_READY_TO_QUIT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the person has decided about everything that is unsaved.
+pub fn is_ready_to_quit() -> bool {
+    IS_READY_TO_QUIT.load(atomic::Ordering::Acquire)
+}
+
 pub async fn prepare_windows_to_quit(
     workspace_windows: &[WindowHandle<MultiWorkspace>],
     cx: &mut AsyncApp,
@@ -13206,6 +13233,7 @@ pub async fn prepare_windows_to_quit(
     // session_id/window_id are up-to-date in the database.
     flush_windows_serialization(workspace_windows, cx).await;
 
+    IS_READY_TO_QUIT.store(true, atomic::Ordering::Release);
     true
 }
 

@@ -5,7 +5,11 @@ mod command_tools;
 mod tool_folder;
 mod tools;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use acp_thread::{AcpThread, AuthorizationKind, PermissionOptions, RequestPermissionOutcome};
 use agent_client_protocol::v2::schema as acp;
@@ -20,6 +24,7 @@ use context_server::{
         ServerCapabilities, ToolsCapabilities, requests::Initialize,
     },
 };
+use engineering_workbench::{AgentRules, allow_saves};
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, Global, Subscription, Task, WeakEntity,
 };
@@ -31,12 +36,16 @@ use project::{
     },
     worktree_store::WorktreeStore,
 };
+use settings::Settings as _;
 use util::ResultExt as _;
 use uuid::Uuid;
 
 use tool_folder::ToolFolder;
 
 pub use bridge::run_bridge;
+
+const ALWAYS_THESE_TYPES: &str = "always_these_types";
+const ALWAYS: &str = "always";
 
 /// People take their time to answer a question.
 const TIMEOUT_SECONDS: u64 = 60 * 60;
@@ -93,6 +102,13 @@ struct AgentServer {
     _start: Task<()>,
 }
 
+/// Files that agents can write without asking, if the person says so.
+struct Saves {
+    /// The folder of the project that they are in.
+    project: Arc<Path>,
+    file_types: BTreeSet<String>,
+}
+
 #[derive(Clone)]
 struct Conversation {
     project: WeakEntity<Project>,
@@ -141,6 +157,7 @@ impl AgentServer {
                     }))
                 });
                 server.add_tool(tools::Overview(this.clone()));
+                server.add_tool(tools::OpenDesign(this.clone()));
                 server.add_tool(tools::Save(this.clone()));
                 server.add_tool(command_tools::ReadSkill(this.clone()));
                 server.add_tool(command_tools::FindCommands(this.clone()));
@@ -253,23 +270,45 @@ impl Conversation {
         &self,
         question: String,
         details: Option<serde_json::Value>,
+        saves: Option<Saves>,
         cx: &mut AsyncApp,
     ) -> Result<()> {
+        let is_allowed = cx.update(|cx| {
+            let rules = AgentRules::get_global(cx);
+            let mut saves = saves.iter();
+            saves.any(|saves| rules.allows_saves(&saves.project, &saves.file_types))
+        });
+        if is_allowed {
+            return Ok(());
+        }
         let thread = self.thread.as_ref().and_then(|thread| thread.upgrade());
         let thread = thread.context("The conversation is closed, so nobody can allow this.")?;
         let id = acp::ToolCallId::new(format!("zee-{}", Uuid::new_v4()));
-        let options = PermissionOptions::Flat(vec![
-            acp::PermissionOption::new(
-                acp::PermissionOptionId::new("allow"),
-                "Allow",
-                acp::PermissionOptionKind::AllowOnce,
-            ),
-            acp::PermissionOption::new(
-                acp::PermissionOptionId::new("reject"),
-                "Reject",
-                acp::PermissionOptionKind::RejectOnce,
-            ),
-        ]);
+        let mut options = vec![(
+            "allow",
+            "Allow".into(),
+            acp::PermissionOptionKind::AllowOnce,
+        )];
+        if let Some(saves) = &saves {
+            let file_types = saves.file_types.iter().map(|it| format!(".{it}"));
+            let file_types = file_types.collect::<Vec<_>>().join(" and ");
+            let always = acp::PermissionOptionKind::AllowAlways;
+            options.push((
+                ALWAYS_THESE_TYPES,
+                format!("Always Allow {file_types}"),
+                always.clone(),
+            ));
+            options.push((ALWAYS, "Always Allow All Files".into(), always));
+        }
+        options.push((
+            "reject",
+            "Reject".into(),
+            acp::PermissionOptionKind::RejectOnce,
+        ));
+        let options = options.into_iter().map(|(id, label, kind)| {
+            acp::PermissionOption::new(acp::PermissionOptionId::new(id), label, kind)
+        });
+        let options = PermissionOptions::Flat(options.collect());
         let answer = thread.update(cx, |thread, cx| {
             thread.request_tool_call_update_authorization(
                 acp::ToolCallUpdate::new(id.clone())
@@ -282,8 +321,22 @@ impl Conversation {
         })?;
         match answer.await {
             RequestPermissionOutcome::Selected(answer)
-                if answer.option_kind == acp::PermissionOptionKind::AllowOnce =>
+                if matches!(
+                    answer.option_kind,
+                    acp::PermissionOptionKind::AllowOnce | acp::PermissionOptionKind::AllowAlways
+                ) =>
             {
+                if let Some(saves) = saves
+                    && answer.option_kind == acp::PermissionOptionKind::AllowAlways
+                {
+                    let is_every_type = answer.option_id.0.as_ref() == ALWAYS;
+                    let file_types = (!is_every_type).then_some(saves.file_types);
+                    let project = self.project()?;
+                    cx.update(|cx| {
+                        let fs = project.read(cx).fs().clone();
+                        allow_saves(&saves.project, file_types, fs, cx);
+                    });
+                }
                 thread.update(cx, |thread, cx| {
                     thread.upsert_local_tool_call(
                         acp::ToolCallUpdate::new(id).status(acp::ToolCallStatus::Completed),
@@ -303,7 +356,7 @@ impl Conversation {
 }
 
 /// The path as people see it in the project, or the whole path outside of it.
-fn path_in_project(path: &std::path::Path, project: &Project, cx: &App) -> Arc<str> {
+fn path_in_project(path: &Path, project: &Project, cx: &App) -> Arc<str> {
     let relative = project.visible_worktrees(cx).find_map(|worktree| {
         let folder = worktree.read(cx).abs_path();
         path.strip_prefix(&folder).ok()
@@ -313,20 +366,23 @@ fn path_in_project(path: &std::path::Path, project: &Project, cx: &App) -> Arc<s
 
 #[cfg(test)]
 mod tests {
-    use std::{path::Path, rc::Rc, time::Duration};
+    use std::{rc::Rc, time::Duration};
 
     use acp_thread::{AgentConnection as _, SelectedPermissionOutcome, StubAgentConnection};
     use engineering_engine::{
         EngineAdapter, EngineSession, EngineStatus, fake::FakeEngine, kelvin::Kelvin,
         solidcraft::SolidCraft,
     };
+    use engineering_workbench::{Discipline, UndoLabel, register_discipline, set_undo_label};
+    use fs::{FakeFs, Fs as _};
     use gpui::TestAppContext;
     use net::async_net::UnixStream;
-    use project::FakeFs;
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
     use serde_json::{Value, json};
     use settings::SettingsStore;
     use smol::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use util::path_list::PathList;
+    use workspace::WorkbenchKind;
 
     use super::*;
 
@@ -371,16 +427,25 @@ mod tests {
     }
 
     async fn answer(thread: &Entity<AcpThread>, is_allowed: bool, cx: &mut TestAppContext) {
+        let (option, kind) = match is_allowed {
+            true => ("allow", acp::PermissionOptionKind::AllowOnce),
+            false => ("reject", acp::PermissionOptionKind::RejectOnce),
+        };
+        choose(thread, option, kind, cx);
+    }
+
+    fn choose(
+        thread: &Entity<AcpThread>,
+        option: &'static str,
+        kind: acp::PermissionOptionKind,
+        cx: &mut TestAppContext,
+    ) {
         for _ in 0..200 {
             cx.run_until_parked();
             let question = thread.read_with(cx, |thread, _| {
                 thread.pending_permission_requests().next().map(|it| it.id)
             });
             if let Some(question) = question {
-                let (option, kind) = match is_allowed {
-                    true => ("allow", acp::PermissionOptionKind::AllowOnce),
-                    false => ("reject", acp::PermissionOptionKind::RejectOnce),
-                };
                 let option = acp::PermissionOptionId::new(option);
                 let outcome = SelectedPermissionOutcome::new(option, kind);
                 thread.update(cx, |thread, cx| {
@@ -412,6 +477,14 @@ mod tests {
             let files = FakeFs::new(cx.executor());
             files.insert_tree(folder, json!({ "plate.sc": "" })).await;
             let project = Project::test(files, [folder], cx).await;
+            Self::for_project(project, folder, cx).await
+        }
+
+        async fn for_project(
+            project: Entity<Project>,
+            folder: &Path,
+            cx: &mut TestAppContext,
+        ) -> Self {
             let server = cx.new(AgentServer::new);
             for _ in 0..200 {
                 cx.run_until_parked();
@@ -459,7 +532,7 @@ mod tests {
         client.ask("initialize", hello).await;
         assert_eq!(client.reply().await["serverInfo"]["name"], "zee");
         client.ask("tools/list", json!({})).await;
-        assert_eq!(client.reply().await["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(client.reply().await["tools"].as_array().unwrap().len(), 8);
 
         client.call("overview", json!({})).await;
         let overview = client.reply().await["structuredContent"].take();
@@ -492,6 +565,126 @@ mod tests {
         stranger.call("overview", json!({})).await;
         assert_eq!(stranger.reply().await["isError"], true);
         drop(plate);
+    }
+
+    /// Applies the settings file as Zee does when it changes.
+    async fn load_settings(files: &Arc<FakeFs>, cx: &mut TestAppContext) {
+        cx.run_until_parked();
+        let text = files.load(paths::settings_file()).await.unwrap();
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.set_user_settings(&text, cx).unwrap();
+        });
+    }
+
+    #[gpui::test]
+    async fn test_an_agent_works_without_a_tab(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            trusted_worktrees::init(HashMap::default(), cx);
+            register_discipline(
+                Discipline {
+                    kind: WorkbenchKind::MechanicalCad,
+                    engine_for: |file, _| Ok((Arc::new(FakeEngine::default()), file.into())),
+                    reads_extension: |extension| extension == "sc",
+                },
+                cx,
+            );
+        });
+        let files = FakeFs::new(cx.executor());
+        files
+            .insert_tree(
+                "/project",
+                json!({ "parts": { "plate.sc": "", "a.txt": "" } }),
+            )
+            .await;
+        files
+            .insert_tree(paths::config_dir(), json!({ "settings.json": "{}" }))
+            .await;
+        let folder = Path::new("/project");
+        let project = Project::test_with_worktree_trust(files.clone(), [folder], cx).await;
+        let setup = Setup::for_project(project.clone(), folder, cx).await;
+        let thread = setup.thread;
+        setup.server.update(cx, |server, _| {
+            let tool = "title = 'Test'\nengine = 'Fake Engine'\nextensions = ['sc']\npurpose = ''\n\
+                        [commands]\nedit = ['edit']\nexport = ['export']";
+            server.tools.push(toml::from_str(tool).unwrap());
+        });
+        let mut client = Client::new(&setup.socket, &setup.token).await;
+        let plate = json!({ "file": "parts/plate.sc" });
+
+        client.call("open_design", plate.clone()).await;
+        let refused = client.reply().await;
+        assert!(text(&refused).contains("restricted"), "{refused}");
+        cx.update(|cx| {
+            let store = project.read(cx).worktree_store();
+            let worktrees = project.read(cx).visible_worktrees(cx);
+            let worktrees = worktrees.map(|it| PathTrust::Worktree(it.read(cx).id()));
+            let worktrees = worktrees.collect();
+            let trust = TrustedWorktrees::try_get_global(cx).unwrap();
+            trust.update(cx, |trust, cx| trust.trust(&store, worktrees, cx));
+        });
+        for wrong in ["parts/a.txt", "parts/none.sc", "parts", "../secret.sc"] {
+            client.call("open_design", json!({ "file": wrong })).await;
+            assert_eq!(client.reply().await["isError"], true, "{wrong}");
+        }
+        client.call("open_design", plate.clone()).await;
+        let opened = client.reply().await["structuredContent"].take();
+        assert_eq!(opened["design"], "parts/plate.sc");
+        assert_eq!(opened["has_tab"], false);
+
+        let design = json!({ "design": "parts/plate.sc" });
+        let export = |path: &str| {
+            let command = json!({ "command": "export", "arguments": { "path": path } });
+            json!({ "design": "parts/plate.sc", "commands": [command] })
+        };
+        let always = acp::PermissionOptionKind::AllowAlways;
+        client.call("save", design.clone()).await;
+        choose(&thread, ALWAYS_THESE_TYPES, always.clone(), cx);
+        assert_eq!(client.reply().await["isError"], false);
+        load_settings(&files, cx).await;
+        client.call("save", design.clone()).await;
+        assert_eq!(client.reply().await["isError"], false);
+        // Another type still asks, and so does a place that is not an ordinary
+        // one in the project.
+        client.call("run_commands", export("plate.step")).await;
+        choose(&thread, ALWAYS, always, cx);
+        client.reply().await;
+        load_settings(&files, cx).await;
+        client.call("run_commands", export("plate.stl")).await;
+        assert!(text(&client.reply().await).contains("unknown command"));
+        for place in ["/elsewhere/plate.stl", ".git/plate.stl"] {
+            client.call("run_commands", export(place)).await;
+            answer(&thread, false, cx).await;
+            assert_eq!(client.reply().await["isError"], true);
+        }
+
+        let edit = json!({ "design": "parts/plate.sc", "commands": [{ "command": "edit" }] });
+        client.call("run_commands", edit).await;
+        assert_eq!(client.reply().await["isError"], false);
+        let file = Path::new("/project/parts/plate.sc");
+        let label = Some(UndoLabel::NeverUndo);
+        cx.update(|cx| set_undo_label(file, label, files.clone(), cx));
+        load_settings(&files, cx).await;
+        client.call("undo", design.clone()).await;
+        let refused = client.reply().await;
+        assert!(text(&refused).contains("Never Undo"), "{refused}");
+
+        // The design has changes, so it stays open.
+        cx.executor().advance_clock(Duration::from_secs(3600));
+        client.call("overview", json!({})).await;
+        let overview = client.reply().await["structuredContent"].take();
+        assert_eq!(overview["designs"][0]["has_unsaved_changes"], true);
+        client.call("save", design).await;
+        assert_eq!(client.reply().await["isError"], false);
+        cx.executor().advance_clock(Duration::from_secs(3600));
+        client.call("overview", json!({})).await;
+        let overview = client.reply().await["structuredContent"].take();
+        assert!(
+            overview["designs"].as_array().unwrap().is_empty(),
+            "{overview}"
+        );
     }
 
     /// `script/zee test` passes the paths of the engines. Without them, tests
@@ -603,6 +796,25 @@ mod tests {
         answer(&setup.thread, true, cx).await;
         assert_eq!(text(&agent.reply().await), "Undid 3 steps in plate.sc.");
         assert_eq!(steps(cx), 0);
+
+        // With a label, it also asks about its own work.
+        let file = session.read_with(cx, |session, _| session.project().to_path_buf());
+        let labels = json!({ file.to_string_lossy(): "ask_before_undoing" });
+        let labels = json!({ "engineering_agents": { "undo_labels": labels } }).to_string();
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.set_user_settings(&labels, cx).unwrap();
+        });
+        let arguments = json!({ "length": 5, "width": 5, "height": 5 });
+        let command = json!({ "command": "solid.box", "arguments": arguments });
+        let change = json!({ "design": "plate.sc", "commands": [command] });
+        agent.call("run_commands", change).await;
+        agent.reply().await;
+        for (is_allowed, steps_left) in [(false, 1), (true, 0)] {
+            agent.call("undo", json!({ "design": "plate.sc" })).await;
+            answer(&setup.thread, is_allowed, cx).await;
+            assert_eq!(agent.reply().await["isError"], !is_allowed);
+            assert_eq!(steps(cx), steps_left);
+        }
     }
 
     /// A new version of an engine can bring commands that Zee does not know.

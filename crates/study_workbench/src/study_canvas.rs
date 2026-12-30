@@ -580,13 +580,17 @@ mod tests {
         },
         solidcraft::SolidCraft,
     };
-    use engineering_workbench::{PartValue, Undo, ValueKind, WorkbenchView};
+    use engineering_workbench::{
+        BackgroundDesigns, PartValue, Undo, ValueKind, WorkbenchView, open_in_background,
+    };
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use project::{
         Project,
         trusted_worktrees::{self, PathTrust, TrustedWorktrees},
     };
-    use workspace::{Item as _, MultiWorkspace, WorkbenchKind, item::SaveOptions};
+    use workspace::{
+        CloseIntent, Item as _, MultiWorkspace, WorkbenchKind, Workspace, item::SaveOptions,
+    };
 
     use super::*;
     use crate::{Control, Heat, Propeller, Wing};
@@ -595,6 +599,7 @@ mod tests {
         folder: tempfile::TempDir,
         file: PathBuf,
         project: Entity<Project>,
+        workspace: Entity<Workspace>,
         view: Entity<WorkbenchView<StudyCanvas<S>>>,
         canvas: Entity<StudyCanvas<S>>,
         cx: &'a mut VisualTestContext,
@@ -645,6 +650,20 @@ mod tests {
             self.wait_for(what, |canvas| {
                 canvas.live.frame.as_deref().is_some_and(&is_expected)
             });
+        }
+
+        fn wait_until_dirty(&mut self) {
+            for _ in 0..500 {
+                self.cx.run_until_parked();
+                let design = self
+                    .canvas
+                    .read_with(self.cx, |canvas, _| canvas.live.design.clone());
+                if design.read_with(self.cx, |design, cx| design.is_dirty(cx)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("the design has no changes");
         }
 
         fn act(&mut self, action: impl gpui::Action) {
@@ -765,6 +784,7 @@ mod tests {
             folder,
             file,
             project,
+            workspace,
             view,
             canvas,
             cx,
@@ -780,6 +800,88 @@ mod tests {
         let simulator = Simulator::new(program, executable, file.to_path_buf(), copies);
         let connection = simulator.connect(&cx.executor()).unwrap();
         simulator.open(&connection, file).await.unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_quitting_asks_about_an_unsaved_design(cx: &mut TestAppContext) {
+        let Some(mut study) = open_study::<Control>(&CONTROLLERS, "arm.control", cx).await else {
+            return;
+        };
+        study.cx.update(|_, cx| {
+            workspace::register_serializable_item::<WorkbenchView<StudyCanvas<Control>>>(cx);
+        });
+        study.set(1, "Integral", "0");
+        study.wait_until_dirty();
+        let workspace = study.workspace.clone();
+        let stored = workspace.update_in(study.cx, |workspace, window, cx| {
+            workspace.set_random_database_id();
+            workspace.flush_serialization(window, cx)
+        });
+        stored.await;
+        let closing = workspace.update_in(study.cx, |workspace, window, cx| {
+            workspace.prepare_to_close(CloseIntent::Quit, window, cx)
+        });
+        study.cx.run_until_parked();
+        assert!(study.cx.has_pending_prompt());
+        study.cx.simulate_prompt_answer("Cancel");
+        assert!(!closing.await.unwrap());
+    }
+
+    #[gpui::test]
+    async fn test_quitting_shows_unsaved_work_without_a_tab(cx: &mut TestAppContext) {
+        let Some(study) = open_study::<Control>(&CONTROLLERS, "arm.control", cx).await else {
+            return;
+        };
+        study.cx.update(|_, cx| {
+            engineering_workbench::init(cx);
+            crate::init(cx);
+        });
+        let file = study.root().join("leg.control");
+        CONTROLLERS.create_design(&file).unwrap();
+        let project = study.project.clone();
+        let mut path = None;
+        for _ in 0..500 {
+            study.cx.run_until_parked();
+            path = project.read_with(study.cx, |project, cx| {
+                project.project_path_for_absolute_path(&file, cx)
+            });
+            if path.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut background = study.cx.to_async();
+        let session = open_in_background(&project, path.unwrap(), &mut background).await;
+        let session = session.unwrap();
+        let change = json!({ "part": 1, "row": 2, "text": "0" });
+        let changed = session.update(study.cx, |session, cx| session.run("set_value", change, cx));
+        changed.await.unwrap();
+        assert!(session.read_with(study.cx, |session, _| session.has_unsaved_changes()));
+
+        let workspace = study.workspace.clone();
+        let closing = workspace.update_in(study.cx, |workspace, window, cx| {
+            workspace.prepare_to_close(CloseIntent::Quit, window, cx)
+        });
+        for _ in 0..500 {
+            study.cx.run_until_parked();
+            if study.cx.has_pending_prompt() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let views = workspace.read_with(study.cx, |workspace, cx| {
+            let views = workspace.items_of_type::<WorkbenchView<StudyCanvas<Control>>>(cx);
+            views
+                .filter(|view| view.read(cx).design().read(cx).is_dirty(cx))
+                .count()
+        });
+        assert_eq!(views, 1);
+        study.cx.simulate_prompt_answer("Don't Save");
+        assert!(closing.await.unwrap());
+        study.cx.update(|_, cx| {
+            let designs = BackgroundDesigns::global(cx);
+            assert!(designs.read(cx).of_project(&project, cx).is_empty());
+        });
     }
 
     #[gpui::test]

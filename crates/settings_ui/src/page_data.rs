@@ -13,9 +13,9 @@ use crate::{
     ActionLink, DynamicItem, PROJECT, SettingField, SettingItem, SettingsFieldMetadata,
     SettingsPage, SettingsPageItem, SubPageLink, USER, active_language, all_language_names,
     pages::{
-        open_audio_test_window, render_edit_prediction_setup_page, render_external_agents_page,
-        render_llm_providers_page, render_mcp_servers_page, render_sandbox_settings_page,
-        render_skills_setup_page, render_tool_permissions_setup_page,
+        open_audio_test_window, render_agent_rules_page, render_edit_prediction_setup_page,
+        render_external_agents_page, render_llm_providers_page, render_mcp_servers_page,
+        render_sandbox_settings_page, render_skills_setup_page, render_tool_permissions_setup_page,
     },
 };
 
@@ -7248,6 +7248,25 @@ fn panels_page() -> SettingsPage {
 }
 
 fn engineering_page() -> SettingsPage {
+    fn agents_section() -> [SettingsPageItem; 2] {
+        [
+            SettingsPageItem::SectionHeader("Agents"),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "What Agents May Do".into(),
+                r#type: Default::default(),
+                json_path: Some("engineering_agents"),
+                description: Some(
+                    "See and take back what agents save without asking, and the undo labels of files."
+                        .into(),
+                ),
+                search_aliases: &["always allow", "never undo", "ask before undoing", "permissions"],
+                in_json: true,
+                files: USER,
+                render: render_agent_rules_page,
+            }),
+        ]
+    }
+
     fn mechanical_cad_section() -> [SettingsPageItem; 3] {
         [
             SettingsPageItem::SectionHeader("Mechanical CAD"),
@@ -7298,7 +7317,7 @@ fn engineering_page() -> SettingsPage {
 
     SettingsPage {
         title: "Engineering",
-        items: Box::new(mechanical_cad_section()),
+        items: concat_sections![agents_section(), mechanical_cad_section()],
     }
 }
 

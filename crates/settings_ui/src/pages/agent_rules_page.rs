@@ -1,0 +1,118 @@
+use fs::Fs;
+use gpui::{ScrollHandle, prelude::*};
+use settings::{
+    EngineeringAgentsSettingsContent, SettingsStore, UndoLabelContent, update_settings_file,
+};
+use ui::prelude::*;
+
+use crate::SettingsWindow;
+
+/// Lists what the person allowed agents for good, and takes it back.
+pub(crate) fn render_agent_rules_page(
+    _settings_window: &SettingsWindow,
+    scroll_handle: &ScrollHandle,
+    _window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let user_settings = cx.global::<SettingsStore>().raw_user_settings();
+    let rules = user_settings.and_then(|settings| settings.content.engineering_agents.clone());
+    let rules = rules.unwrap_or_default();
+    let saves = rules.allowed_saves.unwrap_or_default();
+    let saves = saves.into_iter().enumerate().map(|(index, saves)| {
+        let files = match &saves.file_type {
+            Some(file_type) => format!("Save and export .{file_type} files"),
+            None => "Save and export all files".into(),
+        };
+        let project = saves.project.clone();
+        render_rule(("saves", index), files, project, move |rules| {
+            if let Some(allowed) = &mut rules.allowed_saves {
+                allowed.retain(|allowed| *allowed != saves);
+            }
+        })
+    });
+    let labels = rules.undo_labels.unwrap_or_default();
+    let labels = labels
+        .into_iter()
+        .enumerate()
+        .map(|(index, (file, label))| {
+            let title = match label {
+                UndoLabelContent::AskBeforeUndoing => "Ask Before Undoing",
+                UndoLabelContent::NeverUndo => "Never Undo",
+            };
+            render_rule(("label", index), title.into(), file.clone(), move |rules| {
+                if let Some(labels) = &mut rules.undo_labels {
+                    labels.remove(&file);
+                }
+            })
+        });
+    v_flex()
+        .id("agent-rules-page")
+        .min_w_0()
+        .size_full()
+        .pt_2p5()
+        .px_8()
+        .pb_16()
+        .gap_4()
+        .overflow_y_scroll()
+        .track_scroll(scroll_handle)
+        .child(render_section(
+            "Allowed Without Asking",
+            "Agents ask before they save or export. Answer Always there to add a line here.",
+            saves.collect(),
+        ))
+        .child(render_section(
+            "Undo Labels",
+            "Right-click a design in the project panel and choose Undo by Agents to label it.",
+            labels.collect(),
+        ))
+        .into_any_element()
+}
+
+fn render_section(
+    title: &'static str,
+    description: &'static str,
+    rules: Vec<AnyElement>,
+) -> impl IntoElement {
+    v_flex()
+        .gap_2()
+        .child(Label::new(title))
+        .child(
+            Label::new(description)
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+        )
+        .when(rules.is_empty(), |this| {
+            this.child(Label::new("Nothing yet").color(Color::Muted))
+        })
+        .children(rules)
+}
+
+fn render_rule(
+    id: (&'static str, usize),
+    title: String,
+    place: String,
+    remove: impl Fn(&mut EngineeringAgentsSettingsContent) + Clone + Send + 'static,
+) -> AnyElement {
+    h_flex()
+        .justify_between()
+        .gap_4()
+        .child(
+            v_flex().min_w_0().child(Label::new(title)).child(
+                Label::new(place)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .truncate_start(),
+            ),
+        )
+        .child(
+            Button::new(id, "Remove")
+                .label_size(LabelSize::Small)
+                .on_click(move |_, _, cx| {
+                    let remove = remove.clone();
+                    update_settings_file(<dyn Fs>::global(cx), cx, move |content, _| {
+                        remove(content.engineering_agents.get_or_insert_default());
+                    });
+                }),
+        )
+        .into_any_element()
+}

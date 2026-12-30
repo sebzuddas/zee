@@ -17,8 +17,8 @@ use workspace::{
 };
 
 use crate::{
-    Design, DesignEvent, Discipline, MenuChoice, PlacedMenu, Tool, ToolButton, open_files,
-    side_panel::SidePanel,
+    BackgroundDesigns, Design, DesignEvent, Discipline, MenuChoice, PlacedMenu, Tool, ToolButton,
+    open_files, side_panel::SidePanel,
 };
 
 const PANEL_WIDTH: Pixels = px(260.);
@@ -160,7 +160,7 @@ pub struct WorkbenchView<C: WorkbenchCanvas> {
     playback: Option<Playback>,
     check: Option<Check>,
     _load_scene: Task<()>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 struct Playback {
@@ -244,6 +244,13 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
         let canvas = cx.new(|cx| C::new(design.clone(), focus_handle.clone(), cx));
         let subscriptions = [
             cx.subscribe(&design, Self::handle_design_event),
+            cx.observe(&design, |_, design, cx| {
+                let Some(session) = design.read(cx).session().cloned() else {
+                    return;
+                };
+                // The tab keeps the design open from now on.
+                BackgroundDesigns::global(cx).update(cx, |designs, cx| designs.close(&session, cx));
+            }),
             cx.observe(&design, |_, _, cx| cx.notify()),
             cx.observe(&canvas, |_, _, cx| cx.notify()),
             cx.observe_global::<SidePanel>(|_, cx| cx.notify()),

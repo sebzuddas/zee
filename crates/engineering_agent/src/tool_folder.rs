@@ -16,7 +16,9 @@ pub(crate) enum Permission {
     Refused,
     /// Goes online, or runs or installs a program.
     Outside,
-    /// Writes a file.
+    /// Writes the design to a new file for other programs.
+    Export,
+    /// Writes or removes other files.
     Write,
     Read,
     /// Changes only the open design.
@@ -128,13 +130,13 @@ mod tests {
         };
         for (engine, command, expected) in [
             ("SolidCraft", "solid.extrude", Permission::Edit),
-            ("SolidCraft", "sketch.export_dxf", Permission::Write),
+            ("SolidCraft", "sketch.export_dxf", Permission::Export),
             ("SolidCraft", "file.trash", Permission::Write),
             ("SolidCraft", "plugin.install", Permission::Outside),
             ("SolidCraft", "batch", Permission::Refused),
             ("SolidCraft", "view.pick", Permission::Read),
             ("Kelvin", "item_move", Permission::Edit),
-            ("Kelvin", "board_export_vrml", Permission::Write),
+            ("Kelvin", "board_export_vrml", Permission::Export),
             ("Kelvin", "footprint_import", Permission::Write),
             ("Kelvin", "part_import", Permission::Outside),
             ("Kelvin", "vcs_push", Permission::Outside),
