@@ -3,7 +3,7 @@
 
 use engineering_engine::HistoryStep;
 use engineering_workbench::{
-    MenuChoice, PlacedMenu, ZoomToFit,
+    MenuChoice, PlacedMenu, ZoomToFit, add_to_agent,
     camera::{Camera, Plane, dot, subtract},
 };
 use gpui::{Pixels, Point, SharedString, Window};
@@ -99,7 +99,12 @@ impl PartCanvas {
             vec![self.tool_choices(cx), self.view_choices(cx)]
         } else {
             self.select_for_menu(position);
-            self.item_choices(cx)
+            let mut groups = self.item_choices(cx);
+            if !self.tools.selection.is_empty() {
+                let before_view = groups.len().saturating_sub(1);
+                groups.insert(before_view, vec![add_to_agent(&self.focus_handle)]);
+            }
+            groups
         };
         let focus_handle = self.focus_handle.clone();
         let menu = PlacedMenu::open(

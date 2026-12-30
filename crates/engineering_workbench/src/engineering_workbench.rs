@@ -77,8 +77,9 @@ pub use toolbar::{MenuChoice, PlacedMenu, Tool, ToolButton};
 pub use view_cube::{ViewCube, render_view_cube};
 pub use viewport::{Extent, Viewport, grid_step, middle};
 pub use workbench_view::{
-    CheckDesign, Redo, StepHistoryBack, StepHistoryForward, TogglePanel, TogglePlayback, Undo,
-    WorkbenchCanvas, WorkbenchView, ZoomIn, ZoomOut, ZoomToFit, canvas_error,
+    CheckDesign, Redo, SelectedItem, StepHistoryBack, StepHistoryForward, TogglePanel,
+    TogglePlayback, Undo, WorkbenchCanvas, WorkbenchView, ZoomIn, ZoomOut, ZoomToFit, add_to_agent,
+    canvas_error,
 };
 
 /// Adds what does not belong to one workbench.

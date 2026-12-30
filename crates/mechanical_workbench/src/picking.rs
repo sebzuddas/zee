@@ -11,7 +11,7 @@ use gpui::SharedString;
 use crate::{
     drawing::{Position, distance, rounded},
     layout::{Input, Source, Target},
-    part::{Part, Sketch, point_on, segments_along},
+    part::{NamedPlane, Part, Sketch, point_on, segments_along},
     pictures::cross_around,
     snapping::Snap,
 };
@@ -348,7 +348,7 @@ impl Part {
     /// far it can be from the line, in millimetres.
     pub fn pick(&self, ray: Ray, reach: f32, accepted: &[Pickable]) -> Option<Pick> {
         accepted.iter().find_map(|kind| match kind {
-            Pickable::Face => self.pick_face(ray),
+            Pickable::Face => self.face_pick(ray),
             Pickable::Body => self.pick_body(ray),
             Pickable::Edge => self.pick_edge(ray, reach),
             Pickable::Corner => self.pick_corner(ray, reach),
@@ -422,7 +422,7 @@ impl Part {
         normals.all(|normal| dot(first, normal) > 0.9999)
     }
 
-    fn pick_face(&self, ray: Ray) -> Option<Pick> {
+    pub fn face_pick(&self, ray: Ray) -> Option<Pick> {
         let (index, point) = self.face_at(ray)?;
         let body = self.faces.get(index)?.body;
         let corners = self.indices.get(self.faces.get(index)?.indices.clone())?;
@@ -524,6 +524,11 @@ impl Part {
 
     fn pick_edge(&self, ray: Ray, reach: f32) -> Option<Pick> {
         let (nearest, _) = self.nearest_edge(ray, reach)?;
+        self.edge_pick(nearest)
+    }
+
+    /// The whole edge that a piece of an outline belongs to.
+    pub fn edge_pick(&self, nearest: usize) -> Option<Pick> {
         let segment = self.edges.get(nearest)?;
         let face_of = |index: usize| {
             self.faces
@@ -645,10 +650,14 @@ impl Part {
                 (is_inside && depth <= sight).then_some((named, depth))
             })
             .min_by(|(_, one), (_, other)| one.total_cmp(other))
-            .map(|(named, _)| Pick {
-                item: PickedItem::Plane(named.name.clone()),
-                outline: plane_outline(named.plane, size),
-            })
+            .map(|(named, _)| self.plane_pick(named))
+    }
+
+    pub fn plane_pick(&self, named: &NamedPlane) -> Pick {
+        Pick {
+            item: PickedItem::Plane(named.name.clone()),
+            outline: plane_outline(named.plane, self.plane_size()),
+        }
     }
 }
 

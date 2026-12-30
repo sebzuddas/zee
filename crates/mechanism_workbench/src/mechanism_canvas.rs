@@ -1,19 +1,21 @@
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, anyhow};
 use engineering_engine::{
     DesignDocument,
     simulator::{MECHANISMS, Simulator},
 };
 use engineering_workbench::{
-    Applied as _, Design, DesignEvent, Discipline, Extent, Live, LiveCanvas, LiveFrame as _, Tool,
-    ToolButton, Viewport, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit, grid_step, middle,
-    render_scopes,
+    Applied as _, Design, DesignEvent, Discipline, Extent, Live, LiveCanvas, LiveFrame as _,
+    SelectedItem, Tool, ToolButton, Viewport, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit,
+    grid_step, middle, render_scopes,
 };
 use gpui::{
     Entity, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent,
-    Pixels, Point, ScrollDelta, ScrollEvent, Size, Subscription, Window, actions, canvas, deferred,
+    Pixels, Point, ScrollDelta, ScrollEvent, Size, Subscription, Task, Window, actions, canvas,
+    deferred,
 };
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ui::prelude::*;
 use workspace::WorkbenchKind;
@@ -155,6 +157,12 @@ impl LiveCanvas for MechanismCanvas {
     fn has_inputs(&self) -> bool {
         !self.inputs.is_empty()
     }
+}
+
+/// The reply to the `read_mechanism` command.
+#[derive(Deserialize)]
+struct Mechanism {
+    items: Vec<Value>,
 }
 
 /// The view that shows a whole mechanism and some room to draw around it.
@@ -306,6 +314,28 @@ impl MechanismCanvas {
             let position = self.position(event.position);
             self.input(Input::Press(position, event.modifiers.shift), cx);
         }
+    }
+
+    fn handle_right_press(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_length(cx);
+        let Some(frame) = self.live.frame.clone() else {
+            return;
+        };
+        if frame.tool.is_some() {
+            return;
+        }
+        match frame.hovered {
+            Some(item) if frame.selected.contains(&item) => {}
+            Some(item) => self.send("select", json!([item]), cx),
+            None if frame.selected.is_empty() => return,
+            None => {}
+        }
+        self.open_item_menu(event.position, self.focus_handle.clone(), window, cx);
     }
 
     fn handle_mouse_move(
@@ -549,6 +579,60 @@ impl WorkbenchCanvas for MechanismCanvas {
         self.render_simulation(cx)
     }
 
+    fn selected_items(&mut self, cx: &mut Context<Self>) -> Task<Result<Vec<SelectedItem>>> {
+        let selected = self
+            .live
+            .frame
+            .as_ref()
+            .map_or(Vec::new(), |frame| frame.selected.clone());
+        let Some(session) = self.session(cx) else {
+            return Task::ready(Ok(Vec::new()));
+        };
+        let items = session.update(cx, |session, cx| {
+            let items = selected.iter().map(|item| {
+                session.query_as::<Value>("read_mechanism", json!({ "item": item }), cx)
+            });
+            items.collect::<Vec<_>>()
+        });
+        cx.background_spawn(async move {
+            let mut selected = Vec::new();
+            for item in items {
+                let details = item.await?;
+                let name = details["name"].as_str().context("the item has no name")?;
+                selected.push(SelectedItem {
+                    name: SharedString::new(name),
+                    reference: json!({ "item": details["item"], "name": name }),
+                    details,
+                });
+            }
+            Ok(selected)
+        })
+    }
+
+    fn show_item(&mut self, reference: Value, cx: &mut Context<Self>) -> Task<Result<bool>> {
+        let Some(session) = self.session(cx) else {
+            return Task::ready(Err(anyhow!("The mechanism is not open yet.")));
+        };
+        let mechanism = session.update(cx, |session, cx| {
+            session.query_as::<Mechanism>("read_mechanism", json!({}), cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let items = mechanism.await?.items;
+            // A new item can get the number of one that was deleted.
+            let is_same = |item: &&Value| {
+                ["item", "name"]
+                    .iter()
+                    .all(|key| item[*key] == reference[*key])
+            };
+            let Some(item) = items.iter().find(is_same) else {
+                return Ok(false);
+            };
+            let selected = json!([item["item"]]);
+            this.update(cx, |this, cx| this.send("select", selected, cx))?;
+            Ok(true)
+        })
+    }
+
     fn is_typing(&self, _: &App) -> bool {
         let preview = self.preview.as_ref();
         self.live.editing.is_some()
@@ -579,6 +663,7 @@ impl Render for MechanismCanvas {
         let mut input = div()
             .id("mechanism-canvas")
             .size_full()
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_right_press))
             .on_scroll(cx.listener(Self::handle_scroll))
             .on_pinch(cx.listener(Self::handle_pinch))
             .on_mouse_move(cx.listener(Self::handle_mouse_move));
@@ -619,7 +704,8 @@ impl Render for MechanismCanvas {
                     .child(input.child(mechanism.size_full()))
                     .children(labels)
                     .children(self.render_hint(cx))
-                    .children(preview),
+                    .children(preview)
+                    .children(self.live.render_item_menu()),
             )
             .children(render_scopes(self, cx))
     }
@@ -1134,5 +1220,107 @@ mod tests {
         });
         // Leaves no copy of unsaved work in the folder of the user.
         mechanism.save().await;
+    }
+
+    #[gpui::test]
+    async fn test_a_link_goes_to_the_agent_and_is_found_again(cx: &mut TestAppContext) {
+        let Some(mut mechanism) = open_mechanism(cx).await else {
+            return;
+        };
+        mechanism.cx.update(|_, cx| crate::init(cx));
+        mechanism.draw_four_bar();
+        mechanism.act(menu::Cancel);
+        mechanism.wait_until("nothing is selected", |frame| frame.selected.is_empty());
+        let nothing = mechanism.view.update(mechanism.cx, |view, cx| {
+            view.selected_design_items(cx).unwrap()
+        });
+        assert!(nothing.await.unwrap().is_empty());
+
+        let (at, none) = (mechanism.on_screen([-50., 15.]), Modifiers::default());
+        mechanism.cx.simulate_mouse_move(at, None, none);
+        mechanism.wait_until("the crank is under the pointer", |frame| {
+            frame.hovered == Some(frame.links[0].id)
+        });
+        mechanism
+            .cx
+            .simulate_mouse_down(at, MouseButton::Right, none);
+        mechanism.cx.simulate_mouse_up(at, MouseButton::Right, none);
+        mechanism.wait_until("the crank is selected", |frame| {
+            frame.selected == [frame.links[0].id]
+        });
+        let entry = mechanism.cx.debug_bounds("MENU_ITEM-Add to Agent").unwrap();
+        mechanism.cx.simulate_click(entry.center(), none);
+        mechanism.cx.run_until_parked();
+
+        let items = mechanism.view.update(mechanism.cx, |view, cx| {
+            view.selected_design_items(cx).unwrap()
+        });
+        let items = items.await.unwrap();
+        assert_eq!(items.len(), 1);
+        let link = items[0].clone();
+        assert_eq!(link.abs_path, mechanism.file);
+        assert!(link.details.contains("linkage.mechanism"), "{link:?}");
+        assert!(link.details.contains("30"), "{link:?}");
+
+        // The link is found from another workbench tab.
+        let workspace = mechanism.cx.update(|window, cx| {
+            let windows = window.root::<MultiWorkspace>().unwrap().unwrap();
+            windows.read(cx).workspace().clone()
+        });
+        let show = |mechanism: &mut TestMechanism| {
+            workspace.update_in(mechanism.cx, |workspace, window, cx| {
+                let (path, name) = (link.abs_path.clone(), link.name.to_string());
+                workspace.show_design_item(path, name, link.reference.clone(), window, cx);
+            });
+        };
+        mechanism.act(menu::Cancel);
+        mechanism.wait_until("nothing is selected", |frame| frame.selected.is_empty());
+        workspace.update_in(mechanism.cx, |workspace, window, cx| {
+            let pane = workspace.active_pane().clone();
+            workspace.open_workbench_tab(&pane, window, cx);
+            assert!(workspace.active_item(cx).is_none());
+        });
+        show(&mut mechanism);
+        mechanism.wait_until("the crank is selected again", |frame| {
+            frame.selected == [frame.links[0].id]
+        });
+        let shown = workspace.read_with(mechanism.cx, |workspace, cx| {
+            workspace.active_item(cx).unwrap().item_id()
+        });
+        assert_eq!(shown, mechanism.view.entity_id());
+
+        // A file that is closed opens first.
+        mechanism.save().await;
+        let closed = workspace.update_in(mechanism.cx, |workspace, window, cx| {
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.close_item_by_id(shown, workspace::SaveIntent::Close, window, cx)
+            })
+        });
+        closed.await.unwrap();
+        show(&mut mechanism);
+        for _ in 0..500 {
+            mechanism.cx.run_until_parked();
+            let view = workspace.read_with(mechanism.cx, |workspace, cx| {
+                workspace.active_item_as::<WorkbenchView<MechanismCanvas>>(cx)
+            });
+            if let Some(view) = view {
+                mechanism.canvas = view.read_with(mechanism.cx, |view, _| view.canvas().clone());
+                mechanism.view = view;
+                break;
+            }
+            // The engine is a real process, so the test clock cannot stand in.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(shown, mechanism.view.entity_id());
+        mechanism.wait_until("the crank is selected in the new tab", |frame| {
+            frame.selected == [frame.links[0].id]
+        });
+
+        mechanism.act(Delete);
+        mechanism.wait_until("the crank is gone", |frame| frame.links.len() == 2);
+        let found = mechanism.view.update(mechanism.cx, |view, cx| {
+            view.show_design_item(&link.reference, cx).unwrap()
+        });
+        assert!(!found.await.unwrap());
     }
 }

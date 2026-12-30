@@ -470,6 +470,9 @@ impl UserMessage {
                             )
                             .ok();
                         }
+                        MentionUri::DesignItem { .. } => {
+                            write!(&mut selection_context, "\n{}\n", content).ok();
+                        }
                         MentionUri::GitDiff { base_ref } => {
                             write!(
                                 &mut diffs_context,

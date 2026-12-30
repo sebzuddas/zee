@@ -3,11 +3,12 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use engineering_engine::{DesignDocument, EngineSession, Problem, kelvin::Kelvin};
 use engineering_workbench::{
-    Design, DesignEvent, Discipline, Extent, MenuChoice, Tool, ToolButton, Viewport,
-    WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit, canvas_error, middle,
+    Design, DesignEvent, Discipline, Extent, MenuChoice, PlacedMenu, SelectedItem, Tool,
+    ToolButton, Viewport, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit, add_to_agent, canvas_error,
+    middle,
 };
 use gpui::{
     Bounds, ClickEvent, DismissEvent, Entity, FocusHandle, Focusable, MouseButton, MouseMoveEvent,
@@ -120,6 +121,7 @@ pub struct DesignCanvas {
     has_dragged: bool,
     board_grid: f32,
     selection_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
+    item_menu: Option<PlacedMenu>,
     #[cfg(target_os = "macos")]
     canvas: NativeCanvas<DrawingRenderer>,
     /// Whether the solid model of the board is on its way.
@@ -133,8 +135,12 @@ pub struct DesignCanvas {
 /// What to do with the items under a point.
 #[derive(Clone, Copy, PartialEq)]
 enum Purpose {
-    Select { extend: bool },
+    Select {
+        extend: bool,
+    },
     Drag,
+    /// Opens the menu of the item there.
+    Menu(Point<Pixels>),
 }
 
 /// The reply to Kelvin's `board_select_point` command.
@@ -239,7 +245,7 @@ impl DesignCanvas {
         if !self.is_board(cx) {
             let ids = drawing.sheet_items_at(position, CLICK_REACH / viewport.scale());
             // The items of a sheet rarely overlap, and the best match is clear.
-            self.items_found(ids.into_iter().take(1).collect(), purpose, cx);
+            self.items_found(ids.into_iter().take(1).collect(), purpose, window, cx);
             return;
         }
         let point = position.map(|side| (side * NANOMETRES).round() as i64);
@@ -281,7 +287,7 @@ impl DesignCanvas {
             .await;
             let shown = this.update_in(cx, |this, window, cx| match found {
                 Ok((ids, candidates)) if candidates.is_empty() => {
-                    this.items_found(ids, purpose, cx)
+                    this.items_found(ids, purpose, window, cx)
                 }
                 Ok((_, candidates)) => {
                     this.open_selection_menu(candidates, click, purpose, window, cx)
@@ -294,8 +300,32 @@ impl DesignCanvas {
         });
     }
 
-    fn items_found(&mut self, ids: Vec<SharedString>, purpose: Purpose, cx: &mut Context<Self>) {
+    fn items_found(
+        &mut self,
+        ids: Vec<SharedString>,
+        purpose: Purpose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match purpose {
+            Purpose::Menu(position) => {
+                if ids.is_empty() {
+                    return;
+                }
+                if !ids.iter().all(|id| self.selection.contains(id)) {
+                    self.select(ids, false, cx);
+                }
+                window.focus(&self.focus_handle, cx);
+                self.item_menu = Some(PlacedMenu::open(
+                    vec![vec![add_to_agent(&self.focus_handle)]],
+                    position,
+                    self.focus_handle.clone(),
+                    window,
+                    cx,
+                    |this: &mut Self| this.item_menu = None,
+                ));
+                cx.notify();
+            }
             Purpose::Select { extend } => self.select(ids, extend, cx),
             Purpose::Drag => self.drag_found(ids, cx),
         }
@@ -314,9 +344,9 @@ impl DesignCanvas {
         let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
             for (id, title) in candidates {
                 let this = this.clone();
-                menu = menu.entry(title, None, move |_, cx| {
+                menu = menu.entry(title, None, move |window, cx| {
                     let selected = this.update(cx, |this, cx| {
-                        this.items_found(vec![id.clone()], purpose, cx);
+                        this.items_found(vec![id.clone()], purpose, window, cx);
                     });
                     if let Err(error) = selected {
                         log::debug!("the design closed before the selection: {error}");
@@ -760,6 +790,7 @@ impl WorkbenchCanvas for DesignCanvas {
             has_dragged: false,
             board_grid: 0.25,
             selection_menu: None,
+            item_menu: None,
             #[cfg(target_os = "macos")]
             canvas: NativeCanvas::default(),
             is_building_model: false,
@@ -838,6 +869,63 @@ impl WorkbenchCanvas for DesignCanvas {
         self.select(ids, false, cx);
     }
 
+    fn selected_items(&mut self, cx: &mut Context<Self>) -> Task<Result<Vec<SelectedItem>>> {
+        let Some(session) = self.session(cx) else {
+            return Task::ready(Ok(Vec::new()));
+        };
+        let is_on_sheet = !self.is_board(cx);
+        let items = session.update(cx, |session, cx| {
+            let items = self.selection.iter().map(|id| {
+                let arguments = json!({ "id": id });
+                let properties =
+                    session.query_as::<ItemProperties>("item_properties", arguments.clone(), cx);
+                let text = is_on_sheet.then(|| session.query_as::<ItemText>("item", arguments, cx));
+                (id.clone(), properties, text)
+            });
+            items.collect::<Vec<_>>()
+        });
+        cx.background_spawn(async move {
+            let mut selected = Vec::new();
+            for (id, properties, text) in items {
+                let mut properties = properties.await?;
+                if let Some(text) = text {
+                    properties.add_footprint(&text.await?);
+                }
+                selected.push(SelectedItem {
+                    name: properties.title().into(),
+                    reference: json!({ "id": id }),
+                    details: json!({ "id": id, "properties": properties.shown_values() }),
+                });
+            }
+            Ok(selected)
+        })
+    }
+
+    fn show_item(&mut self, reference: Value, cx: &mut Context<Self>) -> Task<Result<bool>> {
+        let (Some(session), Some(document)) = (self.session(cx), self.design.read(cx).document(cx))
+        else {
+            return Task::ready(Err(anyhow!("The design is not open yet.")));
+        };
+        let Some(id) = reference["id"].as_str().map(SharedString::new) else {
+            return Task::ready(Ok(false));
+        };
+        let mut arguments = Self::scene_arguments(document);
+        arguments["ids"] = json!([id]);
+        let found = session.update(cx, |session, cx| {
+            session.query_as::<Drawing>("scene", arguments, cx)
+        });
+        cx.spawn(async move |this, cx| {
+            if found.await?.content.is_none() {
+                return Ok(false);
+            }
+            this.update(cx, |this, cx| {
+                this.tool = None;
+                this.select(vec![id], false, cx);
+            })?;
+            Ok(true)
+        })
+    }
+
     fn is_typing(&self, cx: &App) -> bool {
         let is_editing_rules = |rules: &Entity<NetRules>| rules.read(cx).is_editing();
         if self.heat.as_ref().is_some_and(HeatView::is_editing) {
@@ -885,6 +973,15 @@ impl Render for DesignCanvas {
                         MouseButton::Left,
                         cx.listener(|this, event, _, cx| this.handle_press(event, cx)),
                     )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                            if this.tool.is_none() && this.drag.is_none() {
+                                let purpose = Purpose::Menu(event.position);
+                                this.find_items(event.position, purpose, window, cx);
+                            }
+                        }),
+                    )
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| this.handle_release(cx)),
@@ -920,6 +1017,7 @@ impl Render for DesignCanvas {
             .children(self.selection_menu.as_ref().map(|(menu, position, _)| {
                 deferred(anchored().position(*position).child(menu.clone())).with_priority(1)
             }))
+            .children(self.item_menu.as_ref().map(PlacedMenu::render))
             .into_any_element()
     }
 }
@@ -1728,6 +1826,32 @@ mod tests {
                 })
             });
         }
+
+        let items = view.update(cx, |view, cx| view.selected_design_items(cx).unwrap());
+        let items = items.await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].name.contains("R2"), "{items:?}");
+        assert!(items[0].details.contains("zee_test:R_Small"), "{items:?}");
+        let show_item = |cx: &mut VisualTestContext, reference: &str| {
+            view.update(cx, |view, cx| view.show_design_item(reference, cx).unwrap())
+        };
+        canvas.update(cx, |canvas, cx| canvas.select(Vec::new(), false, cx));
+        assert!(show_item(cx, &items[0].reference).await.unwrap());
+        wait_until(&canvas, cx, |canvas, cx| {
+            canvas.selected_part(cx).as_deref() == Some("R2")
+        });
+        let deleted = json!({ "id": "00000000-0000-4000-8000-0000000000ff" });
+        assert!(!show_item(cx, &deleted.to_string()).await.unwrap());
+
+        // The right button selects what is there and offers to add it.
+        let position = on_screen(&canvas, cx, [51.816, 50.8]);
+        canvas.update_in(cx, |canvas, window, cx| {
+            canvas.find_items(position, Purpose::Menu(position), window, cx)
+        });
+        wait_until(&canvas, cx, |canvas, cx| {
+            canvas.item_menu.is_some() && canvas.selected_part(cx).as_deref() == Some("R1")
+        });
+        canvas.update(cx, |canvas, _| canvas.item_menu = None);
 
         let root = folder.path().canonicalize().unwrap();
         let board = view.update_in(cx, |_, _, cx| {

@@ -1,18 +1,19 @@
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, anyhow};
 use engineering_engine::{
     DesignDocument,
     simulator::{CIRCUITS, Simulator},
 };
 use engineering_workbench::{
-    Design, DesignEvent, Discipline, Live, LiveCanvas, Part, SearchChoice, SearchPicker, Tool,
-    ToolButton, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit, render_scopes, search_picker,
+    Design, DesignEvent, Discipline, Live, LiveCanvas, Part, SearchChoice, SearchPicker,
+    SelectedItem, Tool, ToolButton, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit, render_scopes,
+    search_picker,
 };
 use gpui::{
     DismissEvent, Entity, FocusHandle, Focusable as _, Modifiers, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent,
-    Subscription, Window, actions, canvas, deferred,
+    Subscription, Task, Window, actions, canvas, deferred,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -314,6 +315,27 @@ impl CircuitCanvas {
         }
     }
 
+    fn handle_right_press(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(frame) = self.live.frame.clone() else {
+            return;
+        };
+        if frame.placing.is_some() {
+            return;
+        }
+        match frame.hovered_part {
+            Some(part) if frame.selected.contains(&part) => {}
+            Some(part) => self.send("select", json!([part]), cx),
+            None if frame.selected.is_empty() => return,
+            None => {}
+        }
+        self.open_item_menu(event.position, self.focus_handle.clone(), window, cx);
+    }
+
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -399,6 +421,12 @@ fn modifier_bits(modifiers: Modifiers) -> u32 {
     .into_iter()
     .filter_map(|(is_held, bit)| is_held.then_some(bit))
     .sum()
+}
+
+/// The reply to the `read_circuit` command.
+#[derive(Deserialize)]
+struct Circuit {
+    parts: Vec<Value>,
 }
 
 /// A kind of part that can be placed.
@@ -618,6 +646,65 @@ impl WorkbenchCanvas for CircuitCanvas {
         self.render_simulation(cx)
     }
 
+    fn selected_items(&mut self, cx: &mut Context<Self>) -> Task<Result<Vec<SelectedItem>>> {
+        let selected = self
+            .live
+            .frame
+            .as_ref()
+            .map_or(Vec::new(), |frame| frame.selected.clone());
+        let Some(session) = self.session(cx) else {
+            return Task::ready(Ok(Vec::new()));
+        };
+        let parts = session.update(cx, |session, cx| {
+            let parts = selected
+                .iter()
+                .map(|part| session.query_as::<Value>("read_circuit", json!({ "part": part }), cx));
+            parts.collect::<Vec<_>>()
+        });
+        cx.background_spawn(async move {
+            let mut items = Vec::new();
+            for part in parts {
+                let details = part.await?;
+                let name = details["name"].as_str().context("the part has no name")?;
+                items.push(SelectedItem {
+                    name: format!("{name} (part {})", details["part"]).into(),
+                    reference: json!({
+                        "part": details["part"],
+                        "name": name,
+                        "from": details["from"],
+                        "to": details["to"],
+                    }),
+                    details,
+                });
+            }
+            Ok(items)
+        })
+    }
+
+    fn show_item(&mut self, reference: Value, cx: &mut Context<Self>) -> Task<Result<bool>> {
+        let Some(session) = self.session(cx) else {
+            return Task::ready(Err(anyhow!("The circuit is not open yet.")));
+        };
+        let circuit = session.update(cx, |session, cx| {
+            session.query_as::<Circuit>("read_circuit", json!({}), cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let parts = circuit.await?.parts;
+            // Parts get other numbers when one before them is deleted.
+            let is_same = |part: &&Value| {
+                ["name", "from", "to"]
+                    .iter()
+                    .all(|key| part[*key] == reference[*key])
+            };
+            let Some(part) = parts.iter().find(is_same) else {
+                return Ok(false);
+            };
+            let selected = json!([part["part"]]);
+            this.update(cx, |this, cx| this.send("select", selected, cx))?;
+            Ok(true)
+        })
+    }
+
     fn is_typing(&self, _: &App) -> bool {
         self.live.editing.is_some() || self.search.is_some()
     }
@@ -637,6 +724,7 @@ impl Render for CircuitCanvas {
         let mut input = div()
             .id("circuit-canvas")
             .size_full()
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_right_press))
             .on_scroll(cx.listener(Self::handle_scroll))
             .on_pinch(cx.listener(Self::handle_pinch))
             .on_mouse_move(cx.listener(Self::handle_mouse_move));
@@ -685,7 +773,8 @@ impl Render for CircuitCanvas {
                     .child(input.child(circuit.size_full()))
                     .children(self.render_hint(cx))
                     .children(search)
-                    .children(preview),
+                    .children(preview)
+                    .children(self.live.render_item_menu()),
             )
             .children(render_scopes(self, cx))
     }
@@ -1178,5 +1267,56 @@ mod tests {
         });
         circuit.select_resistor();
         circuit.wait_for_reading("5 mA");
+    }
+
+    #[gpui::test]
+    async fn test_a_resistor_goes_to_the_agent_and_is_found_again(cx: &mut TestAppContext) {
+        let Some(mut circuit) = open_circuit(cx).await else {
+            return;
+        };
+        circuit.draw_loop();
+        let (at, none) = (circuit.on_screen([64., 0.]), Modifiers::default());
+        circuit.cx.simulate_mouse_move(at, None, none);
+        circuit.wait_until("the resistor is under the pointer", |canvas, _| {
+            let frame = canvas.live.frame.as_ref();
+            frame.is_some_and(|frame| frame.hovered_part == Some(1))
+        });
+        circuit.cx.simulate_mouse_down(at, MouseButton::Right, none);
+        circuit.cx.simulate_mouse_up(at, MouseButton::Right, none);
+        let is_resistor = |canvas: &CircuitCanvas, _: &App| {
+            let part = canvas.selected_part();
+            part.is_some_and(|part| part.name == "Resistor")
+        };
+        circuit.wait_until("the resistor is selected", is_resistor);
+        let entry = circuit.cx.debug_bounds("MENU_ITEM-Add to Agent").unwrap();
+        circuit.cx.simulate_click(entry.center(), none);
+        circuit.cx.run_until_parked();
+
+        let items = circuit.view.update(circuit.cx, |view, cx| {
+            view.selected_design_items(cx).unwrap()
+        });
+        let items = items.await.unwrap();
+        assert_eq!(items.len(), 1);
+        let resistor = items[0].clone();
+        assert!(resistor.name.starts_with("Resistor"), "{resistor:?}");
+        assert!(resistor.details.contains("esistance"), "{resistor:?}");
+
+        // Deleting the source gives the resistor another number.
+        circuit.drag([0., 32.], [0., 32.]);
+        circuit.wait_until("something else is selected", |canvas, cx| {
+            canvas.selected_part().is_some() && !is_resistor(canvas, cx)
+        });
+        circuit.act(Delete);
+        circuit.wait_for_parts(3);
+        let show = |circuit: &mut TestCircuit| {
+            circuit.view.update(circuit.cx, |view, cx| {
+                view.show_design_item(&resistor.reference, cx).unwrap()
+            })
+        };
+        assert!(show(&mut circuit).await.unwrap());
+        circuit.wait_until("the resistor is selected again", is_resistor);
+        circuit.act(Delete);
+        circuit.wait_for_parts(2);
+        assert!(!show(&mut circuit).await.unwrap());
     }
 }

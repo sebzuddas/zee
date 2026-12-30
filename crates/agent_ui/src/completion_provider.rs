@@ -35,7 +35,7 @@ use util::ResultExt as _;
 use util::paths::PathStyle;
 use util::rel_path::RelPath;
 use util::truncate_and_remove_front;
-use workspace::Workspace;
+use workspace::{Workspace, item::DesignItem};
 
 use crate::AgentPanel;
 use crate::mention_set::MentionSet;
@@ -45,6 +45,7 @@ use crate::message_editor::{MessageEditor, MessageEditorEvent, SharedSessionCapa
 pub(crate) enum AgentContextSelection {
     Editor(Vec<(Entity<Buffer>, Range<text::Anchor>)>),
     Terminal(Vec<String>),
+    Design(Vec<DesignItem>),
 }
 
 #[derive(Clone)]

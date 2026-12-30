@@ -121,6 +121,7 @@ pub struct Frame {
     loose_ends: usize,
     placing: Option<String>,
     hovered: Vec<String>,
+    hovered_part: Option<usize>,
     selected: Vec<usize>,
     part: Option<Part>,
     scopes: Vec<ScopeFrame>,
@@ -711,6 +712,7 @@ impl Circuit {
                 .adding
                 .clone()
                 .filter(|_| editor.mode == MouseMode::AddElm),
+            hovered_part: editor.mouse_elm,
             hovered: editor
                 .mouse_elm
                 .map(|part| editor::info_lines(&self.session.sim, Some(part), false))

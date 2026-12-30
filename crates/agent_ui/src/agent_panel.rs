@@ -745,6 +745,10 @@ pub fn init(cx: &mut App) {
                             return;
                         };
 
+                        if add_design_selection(workspace, window, cx) {
+                            return;
+                        }
+
                         let source = AgentContextSource::from_focused(workspace, window, cx);
                         let source = source.or_else(|| {
                             let cached = agent_panel.read(cx).last_context_source.clone()?;
@@ -761,59 +765,10 @@ pub fn init(cx: &mut App) {
                             return;
                         };
 
-                        if !agent_panel.focus_handle(cx).contains_focused(window, cx) {
-                            workspace.toggle_panel_focus::<AgentPanel>(window, cx);
-                        }
-
-                        agent_panel.update(cx, |panel, cx| {
+                        agent_panel.update(cx, |panel, _| {
                             panel.last_context_source = Some(source);
-                            if let Some(conversation_view) = panel.active_conversation_view() {
-                                conversation_view.update(cx, |conversation_view, cx| {
-                                    if conversation_view.active_thread().is_some() {
-                                        cx.defer_in(
-                                            window,
-                                            move |conversation_view, window, cx| {
-                                                conversation_view
-                                                    .insert_selection(selection, window, cx);
-                                            },
-                                        );
-                                    } else {
-                                        conversation_view.insert_selection(selection, window, cx);
-                                    }
-                                });
-                                return;
-                            }
-
-                            cx.defer_in(window, move |panel, window, cx| {
-                                if let Some(terminal_id) = panel.active_terminal_id()
-                                    && let Some(agent_terminal) = panel.terminals.get(&terminal_id)
-                                {
-                                    // Resolve mentions against the cwd: live cwd, else spawn dir.
-                                    let working_directory = agent_terminal
-                                        .view
-                                        .read(cx)
-                                        .terminal()
-                                        .read(cx)
-                                        .working_directory()
-                                        .or_else(|| agent_terminal.working_directory.clone());
-                                    let text = format_selection_for_terminal(
-                                        &selection,
-                                        &panel.project,
-                                        working_directory.as_deref(),
-                                        cx,
-                                    );
-                                    if !text.is_empty() {
-                                        let view = agent_terminal.view.clone();
-                                        view.update(cx, |view, cx| {
-                                            view.terminal().update(cx, |terminal, _| {
-                                                terminal.paste(&text);
-                                            });
-                                            window.focus(&view.focus_handle(cx), cx);
-                                        });
-                                    }
-                                }
-                            });
                         });
+                        insert_into_agent(workspace, selection, window, cx);
                     },
                 )
                 .register_action(|workspace, _: &menu::Cancel, _window, cx| {
@@ -829,6 +784,96 @@ pub fn init(cx: &mut App) {
         },
     )
     .detach();
+}
+
+/// Adds what the workbench in front has selected, if it shows a design and no text
+/// is in use. Returns whether it does.
+fn add_design_selection(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    let is_text_in_use = AgentContextSource::from_focused(workspace, window, cx).is_some();
+    let item = workspace.active_item(cx).filter(|_| !is_text_in_use);
+    let Some(selected) = item.and_then(|item| item.selected_design_items(cx)) else {
+        return false;
+    };
+    cx.spawn_in(window, async move |workspace, cx| {
+        let selected = selected.await;
+        workspace.update_in(cx, |workspace, window, cx| match selected {
+            Ok(items) if items.is_empty() => {
+                let message = "Select something in the design first.".to_owned();
+                workspace.show_design_notice(message, cx);
+            }
+            Ok(items) => {
+                let selection = AgentContextSelection::Design(items);
+                insert_into_agent(workspace, selection, window, cx);
+            }
+            Err(error) => workspace.show_design_notice(format!("{error:#}"), cx),
+        })
+    })
+    .detach_and_log_err(cx);
+    true
+}
+
+/// Shows the agent panel and adds a selection to the message or the terminal in it.
+fn insert_into_agent(
+    workspace: &mut Workspace,
+    selection: AgentContextSelection,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(agent_panel) = workspace.panel::<AgentPanel>(cx) else {
+        return;
+    };
+    if !agent_panel.focus_handle(cx).contains_focused(window, cx) {
+        workspace.toggle_panel_focus::<AgentPanel>(window, cx);
+    }
+
+    agent_panel.update(cx, |panel, cx| {
+        if let Some(conversation_view) = panel.active_conversation_view() {
+            conversation_view.update(cx, |conversation_view, cx| {
+                if conversation_view.active_thread().is_some() {
+                    cx.defer_in(window, move |conversation_view, window, cx| {
+                        conversation_view.insert_selection(selection, window, cx);
+                    });
+                } else {
+                    conversation_view.insert_selection(selection, window, cx);
+                }
+            });
+            return;
+        }
+
+        cx.defer_in(window, move |panel, window, cx| {
+            if let Some(terminal_id) = panel.active_terminal_id()
+                && let Some(agent_terminal) = panel.terminals.get(&terminal_id)
+            {
+                // Resolve mentions against the cwd: live cwd, else spawn dir.
+                let working_directory = agent_terminal
+                    .view
+                    .read(cx)
+                    .terminal()
+                    .read(cx)
+                    .working_directory()
+                    .or_else(|| agent_terminal.working_directory.clone());
+                let text = format_selection_for_terminal(
+                    &selection,
+                    &panel.project,
+                    working_directory.as_deref(),
+                    cx,
+                );
+                if !text.is_empty() {
+                    let view = agent_terminal.view.clone();
+                    view.update(cx, |view, cx| {
+                        view.terminal().update(cx, |terminal, _| {
+                            terminal.paste(&text);
+                        });
+                        window.focus(&view.focus_handle(cx), cx);
+                    });
+                }
+            }
+        });
+    });
 }
 
 fn format_selection_for_terminal(
@@ -866,6 +911,10 @@ fn format_selection_for_terminal(
             }
         }
         AgentContextSelection::Terminal(texts) => texts.join("\n"),
+        AgentContextSelection::Design(items) => {
+            let details = items.iter().map(|item| item.details.as_str());
+            details.collect::<Vec<_>>().join("\n")
+        }
     }
 }
 
@@ -7116,6 +7165,7 @@ mod tests {
     use project::{Project, WorktreePaths};
     use settings::{SettingsStore, WorkingDirectory};
     use std::any::Any;
+    use workspace::item::DesignItem;
 
     use serde_json::json;
     use std::path::{Path, PathBuf};
@@ -9753,6 +9803,101 @@ mod tests {
         cx.update(|window, cx| {
             assert!(editor.focus_handle(cx).is_focused(window));
         });
+    }
+
+    struct DesignTab {
+        focus_handle: FocusHandle,
+        selected: Vec<DesignItem>,
+    }
+
+    impl EventEmitter<()> for DesignTab {}
+
+    impl Focusable for DesignTab {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl Render for DesignTab {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.focus_handle)
+        }
+    }
+
+    impl workspace::Item for DesignTab {
+        type Event = ();
+
+        fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
+            "plate.sc".into()
+        }
+
+        fn selected_design_items(
+            &mut self,
+            _: &mut Context<Self>,
+        ) -> Option<Task<Result<Vec<DesignItem>>>> {
+            Some(Task::ready(Ok(self.selected.clone())))
+        }
+    }
+
+    #[gpui::test]
+    async fn test_a_selected_design_item_is_sent_with_its_measurements(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let workspace = panel.read_with(&cx, |panel, _| panel.workspace.upgrade().unwrap());
+        let tab = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let tab = cx.new(|cx| DesignTab {
+                focus_handle: cx.focus_handle(),
+                selected: Vec::new(),
+            });
+            workspace.add_item_to_active_pane(Box::new(tab.clone()), None, true, window, cx);
+            tab
+        });
+        let message_editor = panel.read_with(&cx, |panel, cx| {
+            let conversation = panel.active_conversation_view().unwrap().read(cx);
+            let thread = conversation.active_thread().unwrap().read(cx);
+            thread.message_editor.clone()
+        });
+        let add = |cx: &mut VisualTestContext| {
+            cx.focus(&tab);
+            workspace.update_in(cx, |_, window, cx| {
+                window.dispatch_action(AddSelectionToThread.boxed_clone(), cx);
+            });
+            cx.run_until_parked();
+        };
+        add(&mut cx);
+        assert_eq!(
+            message_editor.read_with(&cx, |editor, cx| editor.text(cx)),
+            ""
+        );
+
+        tab.update(&mut cx, |tab, _| {
+            tab.selected = ["Face of Body1", "Edge of Body1"]
+                .map(|name| DesignItem {
+                    abs_path: "/project/plate.sc".into(),
+                    name: name.into(),
+                    reference: "{}".into(),
+                    details: format!("{name}: 800 mm"),
+                })
+                .to_vec();
+        });
+        add(&mut cx);
+        let (contents, _) = message_editor
+            .update(&mut cx, |editor, cx| editor.contents(true, cx))
+            .await
+            .unwrap();
+        let sent: Vec<_> = contents
+            .iter()
+            .filter_map(|block| match block {
+                acp_v2::ContentBlock::Resource(resource) => match &resource.resource {
+                    acp_v2::EmbeddedResourceResource::TextResourceContents(content) => {
+                        Some(content.text.as_str())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, ["Face of Body1: 800 mm", "Edge of Body1: 800 mm"]);
     }
 
     #[gpui::test]

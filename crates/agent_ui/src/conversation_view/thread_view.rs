@@ -15039,6 +15039,13 @@ pub(crate) fn open_link(
             MentionUri::Fetch { url } => {
                 cx.open_url(url.as_str());
             }
+            MentionUri::DesignItem {
+                abs_path,
+                name,
+                reference,
+            } => {
+                workspace.show_design_item(abs_path, name, reference, window, cx);
+            }
             MentionUri::Diagnostics { .. } => {}
             MentionUri::TerminalSelection { .. } => {}
             MentionUri::GitDiff { .. } => {}

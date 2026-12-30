@@ -26,6 +26,7 @@ pub struct Frame {
     /// The class of the part that the next press places.
     pub placing: Option<SharedString>,
     pub hovered: Vec<SharedString>,
+    pub hovered_part: Option<usize>,
     pub selected: Vec<usize>,
     /// The selected part, if it is the only one.
     pub part: Option<Part>,

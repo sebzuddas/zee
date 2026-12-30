@@ -1,7 +1,8 @@
 use std::{any::Any, path::PathBuf, sync::Arc, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use engineering_engine::{DesignDocument, EngineStatus, HistoryStep, Problem, Recovery};
+use futures::channel::oneshot;
 use gpui::{
     AnyElement, App, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle, Focusable,
     KeyContext, MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, Subscription, Task,
@@ -13,8 +14,9 @@ use serde_json::Value;
 use ui::{CommonAnimationExt as _, Tooltip, prelude::*};
 use workspace::{
     CombineFiles, Item, ItemNavHistory, OpenOptions, Pane, SaveIntent, Workspace,
-    item::{ItemBufferKind, ItemEvent, ItemHandle, SaveOptions},
+    item::{DesignItem, ItemBufferKind, ItemEvent, ItemHandle, SaveOptions},
 };
+use zed_actions::agent::AddSelectionToThread;
 
 use crate::{
     BackgroundDesigns, Design, DesignEvent, Discipline, MenuChoice, PlacedMenu, Tool, ToolButton,
@@ -129,8 +131,33 @@ pub trait WorkbenchCanvas: Render + Sized {
         false
     }
 
+    /// What is selected, for an agent. The engine is asked, so that the sizes are
+    /// those of the design as it is now.
+    fn selected_items(&mut self, cx: &mut Context<Self>) -> Task<Result<Vec<SelectedItem>>>;
+
+    /// Selects an item again, and tells whether it still exists.
+    fn show_item(&mut self, reference: Value, cx: &mut Context<Self>) -> Task<Result<bool>>;
+
     /// Shows where a problem is, which can be before the first scene.
     fn show_problem(&mut self, _problem: &Problem, _cx: &mut Context<Self>) {}
+}
+
+/// Something that is selected on a canvas.
+pub struct SelectedItem {
+    pub name: SharedString,
+    /// Lets the canvas find it again.
+    pub reference: Value,
+    /// Sizes and values, with what the commands of the engine need to name it.
+    pub details: Value,
+}
+
+/// Adds the selection of a design to the message for the agent.
+pub fn add_to_agent(focus_handle: &FocusHandle) -> MenuChoice {
+    let focus_handle = focus_handle.clone();
+    MenuChoice::new("Add to Agent", move |window, cx| {
+        window.focus(&focus_handle, cx);
+        focus_handle.dispatch_action(&AddSelectionToThread, window, cx);
+    })
 }
 
 /// Shown in place of a canvas that cannot draw.
@@ -162,6 +189,8 @@ pub struct WorkbenchView<C: WorkbenchCanvas> {
     is_loading_scene: bool,
     playback: Option<Playback>,
     check: Option<Check>,
+    /// The items to select once the canvas shows the design.
+    awaited_items: Vec<(Value, oneshot::Sender<Task<Result<bool>>>)>,
     _load_scene: Task<()>,
     _subscriptions: [Subscription; 5],
 }
@@ -271,6 +300,7 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
             is_loading_scene: false,
             playback: None,
             check: None,
+            awaited_items: Vec::new(),
             _load_scene: Task::ready(()),
             _subscriptions: subscriptions,
         }
@@ -304,6 +334,17 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
         cx.emit(WorkbenchViewEvent::UpdateTab);
     }
 
+    fn show_awaited_items(&mut self, cx: &mut Context<Self>) {
+        for (reference, shown) in std::mem::take(&mut self.awaited_items) {
+            let found = self
+                .canvas
+                .update(cx, |canvas, cx| canvas.show_item(reference, cx));
+            if shown.send(found).is_err() {
+                log::debug!("nobody waits for the item any more");
+            }
+        }
+    }
+
     fn load_scene(&mut self, cx: &mut Context<Self>) {
         let design = self.design.read(cx);
         let (Some(session), Some(document)) = (design.session().cloned(), design.document(cx))
@@ -332,6 +373,7 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
                         this.scene_error = None;
                         this.canvas
                             .update(cx, |canvas, cx| canvas.show_scene(Arc::new(scene), cx));
+                        this.show_awaited_items(cx);
                     }
                     Err(error) => {
                         let path = this.design.read(cx).abs_path().display();
@@ -1247,6 +1289,57 @@ impl<C: WorkbenchCanvas> Item for WorkbenchView<C> {
     fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
         let path = self.design.read(cx).abs_path();
         Some(SharedString::new(path.to_string_lossy()))
+    }
+
+    fn selected_design_items(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<Vec<DesignItem>>>> {
+        let design = self.design.read(cx);
+        let session = design.session().filter(|_| design.is_ready(cx));
+        let Some(session) = session.filter(|_| self.has_scene) else {
+            let error = anyhow!("{} is not open yet.", design.file_name());
+            return Some(Task::ready(Err(error)));
+        };
+        let abs_path = design.abs_path().to_path_buf();
+        let version = session.read(cx).design_version();
+        let source = format!(
+            "The user selected this in {} ({}, design version {version}):",
+            abs_path.display(),
+            C::DISCIPLINE.kind.title(),
+        );
+        let items = self
+            .canvas
+            .update(cx, |canvas, cx| canvas.selected_items(cx));
+        Some(cx.background_spawn(async move {
+            let items = items.await?.into_iter().map(|item| {
+                let details = serde_json::to_string_pretty(&item.details)?;
+                Ok(DesignItem {
+                    abs_path: abs_path.clone(),
+                    details: format!("{source}\n{}\n{details}", item.name),
+                    name: item.name,
+                    reference: item.reference.to_string(),
+                })
+            });
+            items.collect()
+        }))
+    }
+
+    fn show_design_item(
+        &mut self,
+        reference: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<bool>>> {
+        let reference = match serde_json::from_str(reference) {
+            Ok(reference) => reference,
+            Err(error) => return Some(Task::ready(Err(error.into()))),
+        };
+        let (shown, found) = oneshot::channel();
+        self.awaited_items.push((reference, shown));
+        if self.has_scene && self.design.read(cx).is_ready(cx) {
+            self.show_awaited_items(cx);
+        }
+        Some(cx.spawn(async move |_, _| found.await?.await))
     }
 
     fn active_project_path(&self, cx: &App) -> Option<ProjectPath> {

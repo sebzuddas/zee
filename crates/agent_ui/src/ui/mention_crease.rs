@@ -209,6 +209,13 @@ fn open_mention_uri(
         MentionUri::Fetch { url } => {
             cx.open_url(url.as_str());
         }
+        MentionUri::DesignItem {
+            abs_path,
+            name,
+            reference,
+        } => {
+            workspace.show_design_item(abs_path, name, reference, window, cx);
+        }
         MentionUri::PastedImage { .. }
         | MentionUri::Selection { abs_path: None, .. }
         | MentionUri::Diagnostics { .. }

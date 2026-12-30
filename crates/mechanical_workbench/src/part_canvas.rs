@@ -6,8 +6,8 @@ use engineering_engine::{
     solidcraft::{SolidCraft, is_step, is_step_extension},
 };
 use engineering_workbench::{
-    Design, DesignEvent, Discipline, FieldEditor, MenuChoice, PlacedMenu, Redo, Tool, ToolButton,
-    Undo, ViewCube, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit,
+    Design, DesignEvent, Discipline, FieldEditor, MenuChoice, PlacedMenu, Redo, SelectedItem, Tool,
+    ToolButton, Undo, ViewCube, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit,
     camera::{Camera, Extent, Plane, Segment, add, scaled},
     canvas_error, grid_step, render_view_cube,
 };
@@ -1329,6 +1329,14 @@ impl WorkbenchCanvas for PartCanvas {
 
     fn needs_panel(&self) -> bool {
         self.tools.needs_panel() || self.is_sculpting() || self.renders.is_open()
+    }
+
+    fn selected_items(&mut self, cx: &mut Context<Self>) -> Task<Result<Vec<SelectedItem>>> {
+        self.describe_selection(cx)
+    }
+
+    fn show_item(&mut self, reference: Value, cx: &mut Context<Self>) -> Task<Result<bool>> {
+        Task::ready(self.select_again(reference, cx))
     }
 
     fn select_step(&mut self, step: &HistoryStep, cx: &mut Context<Self>) {
@@ -5865,5 +5873,57 @@ mod tests {
             view.save(SaveOptions::default(), project, window, cx)
         });
         save.await.unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_a_face_goes_to_the_agent_and_is_found_again(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let commands = json!({ "commands": [
+            { "command": "sketch.create", "params": { "plane": "XY" } },
+            { "command": "sketch.rectangle.two_point",
+              "params": { "p0": [0, 0], "p1": [40, 20] } },
+            { "command": "solid.extrude", "params": { "distance": 10 } },
+        ] });
+        part.change("batch", commands);
+        part.look_down();
+        part.right_click([10., 10.]);
+        part.click_on("MENU_ITEM-Add to Agent");
+        assert!(!part.shows_entry("Add to Agent"));
+
+        let selected = |part: &mut TestPart| {
+            part.view
+                .update(part.cx, |view, cx| view.selected_design_items(cx).unwrap())
+        };
+        let items = selected(&mut part).await.unwrap();
+        assert_eq!(items.len(), 1);
+        let face = items[0].clone();
+        assert_eq!(face.name, "Face of Body1");
+        assert!(face.details.contains("800"), "{face:?}");
+
+        let show = |part: &mut TestPart| {
+            part.canvas
+                .update(part.cx, |canvas, _| canvas.tools.selection.clear());
+            part.view.update(part.cx, |view, cx| {
+                view.show_design_item(&face.reference, cx).unwrap()
+            })
+        };
+        assert!(show(&mut part).await.unwrap());
+        assert_eq!(
+            selected(&mut part).await.unwrap()[0].reference,
+            face.reference
+        );
+
+        // The face moves up with the thickness and is still the same one.
+        let thicker = json!({ "feature": 2, "set": { "extent": { "distance": 25 } } });
+        part.change("timeline.edit", thicker);
+        assert!(show(&mut part).await.unwrap());
+        let moved = selected(&mut part).await.unwrap();
+        let place: Value = serde_json::from_str(&moved[0].reference).unwrap();
+        assert_eq!(place["point"][2], json!(25.0), "{moved:?}");
+
+        part.change("timeline.delete", json!({ "features": [2] }));
+        assert!(!show(&mut part).await.unwrap());
     }
 }

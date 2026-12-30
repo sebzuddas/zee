@@ -7,13 +7,13 @@ use std::{
 };
 
 use engineering_engine::EngineSession;
-use gpui::{Bounds, Entity, Pixels, Task, Window};
+use gpui::{Bounds, Entity, FocusHandle, Pixels, Point, Task, Window};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use ui::{Checkbox, ContextMenu, PopoverMenu, ToggleState, Tooltip, prelude::*};
 
 use crate::{
-    Design, FieldEditor, SliderMove, editable_value,
+    Design, FieldEditor, PlacedMenu, SliderMove, add_to_agent, editable_value,
     scope::{SCOPE_HEIGHT, Scope, ScopeCursor},
     slider,
 };
@@ -94,6 +94,7 @@ pub struct Live<F> {
     /// The part and the row of the value that a person types.
     pub editing: Option<(usize, FieldEditor)>,
     pub(crate) scope_cursor: Option<ScopeCursor>,
+    item_menu: Option<PlacedMenu>,
     last_frame_at: Option<Instant>,
     /// The frame that the simulator works on. It gets one request at a time,
     /// so that it cannot fall behind.
@@ -115,6 +116,7 @@ impl<F: LiveFrame> Live<F> {
             bounds: Bounds::default(),
             editing: None,
             scope_cursor: None,
+            item_menu: None,
             last_frame_at: None,
             frame_request: None,
             has_failed: false,
@@ -137,6 +139,10 @@ impl<F: LiveFrame> Live<F> {
 
     pub fn is_running(&self) -> bool {
         self.frame.as_ref().is_some_and(|frame| frame.is_running())
+    }
+
+    pub fn render_item_menu(&self) -> Option<impl IntoElement + use<F>> {
+        self.item_menu.as_ref().map(PlacedMenu::render)
     }
 
     /// Asks for frames again after one failed.
@@ -164,6 +170,27 @@ pub trait LiveCanvas: Sized + 'static {
     fn session(&self, cx: &App) -> Option<Entity<EngineSession>> {
         let design = self.live().design.read(cx);
         design.session().filter(|_| design.is_ready(cx)).cloned()
+    }
+
+    /// Opens the menu for what is selected.
+    fn open_item_menu(
+        &mut self,
+        position: Point<Pixels>,
+        focus_handle: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&focus_handle, cx);
+        let menu = PlacedMenu::open(
+            vec![vec![add_to_agent(&focus_handle)]],
+            position,
+            focus_handle,
+            window,
+            cx,
+            |this: &mut Self| this.live_mut().item_menu = None,
+        );
+        self.live_mut().item_menu = Some(menu);
+        cx.notify();
     }
 
     /// Notes where the canvas is, and keeps a simulation going that runs. A

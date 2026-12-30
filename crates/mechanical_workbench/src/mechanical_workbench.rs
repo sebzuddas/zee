@@ -19,6 +19,7 @@ mod part_canvas;
 mod part_renderer;
 mod picking;
 mod pictures;
+mod references;
 mod remarks;
 mod renders;
 mod section;

@@ -24,6 +24,14 @@ Agents can use every engineering workbench: Electrical and Mechanical CAD, Elect
 
 To simulate a circuit, an agent uses Electronics Simulation. KiCad files in Electrical CAD are for the schematic and the board.
 
+## Point something out to an agent
+
+Right-click a face, a resistor, a link, or anything else that is selected, and choose **Add to Agent**. The shortcut is Cmd->. The item appears by name in the text box of the Agent panel, and it can be deleted there like text. Several selected items are added together.
+
+With the message, the agent gets the file, the measurements with their units, and what the commands of the workbench need to name the item. A click on the name, also in a message that was sent, opens the design and selects the item again. If the item is gone, Zee says so.
+
+A wing, a propeller, a heat study, or a controller is added as a whole. Agents outside Zee do not get these items, because they have no text box in Zee. In a terminal of the Agent panel, the details are pasted as text.
+
 ## See what agents did
 
 Choose **View > Agent Activity**. It lists commands, checks, saves, undone steps, and the answers to Zee's questions for the open project. The record is `agent_activity.jsonl` in the data folder. At 10 MB it is set aside, and only one older record is kept.

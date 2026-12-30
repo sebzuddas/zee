@@ -1,11 +1,91 @@
-use crate::{NewFile, Pane, ToggleFileFinder, Workspace};
+use crate::{NewFile, Pane, Toast, ToggleFileFinder, Workspace, notifications::NotificationId};
+use anyhow::Result;
 use collections::BTreeMap;
 use db::kvp::KeyValueStore;
-use gpui::{App, Entity, Focusable, Global, StatefulInteractiveElement, WeakEntity};
+use gpui::{App, Entity, Focusable, Global, StatefulInteractiveElement, Task, WeakEntity};
+use std::path::PathBuf;
 use ui::{Disclosure, Headline, Tab, TabBar, Tooltip, prelude::*};
 use util::{ResultExt as _, rel_path::RelPath};
 
 const OPEN_GROUPS_KEY: &str = "workbench_groups";
+
+struct DesignItemNotice;
+
+impl Workspace {
+    /// Shows a short message about something that was to be found in a design.
+    pub fn show_design_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        let id = NotificationId::unique::<DesignItemNotice>();
+        self.show_toast(Toast::new(id, message).autohide(), cx);
+    }
+
+    /// Selects an item in its design, which opens if no tab shows it.
+    pub fn show_design_item(
+        &mut self,
+        abs_path: PathBuf,
+        name: String,
+        reference: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = abs_path.file_name().unwrap_or_default().to_string_lossy();
+        let gone = format!("{name} is no longer in {file}, or it has moved.");
+        let path = self
+            .project()
+            .read(cx)
+            .project_path_for_absolute_path(&abs_path, cx);
+        let Some(path) = path else {
+            self.show_design_notice(format!("{file} is not in this project."), cx);
+            return;
+        };
+        let tabs: Vec<_> = self
+            .items(cx)
+            .filter(|item| item.project_path(cx).as_ref() == Some(&path))
+            .map(|item| item.boxed_clone())
+            .collect();
+        for tab in tabs {
+            if let Some(found) = tab.show_design_item(&reference, cx) {
+                self.reveal_item(tab.as_ref(), window, cx);
+                Self::tell_if_gone(found, gone, window, cx);
+                return;
+            }
+        }
+        let kinds = WorkbenchKind::all_for_path(&path.path, cx);
+        let Some(kind) = kinds
+            .into_iter()
+            .find(|kind| *kind != WorkbenchKind::Programming)
+        else {
+            self.show_design_notice(format!("No workbench opens {file}."), cx);
+            return;
+        };
+        let opened = self.open_path_in_workbench(kind, path, window, cx);
+        let found = cx.spawn(async move |_, cx| {
+            let item = opened.await?;
+            let found = cx.update(|cx| item.show_design_item(&reference, cx));
+            match found {
+                Some(found) => found.await,
+                None => Ok(false),
+            }
+        });
+        Self::tell_if_gone(found, gone, window, cx);
+    }
+
+    fn tell_if_gone(
+        found: Task<Result<bool>>,
+        gone: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let message = match found.await {
+                Ok(true) => return Ok(()),
+                Ok(false) => gone,
+                Err(error) => format!("{error:#}"),
+            };
+            this.update(cx, |this, cx| this.show_design_notice(message, cx))
+        })
+        .detach_and_log_err(cx);
+    }
+}
 
 /// The workbenches of one discipline or topic, in the order of the work.
 struct WorkbenchGroup {

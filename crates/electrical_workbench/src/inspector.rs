@@ -194,6 +194,19 @@ impl ItemProperties {
         (self.kind == "symbol" && !reference.starts_with('#')).then(|| SharedString::new(reference))
     }
 
+    /// Every property that a person sees, with its unit.
+    pub fn shown_values(&self) -> Value {
+        let shown = self
+            .properties
+            .iter()
+            .filter(|property| property.is_shown());
+        let values = shown.map(|property| {
+            let value = property.display_value().into();
+            (property.name.to_string(), value)
+        });
+        Value::Object(values.collect())
+    }
+
     /// The kind of the item with what tells it from others, such as `Pad 1 · VCC`.
     pub fn title(&self) -> String {
         let text = |name: &str| {

@@ -4,10 +4,13 @@ use anyhow::Result;
 use engineering_engine::DesignDocument;
 use engineering_workbench::{
     Applied as _, Chart, ChartCursor, ChartEvent, ChartHold, Design, DesignEvent, Discipline, Live,
-    LiveCanvas, LiveFrame as _, MenuChoice, Tool, ToolButton, WorkbenchCanvas, ZoomIn, ZoomOut,
-    render_chart,
+    LiveCanvas, LiveFrame as _, MenuChoice, SelectedItem, Tool, ToolButton, WorkbenchCanvas,
+    ZoomIn, ZoomOut, render_chart,
 };
-use gpui::{Entity, FocusHandle, MouseButton, RenderImage, Subscription, Window, canvas, deferred};
+use gpui::{
+    Entity, FocusHandle, MouseButton, MouseDownEvent, RenderImage, Subscription, Task, Window,
+    canvas, deferred,
+};
 use serde_json::{Map, Value, json};
 use ui::prelude::*;
 
@@ -517,6 +520,27 @@ impl<S: Study> WorkbenchCanvas for StudyCanvas<S> {
             .into_any_element()
     }
 
+    /// A study has no parts to select, so it counts as a whole.
+    fn selected_items(&mut self, cx: &mut Context<Self>) -> Task<Result<Vec<SelectedItem>>> {
+        let Some(session) = self.session(cx) else {
+            return Task::ready(Ok(Vec::new()));
+        };
+        let study = session.update(cx, |session, cx| {
+            session.query_as::<Value>("read_study", json!({}), cx)
+        });
+        cx.background_spawn(async move {
+            Ok(vec![SelectedItem {
+                name: S::DISCIPLINE.kind.title().into(),
+                reference: Value::Null,
+                details: study.await?,
+            }])
+        })
+    }
+
+    fn show_item(&mut self, _: Value, _: &mut Context<Self>) -> Task<Result<bool>> {
+        Task::ready(Ok(true))
+    }
+
     fn is_typing(&self, _: &App) -> bool {
         self.live.editing.is_some() || self.preview.as_ref().is_some_and(Preview::is_typing)
     }
@@ -557,11 +581,19 @@ impl<S: Study> Render for StudyCanvas<S> {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| window.focus(&this.focus_handle, cx)),
                         )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                let focus_handle = this.focus_handle.clone();
+                                this.open_item_menu(event.position, focus_handle, window, cx)
+                            }),
+                        )
                         .children(self.render_flow(cx))
                         .child(self.render_charts(cx)),
                 ),
             )
             .children(card)
+            .children(self.live.render_item_menu())
     }
 }
 

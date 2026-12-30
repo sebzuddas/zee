@@ -75,6 +75,12 @@ pub enum MentionUri {
         source: String,
         skill_file_path: PathBuf,
     },
+    /// Something in an engineering design, such as a face or a resistor.
+    DesignItem {
+        abs_path: PathBuf,
+        name: String,
+        reference: String,
+    },
 }
 
 impl MentionUri {
@@ -240,6 +246,17 @@ impl MentionUri {
                 } else if path.starts_with("/agent/merge-conflict") {
                     let file_path = single_query_param(&url, "path")?.unwrap_or_default();
                     Ok(Self::MergeConflict { file_path })
+                } else if path.starts_with("/agent/design-item") {
+                    validate_query_params(&url, &["path", "name", "reference"])?;
+                    let parameter = |name: &'static str| {
+                        query_param(&url, name)
+                            .with_context(|| format!("Missing {name} for design item"))
+                    };
+                    Ok(Self::DesignItem {
+                        abs_path: parameter("path")?.into(),
+                        name: parameter("name")?,
+                        reference: parameter("reference")?,
+                    })
                 } else if path.starts_with("/agent/skill") {
                     let mut name = None;
                     let mut source = None;
@@ -317,7 +334,8 @@ impl MentionUri {
         match self {
             MentionUri::File { abs_path }
             | MentionUri::Directory { abs_path }
-            | MentionUri::Symbol { abs_path, .. } => Some(abs_path),
+            | MentionUri::Symbol { abs_path, .. }
+            | MentionUri::DesignItem { abs_path, .. } => Some(abs_path),
             MentionUri::Selection { abs_path, .. } => abs_path.as_deref(),
             MentionUri::Skill {
                 skill_file_path, ..
@@ -366,7 +384,7 @@ impl MentionUri {
                 ..
             } => selection_name(path.as_deref(), line_range),
             MentionUri::Fetch { url } => url.to_string(),
-            MentionUri::Skill { name, .. } => name.clone(),
+            MentionUri::Skill { name, .. } | MentionUri::DesignItem { name, .. } => name.clone(),
         }
     }
 
@@ -430,6 +448,9 @@ impl MentionUri {
             MentionUri::Skill {
                 skill_file_path, ..
             } => Some(skill_file_path.to_string_lossy().into_owned().into()),
+            MentionUri::DesignItem { abs_path, name, .. } => {
+                Some(format!("{name} in {}", abs_path.display()).into())
+            }
             _ => None,
         }
     }
@@ -452,6 +473,7 @@ impl MentionUri {
             MentionUri::GitDiff { .. } => IconName::GitBranch.path().into(),
             MentionUri::MergeConflict { .. } => IconName::GitMergeConflict.path().into(),
             MentionUri::Skill { .. } => IconName::Sparkle.path().into(),
+            MentionUri::DesignItem { .. } => IconName::Crosshair.path().into(),
         }
     }
 
@@ -581,6 +603,18 @@ impl MentionUri {
                     .append_pair("name", name)
                     .append_pair("source", source)
                     .append_pair("path", &skill_file_path.to_string_lossy());
+                url
+            }
+            MentionUri::DesignItem {
+                abs_path,
+                name,
+                reference,
+            } => {
+                let mut url = Url::parse("zed:///agent/design-item").unwrap();
+                url.query_pairs_mut()
+                    .append_pair("path", &abs_path.to_string_lossy())
+                    .append_pair("name", name)
+                    .append_pair("reference", reference);
                 url
             }
         }
@@ -1407,6 +1441,19 @@ mod tests {
         let parsed = MentionUri::parse(&serialized, PathStyle::local()).unwrap();
 
         assert_eq!(parsed, skill_uri);
+    }
+
+    #[test]
+    fn test_a_design_item_keeps_its_name_and_reference() {
+        let item = MentionUri::DesignItem {
+            abs_path: PathBuf::from(path!("/parts & boards/plate 1.sc")),
+            name: "Face of Body1 (top) & 50%".to_string(),
+            reference: r#"{"type":"face","point":[1.5,-2,0]}"#.to_string(),
+        };
+        let parsed = MentionUri::parse(item.to_uri().as_str(), PathStyle::local()).unwrap();
+        assert_eq!(parsed, item);
+        let unnamed = "zed:///agent/design-item?path=/plate.sc";
+        assert!(MentionUri::parse(unnamed, PathStyle::local()).is_err());
     }
 
     #[test]
