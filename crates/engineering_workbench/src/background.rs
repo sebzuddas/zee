@@ -15,14 +15,14 @@ use gpui::{
 use project::{Project, ProjectPath};
 use workspace::Workspace;
 
-use crate::{Design, Discipline, Jobs, design::Opener};
+use crate::{CreateDesign, Design, Discipline, Jobs, design::Opener};
 
 /// An engine takes memory, so a design without changes closes when no agent
 /// used it for this long.
 const IDLE_TIME: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Default)]
-struct Disciplines(Vec<Discipline>);
+struct Disciplines(Vec<(Discipline, Option<CreateDesign>)>);
 
 impl Global for Disciplines {}
 
@@ -42,9 +42,23 @@ struct BackgroundDesign {
     _changes: Subscription,
 }
 
-/// Lets designs of a discipline open without a tab.
-pub fn register_discipline(discipline: Discipline, cx: &mut App) {
-    cx.default_global::<Disciplines>().0.push(discipline);
+/// Lets designs of a discipline open without a tab, and agents create them.
+pub fn register_discipline(discipline: Discipline, create: Option<CreateDesign>, cx: &mut App) {
+    let disciplines = &mut cx.default_global::<Disciplines>().0;
+    disciplines.push((discipline, create));
+}
+
+/// The discipline whose workbench opens files with this extension.
+fn discipline_for(extension: Option<&str>, cx: &App) -> Option<(Discipline, Option<CreateDesign>)> {
+    let disciplines = cx.try_global::<Disciplines>().into_iter();
+    let mut disciplines = disciplines.flat_map(|disciplines| &disciplines.0);
+    let found = disciplines.find(|(discipline, _)| discipline.kind.accepts_extension(extension));
+    found.copied()
+}
+
+/// How a workbench creates an empty design whose files have this extension.
+pub fn creator_for(extension: &str, cx: &App) -> Option<CreateDesign> {
+    discipline_for(Some(extension), cx)?.1
 }
 
 pub(crate) fn init(cx: &mut App) {
@@ -235,12 +249,9 @@ pub async fn open_in_background(
     cx: &mut AsyncApp,
 ) -> Result<Entity<EngineSession>> {
     let opener = cx.update(|cx| {
-        let extension = path.path.extension();
-        let disciplines = cx.try_global::<Disciplines>().into_iter();
-        let mut disciplines = disciplines.flat_map(|disciplines| &disciplines.0);
-        let found = disciplines.find(|discipline| discipline.kind.accepts_extension(extension));
+        let found = discipline_for(path.path.extension(), cx);
         found
-            .copied()
+            .map(|(discipline, _)| discipline)
             .with_context(|| format!("No workbench opens {}.", path.path.as_unix_str()))
     })?;
     open_with(project, path, opener.into(), cx).await
@@ -248,9 +259,7 @@ pub async fn open_in_background(
 
 /// Whether a workbench opens files with this extension.
 pub fn has_workbench(extension: &str, cx: &App) -> bool {
-    let disciplines = cx.try_global::<Disciplines>().into_iter();
-    let mut disciplines = disciplines.flat_map(|disciplines| &disciplines.0);
-    disciplines.any(|discipline| discipline.kind.accepts_extension(Some(extension)))
+    discipline_for(Some(extension), cx).is_some()
 }
 
 /// Like [`open_in_background`], with a tool that has no workbench.

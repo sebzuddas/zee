@@ -34,6 +34,10 @@ pub(crate) struct ToolFolder {
     #[serde(default)]
     pub engine: String,
     pub extensions: Vec<String>,
+    /// The types of the files of a new design, if they are not only the first of
+    /// the extensions.
+    #[serde(default)]
+    pub creates: Vec<String>,
     pub purpose: String,
     /// The path of the program in the folder of a tool that a project brings.
     #[serde(default)]

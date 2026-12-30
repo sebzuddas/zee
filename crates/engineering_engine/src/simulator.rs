@@ -9,8 +9,11 @@ use util::command::new_command;
 
 use crate::{
     CommandDefinition, Connection, DesignDocument, DesignState, EngineAdapter, OpenedProject,
-    Recovery, SaveMode, SaveOutcome,
+    Problem, Recovery, SaveMode, SaveOutcome,
 };
+
+/// Runs a simulation for some simulated time.
+const ADVANCE: &str = "advance";
 
 /// A simulator that keeps going while a person changes the design. The programs
 /// are in Zee's `tooling` folder and speak JSON-RPC without MCP.
@@ -120,10 +123,24 @@ struct State {
 }
 
 #[derive(Deserialize)]
-struct CatalogueEntry {
-    class: SharedString,
+struct Offered {
     name: SharedString,
-    group: SharedString,
+    title: SharedString,
+    description: SharedString,
+    arguments: Value,
+    read_only: bool,
+}
+
+#[derive(Deserialize)]
+struct Found {
+    is_error: bool,
+    text: SharedString,
+}
+
+/// The reply to a slice of a run.
+#[derive(Deserialize)]
+struct Slice {
+    is_done: bool,
 }
 
 impl Simulator {
@@ -201,8 +218,6 @@ impl EngineAdapter for Simulator {
         Connection::spawn(new_command(&self.executable), executor)
     }
 
-    /// The commands are the parts that can be placed, by their classes. Some
-    /// simulators have none.
     fn open<'a>(
         &'a self,
         connection: &'a Connection,
@@ -216,18 +231,17 @@ impl EngineAdapter for Simulator {
                 "materials": materials,
             });
             let state = Self::ask(connection, "open", open).await?;
-            let entries: Vec<CatalogueEntry> =
-                Self::ask(connection, "catalogue", json!({})).await?;
+            let offered: Vec<Offered> = Self::ask(connection, "commands", json!({})).await?;
             Ok(OpenedProject {
-                commands: entries
+                commands: offered
                     .into_iter()
-                    .map(|entry| CommandDefinition {
-                        name: entry.class,
-                        title: entry.name,
-                        description: SharedString::default(),
-                        group: entry.group,
-                        arguments: Value::Null,
-                        read_only: false,
+                    .map(|command| CommandDefinition {
+                        name: command.name,
+                        title: command.title,
+                        description: command.description,
+                        group: SharedString::default(),
+                        arguments: command.arguments,
+                        read_only: command.read_only,
                     })
                     .collect(),
                 state: self.design_state(state),
@@ -292,6 +306,37 @@ impl EngineAdapter for Simulator {
         async { Ok(Vec::new()) }.boxed()
     }
 
+    fn can_check(&self) -> bool {
+        true
+    }
+
+    fn check<'a>(
+        &'a self,
+        connection: &'a Connection,
+        _document: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Problem>>> {
+        async move {
+            let found: Vec<Found> = Self::ask(connection, "problems", json!({})).await?;
+            let found = found.into_iter();
+            Ok(found
+                .map(|Found { is_error, text }| Problem {
+                    is_error,
+                    text,
+                    items: Vec::new(),
+                    document: None,
+                    position: None,
+                })
+                .collect())
+        }
+        .boxed()
+    }
+
+    fn runs_beside_changes(&self, command: &str) -> bool {
+        command == ADVANCE
+    }
+
+    /// A run for a simulated time comes in slices, so that the canvas gets its
+    /// frames in between. Dropping the future ends the run.
     fn run_raw(
         &self,
         connection: &Connection,
@@ -299,6 +344,15 @@ impl EngineAdapter for Simulator {
         arguments: Value,
     ) -> BoxFuture<'static, Result<String>> {
         let reply = connection.request(command, arguments);
-        async move { Ok(reply.await?.get().to_owned()) }.boxed()
+        let requests = connection.requests().clone();
+        let is_run = command == ADVANCE;
+        async move {
+            let mut reply = reply.await?;
+            while is_run && !serde_json::from_str::<Slice>(reply.get())?.is_done {
+                reply = requests.request("advance_on", json!({})).await?;
+            }
+            Ok(reply.get().to_owned())
+        }
+        .boxed()
     }
 }

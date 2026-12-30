@@ -1,0 +1,10 @@
+# How agents work with this tool. The engine lists only what agents can use, and a
+# command without an entry asks.
+title = "Wing Design"
+engine = "Zee Wing"
+extensions = ["wing"]
+purpose = "Calculates lift, drag, stall, and moments of wings and hydrofoils in air, water, or another fluid."
+
+[commands]
+read = ["read_study", "read_plot"]
+edit = ["set_values", "show_plot", "compare", "stop_comparing", "import_aerofoil"]

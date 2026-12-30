@@ -119,3 +119,67 @@ fn test_unsaved_work_outlives_the_process() {
     fs::write(test.file(), "{ \"version\": 2 }").unwrap();
     assert!(test.try_to("reopen", json!({ "is_on": true })).is_err());
 }
+
+fn has_no_problems(test: &mut Test) {
+    let commands = test.ask("commands", json!({}));
+    for command in commands.as_array().unwrap() {
+        assert!(
+            command["description"].as_str().unwrap().len() > 20,
+            "{command}"
+        );
+    }
+    assert!(test.ask("problems", json!({})).is_array());
+}
+
+#[test]
+fn test_an_agent_designs_a_controller_by_names() {
+    let mut test = Test::new("a.control", "{\"version\": 1}");
+    has_no_problems(&mut test);
+    let before = test.ask("read_study", json!({}));
+    let limits = test.ask("read_study", json!({ "section": "controller" }));
+    assert!(limits["sections"][0]["choices"].is_object(), "{limits}");
+    let wrong = json!({ "values": [
+        { "section": "Test", "name": "Disturbance", "value": 2 },
+        { "section": "Test", "name": "Weather", "value": 2 },
+    ] });
+    assert!(test.try_to("set_values", wrong).is_err());
+    assert_eq!(test.ask("read_study", json!({})), before);
+    test.ask("tune", json!({ "style": "calm" }));
+    let best = test.ask("find_best_controller", json!({}));
+    assert!(best.get("chart").is_none());
+    test.ask(
+        "use_controller",
+        json!({ "controller": best["controller"] }),
+    );
+    let code = test.ask("export", json!({ "id": "python", "name": "loop" }));
+    assert!(code["files"][0]["text"].as_str().unwrap().len() > 100);
+}
+
+#[test]
+fn test_an_agent_designs_a_wing_and_a_heat_sink_by_names() {
+    let mut test = Test::new("a.wing", "{\"version\": 1}");
+    has_no_problems(&mut test);
+    let changed = test.ask(
+        "set_values",
+        json!({ "values": [{ "section": "Wind Tunnel", "name": "Angle", "value": 4 }] }),
+    );
+    assert!(changed.to_string().contains("\"Angle"), "{changed}");
+    test.ask("compare", json!({ "name": "Before" }));
+    let polar = test.ask("read_plot", json!({ "id": "lift", "rows": 5 }));
+    assert_eq!(polar["csv"].as_str().unwrap().lines().count(), 6, "{polar}");
+    assert!(
+        test.try_to("read_plot", json!({ "id": "weather" }))
+            .is_err()
+    );
+    test.ask("stop_comparing", json!({}));
+
+    let mut test = Test::new("a.heat", "{\"version\": 1}");
+    has_no_problems(&mut test);
+    let read = test.ask("read_study", json!({}));
+    assert!(read.to_string().contains("Junction"), "{read}");
+    test.ask("tune", json!({ "style": "sink" }));
+
+    let mut test = Test::new("a.propeller", "{\"version\": 1}");
+    has_no_problems(&mut test);
+    assert!(test.ask("read_study", json!({}))["plots"][0]["is_calculated"].is_boolean());
+}

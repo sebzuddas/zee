@@ -79,6 +79,16 @@ Mechanical CAD runs the official release of [SolidCraft](https://github.com/tang
 
 Drawings are in `sheet.rs`, which reads the engine's `drawing.scene` into shapes in millimetres on paper, and `sheet_view.rs`, which has the tools and the panel. The engine lays out the sheet, so that the exported files match what Zee shows. While a drawing is open, the engine's undo covers that drawing only.
 
+## Simulator kit
+
+`tooling/simulator_kit` is the library that Zee's own simulators share: the loop that reads requests and copies unsaved work, the description of commands for agents, values by their names, and runs for a simulated time.
+
+A canvas and an agent use one process. The canvas sends mouse input and row numbers, and an agent sends the commands that `commands` lists, which use the same code underneath. Each change of an agent is one step to undo, and an error leaves nothing behind. `problems` is what `check` shows an agent.
+
+`advance` runs for simulated seconds in slices of 40 ms. A reply with `is_done: false` asks for `advance_on`, and in between the canvas gets its frames. Only the simulation decides how long a step is, so the result does not depend on the slices. A run ends when the person runs or changes the design, and a second run is refused while one is going on.
+
+Each simulator has a tool folder in `assets/engineering_tools`. A new command needs an entry in its `tool.toml`, or a test fails.
+
 ## Circuit simulator
 
 Electronics Simulation runs `zee-circuit`, a small program in `tooling/circuitjs` around a pinned revision of [circuitjs-rs](https://github.com/xVanTuring/circuitjs-rs), the Rust port of Falstad's simulator. `tooling/circuitjs/build` tests it and builds it in `~/Library/Caches/zee-tooling`, and does nothing when the result is current. To use another build, set `ZEE_CIRCUITJS` to its path.
@@ -111,9 +121,9 @@ What the two simulators share on the side of Zee is in `engineering_workbench`: 
 
 ## Studies
 
-Control Design, Wing Design, and Propeller Design run `zee-studies`, a program in `tooling/studies` without other engines behind it. `tooling/studies/build` tests it and builds it, and `ZEE_STUDIES` names another build. It opens `.control`, `.wing`, and `.propeller` files, which are JSON and only need `{"version": 1}`; the extension chooses the kind.
+Control Design, Wing Design, Propeller Design, and Heat Transfer run `zee-studies`, a program in `tooling/studies` without other engines behind it. `tooling/studies/build` tests it and builds it, and `ZEE_STUDIES` names another build. It opens `.control`, `.wing`, `.propeller`, and `.heat` files, which are JSON and only need `{"version": 1}`; the extension chooses the kind.
 
-A study is a `Subject` in `document.rs`: a list of fields, and what follows from them. The frame carries the sections, sliders, charts, and warnings ready to show, so a new value or chart needs no change in Zee. `plots()` names the charts and the layouts, and the file keeps which are shown. A chart can have handles: Zee sends `drag` with the chart, the handle, and the place, and `is_first` starts a new step to undo. On the side of Zee, `study_workbench` draws all three with one canvas, and `engineering_workbench/src/chart.rs` draws the charts. `table` returns one chart as CSV. What wings and propellers share, such as test conditions, sweeps, comparisons, and imported aerofoils, is in `flow/study.rs`.
+A study is a `Subject` in `document.rs`: a list of fields, and what follows from them. The frame carries the sections, sliders, charts, and warnings ready to show, so a new value or chart needs no change in Zee. `plots()` names the charts and the layouts, and the file keeps which are shown. A chart can have handles: Zee sends `drag` with the chart, the handle, and the place, and `is_first` starts a new step to undo. On the side of Zee, `study_workbench` draws them all with one canvas, and `engineering_workbench/src/chart.rs` draws the charts. `table` returns one chart as CSV. What wings and propellers share, such as test conditions, sweeps, comparisons, and imported aerofoils, is in `flow/study.rs`.
 
 - `control`: the plants, both controllers, the simulation, and the exports. Its tests compile the exported C and run the exported Python, so they need `cc` and `python3`.
   `formula.rs` reads transfer functions, `linear.rs` has poles, zeros, and blocks, `plots.rs` draws the charts of the loop, and `optimise.rs` searches. Everything works on factored poles and zeros (`Zpk`), because the coefficients of long polynomials lose their digits.

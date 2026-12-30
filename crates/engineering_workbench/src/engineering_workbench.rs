@@ -49,7 +49,8 @@ use workspace::{
 pub use agent_rules::{AgentRules, UndoLabel, allow_saves, allow_tool, set_undo_label};
 pub use apply::{Applied, applied_line};
 pub use background::{
-    BackgroundDesigns, has_workbench, open_in_background, open_with_tool, register_discipline, show,
+    BackgroundDesigns, creator_for, has_workbench, open_in_background, open_with_tool,
+    register_discipline, show,
 };
 pub use background_list::{BackgroundButton, OpenAgentActivity};
 pub use bill_of_materials::{BILL_FOLDER, BillLine, BillOfMaterials, render_bill};
@@ -94,7 +95,7 @@ pub type CreateDesign = fn(PathBuf, BackgroundExecutor) -> BoxFuture<'static, Re
 pub fn register<C: WorkbenchCanvas, A: Action + Default>(create: CreateDesign, cx: &mut App) {
     register_serializable_item::<WorkbenchView<C>>(cx);
     side_panel::SidePanel::register::<C>(cx);
-    register_discipline(C::DISCIPLINE, cx);
+    register_discipline(C::DISCIPLINE, Some(create), cx);
     register_workbench(
         C::DISCIPLINE.kind,
         Workbench {

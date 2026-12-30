@@ -767,3 +767,153 @@ fn test_a_person_draws_the_profile_of_a_cam() {
     test.ask("choose_curve", json!({ "cam": id, "preset": "angles" }));
     assert!(has_angles(&test.frame(0, json!([]))));
 }
+
+/// Runs an agent's command until it is done.
+fn advance(test: &mut Test, request: Value) -> Value {
+    let mut reply = test.ask("advance", request);
+    while reply["is_done"] == false {
+        reply = test.ask("advance_on", json!({}));
+    }
+    reply
+}
+
+fn four_bar() -> Value {
+    json!({
+        "joints": [
+            { "name": "A", "at": [0, 0], "values": { "Ground": "Fixed" } },
+            { "name": "B", "at": [0, 30] },
+            { "name": "C", "at": [80, 70] },
+            { "name": "D", "at": [100, 0], "values": { "ground": "fixed" } },
+        ],
+        "links": [
+            { "name": "Crank", "joints": ["A", "B"] },
+            { "name": "Coupler", "joints": ["B", "C"], "values": { "Thickness": 6 } },
+            { "name": "Rocker", "joints": ["C", "D"] },
+        ],
+        "motors": [{ "joint": "A", "speed": 60 }],
+    })
+}
+
+#[test]
+fn test_an_agent_builds_and_runs_a_four_bar_linkage() {
+    let mut test = Test::new(EMPTY);
+    let built = test.ask("add_parts", four_bar());
+    assert_eq!(built["problems"], json!([]), "{built}");
+    assert_eq!(built["added"].as_array().unwrap().len(), 7);
+    assert_eq!(test.ask("state", json!({}))["undo"], 1);
+    let watch = json!([
+        { "item": "C", "quantity": "x" },
+        { "item": "Joint C", "quantity": "y" },
+        { "item": "Crank", "quantity": "angular_speed" },
+        { "item": "A", "quantity": "torque" },
+    ]);
+    // After five turns and a quarter, B is at (-30, 0).
+    let run = advance(&mut test, json!({ "seconds": 5.25, "watch": watch }));
+    assert_eq!(run["is_complete"], true, "{run}");
+    let last = |index: usize| run["watched"][index]["last"].as_f64().unwrap();
+    let [coupler, rocker] = [80f64.hypot(40.), 20f64.hypot(70.)];
+    let along = (coupler.powi(2) - rocker.powi(2) + 130f64.powi(2)) / 260.;
+    let up = (coupler.powi(2) - along.powi(2)).sqrt();
+    assert!((last(0) - (along - 30.)).abs() < 1e-2, "{run}");
+    assert!((last(1) - up).abs() < 1e-2, "{run}");
+    assert!((last(2) - 360.).abs() < 0.1, "{run}");
+    assert_eq!(run["watched"][0]["unit"], "mm");
+    assert_eq!(test.ask("state", json!({}))["undo"], 1);
+
+    // The frames of a canvas do not change the result.
+    let again = json!({ "seconds": 5.25, "from_start": true, "watch": watch });
+    let mut reply = test.ask("advance", again);
+    if reply["is_done"] == false {
+        assert!(test.try_to("advance", json!({})).is_err());
+    }
+    while reply["is_done"] == false {
+        test.frame(500, json!([]));
+        reply = test.ask("advance_on", json!({}));
+    }
+    assert_eq!(reply["watched"], run["watched"]);
+}
+
+#[test]
+fn test_an_agent_changes_and_removes_items_by_name() {
+    let mut test = Test::new(EMPTY);
+    test.ask("add_parts", four_bar());
+    let longer = json!([
+        { "item": "Crank", "values": { "Length A–B": 25 } },
+        { "item": "A", "values": { "Motor Speed": 30, "Limit Angle": false } },
+    ]);
+    let changed = test.ask("change_items", json!({ "items": longer }));
+    assert_eq!(
+        changed["items"][0]["values"]["Length A–B"], "25 mm",
+        "{changed}"
+    );
+    assert_eq!(changed["items"][1]["values"]["Motor Speed"], "30 rpm");
+    let read = test.ask("read_mechanism", json!({ "item": "A" }));
+    assert_eq!(
+        read["choices"]["Ground"],
+        json!(["Free", "Fixed", "Slider"])
+    );
+
+    let before = test.ask("read_mechanism", json!({}));
+    let half =
+        json!([{ "item": "Crank", "values": { "Mass": 9 } }, { "item": "Piston", "values": {} }]);
+    assert!(
+        test.try_to("change_items", json!({ "items": half }))
+            .is_err()
+    );
+    let twice = json!({ "joints": [{ "at": [5, 5] }], "links": [{ "joints": ["A", "nowhere"] }] });
+    assert!(test.try_to("add_parts", twice).is_err());
+    assert_eq!(test.ask("read_mechanism", json!({})), before);
+
+    let left = test.ask("remove_items", json!({ "items": ["Rocker"] }));
+    assert_eq!(left["left"].as_array().unwrap().len(), 6, "{left}");
+    test.ask("remove_motor", json!({ "joint": "A" }));
+    assert!(
+        test.try_to("remove_motor", json!({ "joint": "A" }))
+            .is_err()
+    );
+}
+
+#[test]
+fn test_an_agent_adds_springs_gears_racks_and_cams() {
+    let mut test = Test::new(EMPTY);
+    let built = test.ask(
+        "add_parts",
+        json!({
+            "joints": [
+                { "name": "A", "at": [0, 0] }, { "name": "B", "at": [60, 0] },
+                { "name": "E", "at": [0, 200] }, { "name": "F", "at": [0, 230] },
+                { "name": "G", "at": [200, 0] }, { "name": "H", "at": [200, -30] },
+                { "name": "S", "at": [300, 0], "values": { "Ground": "Fixed" } },
+                { "name": "T", "at": [300, -50] },
+            ],
+            "gears": [{ "joints": ["A", "B"], "values": { "Teeth at A": 20, "Teeth at B": 40 } }],
+            "cams": [{ "name": "Lifter", "joints": ["E", "F"], "values": { "Lift": 5 } }],
+            "racks": [{ "joints": ["G", "H"] }],
+            "springs": [{ "joints": ["S", "T"], "values": { "Stiffness": 0.5 } }],
+        }),
+    );
+    let names: Vec<_> = built["added"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| &it["name"])
+        .collect();
+    for name in ["Gears 1", "Lifter", "Rack 1", "Spring 1"] {
+        assert!(names.contains(&&json!(name)), "{names:?}");
+    }
+    test.ask(
+        "choose_motion",
+        json!({ "item": "Lifter", "motion": "slow_rise" }),
+    );
+    assert!(
+        test.try_to(
+            "choose_motion",
+            json!({ "item": "Lifter", "motion": "brisk" })
+        )
+        .is_err()
+    );
+    test.ask(
+        "add_plot",
+        json!({ "item": "Spring 1", "quantity": "force" }),
+    );
+}

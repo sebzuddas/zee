@@ -12,8 +12,9 @@ use engineering_workbench::{
 use gpui::{
     DismissEvent, Entity, FocusHandle, Focusable as _, Modifiers, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent,
-    Subscription, Task, Window, actions, canvas, deferred,
+    Subscription, Window, actions, canvas, deferred,
 };
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use settings::Settings as _;
 use theme_settings::ThemeSettings;
@@ -233,20 +234,15 @@ impl CircuitCanvas {
         let Some(session) = self.session(cx) else {
             return;
         };
-        let choices: Vec<_> = session
-            .read(cx)
-            .commands()
-            .iter()
-            .map(|command| SearchChoice {
-                id: command.name.clone(),
-                label: command.title.clone(),
-                detail: command.group.clone(),
-            })
-            .collect();
         let this = cx.weak_entity();
         let picker = search_picker(
             "Search parts…",
-            move |text, _| Task::ready(Ok(matching(&choices, &text))),
+            move |text, cx| {
+                let kinds = session.update(cx, |session, cx| {
+                    session.query_as::<Vec<PartKind>>("catalogue", json!({}), cx)
+                });
+                cx.spawn(async move |_| Ok(matching(kinds.await?, &text)))
+            },
             move |choice, _, cx| {
                 let placed = this.update(cx, |this, cx| this.place(Some(&choice.id), cx));
                 if let Err(error) = placed {
@@ -405,16 +401,28 @@ fn modifier_bits(modifiers: Modifiers) -> u32 {
     .sum()
 }
 
-/// The choices that have all words of a search in their name or their group.
-fn matching(choices: &[SearchChoice], text: &str) -> Vec<SearchChoice> {
+/// A kind of part that can be placed.
+#[derive(Deserialize)]
+struct PartKind {
+    class: SharedString,
+    name: SharedString,
+    group: SharedString,
+}
+
+/// The kinds that have all words of a search in their name or their group.
+fn matching(kinds: Vec<PartKind>, text: &str) -> Vec<SearchChoice> {
     let text = text.to_lowercase();
-    choices
-        .iter()
-        .filter(|choice| {
-            let searched = format!("{} {}", choice.label, choice.detail).to_lowercase();
+    kinds
+        .into_iter()
+        .filter(|kind| {
+            let searched = format!("{} {}", kind.name, kind.group).to_lowercase();
             text.split_whitespace().all(|word| searched.contains(word))
         })
-        .cloned()
+        .map(|kind| SearchChoice {
+            id: kind.class,
+            label: kind.name,
+            detail: kind.group,
+        })
         .collect()
 }
 
@@ -432,6 +440,7 @@ impl WorkbenchCanvas for CircuitCanvas {
     };
     const NAME: &'static str = "CircuitView";
     const PANEL_TITLE: &'static str = "Simulation";
+    const SHOWS_PROBLEMS: bool = true;
 
     fn new(design: Entity<Design>, focus_handle: FocusHandle, cx: &mut Context<Self>) -> Self {
         let design_events = cx.subscribe(&design, Self::handle_design_event);
@@ -727,16 +736,14 @@ mod tests {
 
     #[test]
     fn test_a_search_finds_parts_by_name_and_group() {
-        let choice = |label: &str, detail: &str| SearchChoice {
-            id: label.to_owned().into(),
-            label: label.to_owned().into(),
-            detail: detail.to_owned().into(),
+        let kinds = json!([
+            { "class": "a", "name": "NPN Transistor", "group": "Semiconductors" },
+            { "class": "b", "name": "Clock", "group": "Sources" },
+        ]);
+        let found = |text: &str| {
+            let kinds = serde_json::from_value(kinds.clone()).unwrap();
+            matching(kinds, text).len()
         };
-        let choices = [
-            choice("NPN Transistor", "Semiconductors"),
-            choice("Clock", "Sources"),
-        ];
-        let found = |text: &str| matching(&choices, text).len();
         assert_eq!(found(""), 2);
         assert_eq!(found("npn semi"), 1);
         assert_eq!(found("clock semi"), 0);

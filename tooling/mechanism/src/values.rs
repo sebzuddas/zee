@@ -8,7 +8,7 @@ use crate::{
     mechanism::set_length,
 };
 
-const NAME: usize = 0;
+pub const NAME: usize = 0;
 const X: usize = 1;
 const Y: usize = 2;
 const GROUND: usize = 3;

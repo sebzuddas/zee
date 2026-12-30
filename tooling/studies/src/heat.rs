@@ -11,6 +11,7 @@ use engineering_heat::{Flow, Medium, Surroundings};
 use engineering_materials::{Library, Material, Property};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use simulator_kit::Command;
 
 use crate::{
     Result,
@@ -1235,6 +1236,16 @@ impl Subject for Design {
 
     fn acts() -> &'static [&'static str] {
         &["tune"]
+    }
+
+    fn commands() -> Vec<Command> {
+        vec![Command::new(
+            "tune",
+            "Find a Heat Sink or Fan",
+            "Finds the smallest heat sink, or the slowest fan, that keeps the chip within its limit.",
+            json!({ "style": { "type": "string", "enum": ["sink", "fan"] } }),
+            &["style"],
+        )]
     }
 
     fn act(&mut self, _: &Results, _: &str, params: Value) -> Result<()> {

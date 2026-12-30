@@ -313,6 +313,7 @@ impl<S: Study> WorkbenchCanvas for StudyCanvas<S> {
     const DISCIPLINE: Discipline = S::DISCIPLINE;
     const NAME: &'static str = S::NAME;
     const PANEL_TITLE: &'static str = S::PANEL_TITLE;
+    const SHOWS_PROBLEMS: bool = true;
 
     fn new(design: Entity<Design>, focus_handle: FocusHandle, cx: &mut Context<Self>) -> Self {
         let design_events = cx.subscribe(&design, Self::handle_design_event);

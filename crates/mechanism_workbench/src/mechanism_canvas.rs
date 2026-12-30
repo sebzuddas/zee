@@ -407,6 +407,7 @@ impl WorkbenchCanvas for MechanismCanvas {
     };
     const NAME: &'static str = "MechanismView";
     const PANEL_TITLE: &'static str = "Simulation";
+    const SHOWS_PROBLEMS: bool = true;
 
     fn new(design: Entity<Design>, focus_handle: FocusHandle, cx: &mut Context<Self>) -> Self {
         let design_events = cx.subscribe(&design, Self::handle_design_event);

@@ -17,25 +17,18 @@ mod solver;
 mod tests;
 mod values;
 
-use std::{
-    io::{self, BufRead as _, Write as _},
-    path::PathBuf,
-};
+use std::{io, path::PathBuf};
 
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use design::{Quantity, Result};
-use mechanism::{FrameRequest, Mechanism, Tool};
+use design::Quantity;
+use mechanism::{
+    FrameRequest, Mechanism, Tool,
+    agent::{self, Reference},
+};
 use motion::{CurvePoint, LiftPreset, Preset};
-
-#[derive(Deserialize)]
-struct Request {
-    id: Option<u64>,
-    method: String,
-    #[serde(default)]
-    params: Value,
-}
+use simulator_kit::{Result, read, serve, write};
 
 #[derive(Deserialize)]
 struct Open {
@@ -68,6 +61,35 @@ struct Curve {
 enum Chosen {
     Motion { joint: u32, preset: Preset },
     Lift { cam: u32, preset: LiftPreset },
+}
+
+#[derive(Deserialize)]
+struct Items {
+    items: Vec<Reference>,
+}
+
+#[derive(Deserialize)]
+struct AtJoint {
+    joint: Reference,
+}
+
+#[derive(Deserialize)]
+struct ChooseMotion {
+    item: Reference,
+    motion: Motions,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Motions {
+    Motor(Preset),
+    Cam(LiftPreset),
+}
+
+#[derive(Deserialize)]
+struct AddPlot {
+    item: Reference,
+    quantity: Quantity,
 }
 
 #[derive(Deserialize)]
@@ -105,14 +127,6 @@ struct Flag {
     is_on: bool,
 }
 
-fn read<T: DeserializeOwned>(params: Value) -> Result<T> {
-    serde_json::from_value(params).map_err(|error| format!("the request is wrong: {error}"))
-}
-
-fn write(reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|error| error.to_string())
-}
-
 pub(crate) fn answer(
     mechanism: &mut Option<Mechanism>,
     method: &str,
@@ -122,14 +136,37 @@ pub(crate) fn answer(
         let Open { path, recovery } = read(params)?;
         return write(mechanism.insert(Mechanism::open(path, &recovery)?).state());
     }
-    if method == "catalogue" {
-        // Everything that can be drawn is a tool.
-        return Ok(json!([]));
+    if method == "commands" {
+        return write(agent::commands());
     }
     let mechanism = mechanism.as_mut().ok_or("No mechanism is open.")?;
     match method {
         "state" => return write(mechanism.state()),
         "frame" => return write(mechanism.frame(read::<FrameRequest>(params)?)?),
+        "read_mechanism" => return mechanism.read_mechanism(read(params)?),
+        "problems" => return write(mechanism.problems()),
+        "add_parts" => return mechanism.add_parts(read(params)?),
+        "change_items" => return mechanism.change_items(read(params)?),
+        "remove_items" => return mechanism.remove_items(&read::<Items>(params)?.items),
+        "advance" => return mechanism.advance_for(Some(read(params)?)),
+        "advance_on" => return mechanism.advance_for(None),
+        "remove_motor" => mechanism.remove_motor(&read::<AtJoint>(params)?.joint)?,
+        "choose_motion" => {
+            let ChooseMotion { item, motion } = read(params)?;
+            let item = mechanism.find_item(&item)?;
+            let is_cam = mechanism.is_cam(item);
+            let points = match motion {
+                Motions::Motor(preset) if !is_cam => preset.points(),
+                Motions::Cam(preset) if is_cam => preset.points(),
+                _ => return Err("That motion is for something else.".into()),
+            };
+            mechanism.set_curve(item, points, true)?;
+        }
+        "add_plot" => {
+            let AddPlot { item, quantity } = read(params)?;
+            let item = mechanism.find_item(&item)?;
+            mechanism.add_scope(item, quantity)?;
+        }
         "solid_source" => return write(mechanism.solid_source()),
         "save" => mechanism.save()?,
         "reopen" => mechanism.reopen(read::<Flag>(params)?.is_on)?,
@@ -194,42 +231,5 @@ pub(crate) fn answer(
 }
 
 fn main() -> io::Result<()> {
-    let mut mechanism = None;
-    let mut output = io::BufWriter::new(io::stdout().lock());
-    for line in io::stdin().lock().lines() {
-        let Request { id, method, params } = match serde_json::from_str(&line?) {
-            Ok(request) => request,
-            Err(error) => {
-                eprintln!("a line is not a request: {error}");
-                continue;
-            }
-        };
-        let reply = answer(&mut mechanism, &method, params);
-        if let Some(id) = id {
-            let reply = match reply {
-                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                Err(message) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32000, "message": message },
-                }),
-            };
-            serde_json::to_writer(&mut output, &reply)?;
-            output.write_all(b"\n")?;
-            output.flush()?;
-        }
-        keep_copy(&mut mechanism, false);
-    }
-    // The input ends when Zee closes the mechanism, and also when Zee crashes.
-    keep_copy(&mut mechanism, true);
-    Ok(())
-}
-
-fn keep_copy(mechanism: &mut Option<Mechanism>, is_last: bool) {
-    if let Some(Err(error)) = mechanism
-        .as_mut()
-        .map(|mechanism| mechanism.keep_copy(is_last))
-    {
-        eprintln!("{error}");
-    }
+    serve(answer, Mechanism::keep_copy)
 }

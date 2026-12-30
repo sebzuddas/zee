@@ -18,6 +18,7 @@ mod tune;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use simulator_kit::Command;
 
 use crate::{
     Result,
@@ -954,6 +955,59 @@ impl Subject for Design {
         &["tune", "drag", "add_block", "use_controller"]
     }
 
+    fn commands() -> Vec<Command> {
+        let one_of = |choices: &[&str]| json!({ "type": "string", "enum": choices });
+        vec![
+            Command::new(
+                "tune",
+                "Tune",
+                "Sets the gains of the controller from the plant.",
+                json!({ "style": one_of(&["calm", "balanced", "fast"]) }),
+                &["style"],
+            ),
+            Command::new(
+                "find_best_controller",
+                "Find the Best Controller",
+                "Searches for the controller that best reaches the values in Goals. It changes \
+                 nothing: compare `rows`, then give the `controller` of the reply to \
+                 `use_controller`.",
+                json!({}),
+                &[],
+            )
+            .read_only(),
+            Command::new(
+                "use_controller",
+                "Use a Controller",
+                "Takes over a controller that `find_best_controller` gave.",
+                json!({ "controller": { "type": "object" } }),
+                &["controller"],
+            ),
+            Command::new(
+                "add_block",
+                "Add a Block",
+                "Adds a block to a controller that is a transfer function.",
+                json!({ "id": one_of(&["integral", "lead", "lag", "notch", "low_pass"]) }),
+                &["id"],
+            ),
+            Command::new(
+                "export",
+                "Read an Export",
+                "Gives the texts of the files that would build the controller: software in C or \
+                 Python, a circuit, or a mechanism. Writes nothing.",
+                json!({
+                    "id": one_of(&["c", "python", "circuit", "mechanism"]),
+                    "name": { "type": "string", "description": "Of the files, without an extension." },
+                    "options": {
+                        "type": "object",
+                        "description": "Texts by the ids of the options that the reply lists.",
+                    },
+                }),
+                &["id", "name"],
+            )
+            .read_only(),
+        ]
+    }
+
     fn act(&mut self, results: &Results, method: &str, params: Value) -> Result<()> {
         #[derive(Deserialize)]
         struct Tune {
@@ -983,6 +1037,13 @@ impl Subject for Design {
         match method {
             "export" => crate::write(self.export(&read(params)?)?),
             "optimise" => optimise::optimise(self),
+            "find_best_controller" => {
+                let mut best = optimise::optimise(self)?;
+                if let Some(best) = best.as_object_mut() {
+                    best.remove("chart");
+                }
+                Ok(best)
+            }
             _ => Err(format!("There is no command named {method}.")),
         }
     }

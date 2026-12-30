@@ -344,6 +344,11 @@ impl EngineSession {
         )
     }
 
+    /// See [`EngineAdapter::runs_beside_changes`].
+    pub fn runs_beside_changes(&self, command: &str) -> bool {
+        self.adapter.runs_beside_changes(command)
+    }
+
     pub fn can_check(&self) -> bool {
         self.adapter.can_check()
     }

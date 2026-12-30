@@ -11,6 +11,7 @@ engineering_heat = { path = "../../crates/engineering_heat" }
 engineering_materials = { path = "../../crates/engineering_materials" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+simulator_kit = { path = "../simulator_kit" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

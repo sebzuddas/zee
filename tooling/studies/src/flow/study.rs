@@ -2,7 +2,8 @@
 //! that sweeps through a range, and aerofoils from files.
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, json};
+use simulator_kit::Command;
 
 use super::{section::Stream, space::Look};
 use crate::{
@@ -135,6 +136,36 @@ pub const ACTS: &[&str] = &[
     "place_probe",
     "show_space",
 ];
+
+pub fn commands() -> Vec<Command> {
+    vec![
+        Command::new(
+            "compare",
+            "Compare",
+            "Keeps the design as it is now beside its later changes, in the results and plots. \
+             With a text, compares with another design instead.",
+            json!({
+                "name": { "type": "string", "description": "What to call it in the plots." },
+                "text": { "type": "string", "description": "The contents of another file." },
+            }),
+            &["name"],
+        ),
+        Command::new(
+            "stop_comparing",
+            "Stop Comparing",
+            "Lets go of the design that is compared.",
+            json!({}),
+            &[],
+        ),
+        Command::new(
+            "import_aerofoil",
+            "Import an Aerofoil",
+            "Uses the outline of an aerofoil from the contents of a DAT file.",
+            json!({ "name": { "type": "string" }, "text": { "type": "string" } }),
+            &["name", "text"],
+        ),
+    ]
+}
 
 /// The changes that every design knows.
 pub fn act<T: Measured + DeserializeOwned>(

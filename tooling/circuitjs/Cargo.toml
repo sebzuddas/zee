@@ -11,6 +11,7 @@ circuit-core = { git = "https://github.com/xVanTuring/circuitjs-rs", rev = "8b4d
 circuit-wasm = { git = "https://github.com/xVanTuring/circuitjs-rs", rev = "8b4d4e3e6bd9a94d866b9f9c72442b3f1e4acc0d" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+simulator_kit = { path = "../simulator_kit" }
 
 [dev-dependencies]
 tempfile = "3"

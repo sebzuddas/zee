@@ -273,3 +273,143 @@ fn test_refuses_a_circuit_that_it_would_damage() {
     fs::write(&file, format!("{DIVIDER}99999 0 0 16 16 0\n")).unwrap();
     assert!(Circuit::open(file, Path::new("/nowhere")).is_err());
 }
+
+/// Runs an agent's command until it is done.
+fn advance(test: &mut Test, request: Value) -> Value {
+    let mut reply = test.ask("advance", request);
+    while reply["is_done"] == false {
+        reply = test.ask("advance_on", json!({}));
+    }
+    reply
+}
+
+#[test]
+fn test_an_agent_builds_and_measures_a_divider() {
+    let mut test = Test::new(EMPTY);
+    let built = test.ask(
+        "add_parts",
+        json!({ "parts": [
+            { "kind": "Voltage Source", "from": [96, 256], "to": [96, 96], "values": { "Voltage": 12 } },
+            { "kind": "Wire", "from": [96, 96], "to": [256, 96] },
+            { "kind": "Resistor", "from": [256, 96], "to": [256, 176], "values": { "Resistance": "2k" } },
+            { "kind": "resistor", "from": [256, 176], "to": [256, 256], "values": { "Resistance": "1k" } },
+            { "kind": "Wire", "from": [256, 256], "to": [96, 256] },
+            { "kind": "Ground", "from": [96, 256] },
+        ] }),
+    );
+    assert_eq!(built["problems"], json!([]));
+    let watch = json!([
+        { "part": 3, "quantity": "voltage" },
+        { "part": 3, "quantity": "current" },
+        { "part": 2, "quantity": "voltage", "pin": 0 },
+    ]);
+    let run = advance(&mut test, json!({ "seconds": 0.01, "watch": watch }));
+    assert_eq!(run["is_complete"], true, "{run}");
+    for (index, expected) in [4., 0.004, 12.].into_iter().enumerate() {
+        let measured = number(&run["watched"][index]["last"]);
+        assert!(
+            (measured - expected).abs() < 1e-6 * expected.max(1.),
+            "{run}"
+        );
+    }
+    assert_eq!(test.ask("state", json!({}))["undo"], 1);
+
+    test.ask(
+        "change_parts",
+        json!({ "parts": [{ "part": 2, "values": { "Resistance": "1k" } }] }),
+    );
+    let part = test.ask("read_circuit", json!({ "part": 2 }));
+    assert_eq!(
+        number(&test.parts()[2]["values"][0]["value"]),
+        1000.,
+        "{part}"
+    );
+    test.ask("undo", json!({}));
+    test.ask("undo", json!({}));
+    assert_eq!(test.parts().len(), 0);
+}
+
+#[test]
+fn test_a_change_of_an_agent_happens_as_a_whole_or_not_at_all() {
+    let mut test = Test::new(DIVIDER);
+    test.ask("set_value", json!({ "part": 3, "row": 0, "text": "2k" }));
+    test.ask("undo", json!({}));
+    let before = (test.parts(), test.ask("state", json!({})));
+    for wrong in [
+        json!([{ "kind": "Resistor", "from": [0, 0] }, { "kind": "Flux Capacitor", "from": [0, 0] }]),
+        json!([{ "kind": "Resistor", "from": [0, 0], "to": [0, 0] }]),
+        json!([{ "kind": "Resistor", "from": [0, 0], "values": { "Colour": "red" } }]),
+    ] {
+        assert!(test.try_to("add_parts", json!({ "parts": wrong })).is_err());
+        assert_eq!((test.parts(), test.ask("state", json!({}))), before);
+    }
+    let half = json!([{ "part": 2, "values": { "Resistance": 5 } }, { "part": 99 }]);
+    assert!(
+        test.try_to("change_parts", json!({ "parts": half }))
+            .is_err()
+    );
+    assert_eq!((test.parts(), test.ask("state", json!({}))), before);
+}
+
+#[test]
+fn test_a_filter_answers_like_its_formula() {
+    let mut test = Test::new(EMPTY);
+    // 1 kΩ and 1 µF, after one time constant of a step of 5 V.
+    test.ask(
+        "add_parts",
+        json!({ "parts": [
+            { "kind": "Voltage Source", "from": [96, 256], "to": [96, 96], "values": { "Voltage": 5 } },
+            { "kind": "Resistor", "from": [96, 96], "to": [256, 96], "values": { "Resistance": "1k" } },
+            { "kind": "Capacitor", "from": [256, 96], "to": [256, 256],
+              "values": { "Capacitance": "1u", "Initial Voltage": 0 } },
+            { "kind": "Wire", "from": [256, 256], "to": [96, 256] },
+            { "kind": "Ground", "from": [96, 256] },
+        ] }),
+    );
+    test.ask("set_time_step", json!({ "seconds": 1e-6 }));
+    let watch = json!([{ "part": 2, "quantity": "voltage" }]);
+    let request = json!({ "seconds": 1e-3, "from_start": true, "watch": watch });
+    let run = advance(&mut test, request.clone());
+    let expected = 5. * (1. - (-1f64).exp());
+    let measured = number(&run["watched"][0]["last"]);
+    assert!((measured - expected).abs() < 5e-3, "{run}");
+    assert_eq!(run["watched"][0]["samples"].as_array().unwrap().len(), 40);
+    // The frames of a canvas do not change the result.
+    test.ask("advance", json!({ "seconds": 1, "from_start": true }));
+    test.frame(json!([]));
+    // Somebody could still go on with that run, so it is only given up later.
+    assert!(test.try_to("advance", request.clone()).is_err());
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(advance(&mut test, request), run);
+}
+
+#[test]
+fn test_tells_an_agent_what_is_not_connected() {
+    let mut test = Test::new(DIVIDER);
+    let reply = test.ask(
+        "add_parts",
+        json!({ "parts": [{ "kind": "Switch", "from": [256, 176] }] }),
+    );
+    let problems = reply["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0]["text"].as_str().unwrap().contains("[320, 176]"));
+    test.ask("flip_switch", json!({ "part": 6 }));
+    assert!(test.try_to("flip_switch", json!({ "part": 3 })).is_err());
+    test.ask("remove_parts", json!({ "parts": [6] }));
+    assert_eq!(test.ask("problems", json!({})), json!([]));
+}
+
+#[test]
+fn test_an_agent_can_name_and_place_every_part() {
+    for entry in catalogue::entries() {
+        let mut test = Test::new(EMPTY);
+        let part = json!({ "parts": [{ "kind": entry.name, "from": [160, 160] }] });
+        let added = test.ask("add_parts", part);
+        assert_eq!(
+            added["parts"].as_array().unwrap().len(),
+            1,
+            "{}",
+            entry.name
+        );
+    }
+}

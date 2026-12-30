@@ -14,7 +14,7 @@ use crate::{
     solver::base_of,
 };
 
-pub type Result<T> = std::result::Result<T, String>;
+pub use simulator_kit::Result;
 pub type Position = [f64; 2];
 
 const VERSION: u32 = 1;
@@ -562,6 +562,11 @@ impl Design {
         let racks = self.racks.iter().map(|rack| rack.id);
         let items = joints.chain(links).chain(springs);
         items.chain(gears).chain(cams).chain(racks)
+    }
+
+    /// The numbers of all items, joints first.
+    pub fn all_ids(&self) -> impl Iterator<Item = u32> {
+        self.ids()
     }
 
     /// Numbers are not used again while the item with the highest one exists.

@@ -1,14 +1,18 @@
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use context_server::{
     listener::{Caller, McpServerTool, ToolResponse},
     types::{ToolAnnotations, ToolResponseContent},
 };
 use engineering_engine::{EngineSession, EngineStatus, SaveMode, own_tool};
 use engineering_workbench::{
-    AgentRules, BackgroundDesigns, allow_tool, has_workbench, open_in_background, open_with_tool,
-    require_trust,
+    AgentRules, BackgroundDesigns, allow_tool, creator_for, has_workbench, open_in_background,
+    open_with_tool, require_trust,
 };
 use gpui::{App, AppContext as _, AsyncApp, Entity, WeakEntity};
 use project::{Project, ProjectPath};
@@ -16,6 +20,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use settings::Settings as _;
+use util::{paths::PathStyle, rel_path::RelPath};
 
 use crate::{
     AgentServer, Conversation, OwnDesign, Saves,
@@ -83,7 +88,7 @@ pub(crate) struct Overview(pub WeakEntity<AgentServer>);
 
 /// Lists the engineering designs that are open in Zee, such as parts, boards,
 /// and simulations, and the workbenches. Start here. Open other files of the
-/// project with `open_design`. Read the skill of the workbench with `read_skill`
+/// project with `open_design`, and make new ones with `create_design`. Read the skill of the workbench with `read_skill`
 /// before the first change.
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct OverviewInput {}
@@ -265,14 +270,7 @@ impl McpServerTool for OpenDesign {
             Some(tool) => open_in_own_tool(tool, path, &conversation, &self.0, cx).await?,
             None => open_in_background(&project, path, cx).await?,
         };
-        let output = cx.update(|cx| {
-            let design = path_in_project(session.read(cx).project(), project.read(cx), cx);
-            let documents = session.read(cx).state().documents.iter();
-            OpenDesignOutput {
-                documents: documents.map(|it| it.path.to_string()).collect(),
-                summary: summarize(design, &session, &project, cx),
-            }
-        });
+        let output = opened(&session, &project, cx);
         Ok(ToolResponse {
             content: vec![ToolResponseContent::Text {
                 text: serde_json::to_string(&output)?,
@@ -280,6 +278,150 @@ impl McpServerTool for OpenDesign {
             structured_content: output,
         })
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct CreateDesign(pub WeakEntity<AgentServer>);
+
+/// Creates an empty design in the project and opens it without a tab. Use this
+/// instead of writing the file yourself. Zee asks the person first, unless they
+/// always allow to save files of this type.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct CreateDesignInput {
+    /// The workbench, as `overview` names it.
+    workbench: String,
+    /// The path in the project without an extension, such as `circuits/divider`.
+    name: String,
+}
+
+/// The path of a new design. Only ordinary places in the project will do.
+fn new_path(name: &str) -> Result<&Path> {
+    let path = Path::new(name);
+    let mut parts = path.components();
+    let is_ordinary = parts.all(
+        |part| matches!(part, Component::Normal(part) if !part.to_string_lossy().starts_with('.')),
+    );
+    ensure!(
+        is_ordinary && !name.is_empty(),
+        "{name} is not a place in the project for a new design."
+    );
+    ensure!(
+        path.extension().is_none(),
+        "Leave out the extension of {name}. The workbench adds it."
+    );
+    Ok(path)
+}
+
+impl McpServerTool for CreateDesign {
+    type Input = CreateDesignInput;
+    type Output = OpenDesignOutput;
+
+    const NAME: &'static str = "create_design";
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            title: Some("Create Design".into()),
+            read_only_hint: Some(false),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(false),
+            open_world_hint: Some(false),
+        }
+    }
+
+    async fn run(
+        &self,
+        CreateDesignInput { workbench, name }: CreateDesignInput,
+        caller: Caller,
+        cx: &mut AsyncApp,
+    ) -> Result<ToolResponse<OpenDesignOutput>> {
+        let conversation = conversation(&self.0, &caller, cx)?;
+        let project = conversation.project()?;
+        let tool = self.0.read_with(cx, |server, _| {
+            let mut tools = server.tools.iter();
+            let tool = tools.find(|tool| tool.title.eq_ignore_ascii_case(&workbench));
+            tool.cloned()
+        })?;
+        let tool =
+            tool.with_context(|| format!("No workbench named {workbench} creates files."))?;
+        let main_type = tool
+            .extensions
+            .first()
+            .context("The tool opens no files.")?;
+        let file_types: BTreeSet<_> = match tool.creates.is_empty() {
+            true => [main_type.clone()].into(),
+            false => tool.creates.iter().cloned().collect(),
+        };
+        let path = new_path(&name)?;
+        let (worktree, folder, create) = cx.update(|cx| {
+            let worktree = project.read(cx).visible_worktrees(cx).next();
+            let worktree = worktree.context("The project has no folder.")?;
+            let (id, folder) = (worktree.read(cx).id(), worktree.read(cx).abs_path());
+            require_trust(&project, id, &tool.title, cx)?;
+            let create = creator_for(main_type, cx);
+            let create = create.with_context(|| format!("{workbench} creates no files."))?;
+            anyhow::Ok((id, folder, create))
+        })?;
+        let chosen = folder.join(path);
+        let files: Vec<_> = file_types
+            .iter()
+            .map(|file_type| chosen.with_extension(file_type))
+            .collect();
+        if let Some(file) = files.iter().find(|file| file.exists()) {
+            bail!("{} already exists.", file.display());
+        }
+        let question = format!("Create {name}.{main_type}");
+        let saves = Saves {
+            project: folder.clone(),
+            file_types,
+        };
+        conversation
+            .ask(question, &chosen, None, Some(saves), cx)
+            .await?;
+        let executor = cx.background_executor().clone();
+        let created = cx.background_spawn(async move {
+            if let Some(parent) = chosen.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            create(chosen, executor).await
+        });
+        let created = created.await?;
+        let is_main = |file: &&PathBuf| {
+            let extension = file.extension().and_then(|extension| extension.to_str());
+            extension == Some(main_type.as_str())
+        };
+        let file = created.iter().find(is_main).or(created.last());
+        let file = file.context("The workbench created nothing.")?;
+        let path = file.strip_prefix(&folder)?;
+        let path = ProjectPath {
+            worktree_id: worktree,
+            path: RelPath::new(path, PathStyle::local())?.into_arc(),
+        };
+        let session = open_in_background(&project, path, cx).await?;
+        let request = conversation.request(cx)?;
+        record_on(&session, &request, Event::Save { problem: None }, cx);
+        let output = opened(&session, &project, cx);
+        Ok(ToolResponse {
+            content: vec![ToolResponseContent::Text {
+                text: serde_json::to_string(&output)?,
+            }],
+            structured_content: output,
+        })
+    }
+}
+
+fn opened(
+    session: &Entity<EngineSession>,
+    project: &Entity<Project>,
+    cx: &mut AsyncApp,
+) -> OpenDesignOutput {
+    cx.update(|cx| {
+        let design = path_in_project(session.read(cx).project(), project.read(cx), cx);
+        let documents = session.read(cx).state().documents.iter();
+        OpenDesignOutput {
+            documents: documents.map(|it| it.path.to_string()).collect(),
+            summary: summarize(design, session, project, cx),
+        }
+    })
 }
 
 /// The tool of the project for a file that no workbench opens.

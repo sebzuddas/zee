@@ -8,6 +8,7 @@ use std::{
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use simulator_kit::{Command, Problem, described, find_row, name_matches, text_for};
 
 use crate::{
     Result,
@@ -71,6 +72,9 @@ pub trait Subject: Clone + PartialEq + Serialize + DeserializeOwned {
     fn acts() -> &'static [&'static str] {
         &[]
     }
+
+    /// What agents can ask of this kind of study only.
+    fn commands() -> Vec<Command>;
 }
 
 /// What a picture that moves has to know.
@@ -203,6 +207,35 @@ struct Row {
     row: usize,
     #[serde(default)]
     text: String,
+}
+
+/// A value by its names, for agents.
+#[derive(Deserialize)]
+struct NamedValue {
+    section: String,
+    name: String,
+    value: Value,
+}
+
+#[derive(Deserialize)]
+struct SetValues {
+    values: Vec<NamedValue>,
+}
+
+#[derive(Deserialize)]
+struct ReadStudy {
+    section: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReadPlot {
+    id: String,
+    #[serde(default = "usual_rows")]
+    rows: usize,
+}
+
+fn usual_rows() -> usize {
+    40
 }
 
 #[derive(Deserialize)]
@@ -490,6 +523,176 @@ impl<S: Subject> Document<S> {
     }
 }
 
+/// What agents can ask of every study.
+fn shared_commands() -> Vec<Command> {
+    vec![
+        Command::new(
+            "read_study",
+            "Read the Study",
+            "Gives all values by section, with the results below them, the warnings, and the plots. \
+             With a section, gives only that one, with what can be chosen for each choice.",
+            json!({ "section": { "type": "string" } }),
+            &[],
+        )
+        .read_only(),
+        Command::new(
+            "set_values",
+            "Set Values",
+            "Changes values by their names, in order and as one step, and gives the changed \
+             sections with their new results. Nothing changes if one of them is wrong. A choice \
+             can bring other values with it, so make it first.",
+            json!({
+                "values": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "section": { "type": "string" },
+                            "name": { "type": "string", "description": "As `read_study` gives it." },
+                            "value": {
+                                "type": ["number", "string", "boolean"],
+                                "description": "A number is in the unit that `read_study` shows. \
+                                                A choice is one of its names.",
+                            },
+                        },
+                        "required": ["section", "name", "value"],
+                    },
+                },
+            }),
+            &["values"],
+        ),
+        Command::new(
+            "read_plot",
+            "Read a Plot",
+            "Gives the numbers of a plot as CSV, thinned out to some rows.",
+            json!({
+                "id": { "type": "string", "description": "As `read_study` lists it." },
+                "rows": { "type": "integer", "description": "40 without it." },
+            }),
+            &["id"],
+        )
+        .read_only(),
+        Command::new(
+            "show_plot",
+            "Show a Plot",
+            "Shows a plot to the person, or hides it. Some plots are only calculated while they \
+             are shown.",
+            json!({ "id": { "type": "string" }, "is_on": { "type": "boolean" } }),
+            &["id", "is_on"],
+        ),
+    ]
+}
+
+/// The header of a table and rows spread evenly over it, with the last one.
+fn thinned(table: &str, count: usize) -> String {
+    let mut lines = table.lines();
+    let header = lines.next().unwrap_or_default();
+    let rows: Vec<_> = lines.collect();
+    let count = count.clamp(2, 1000).min(rows.len());
+    let last = rows.len().saturating_sub(1);
+    let chosen = (0..count).filter_map(|index| rows.get(index * last / (count - 1).max(1)));
+    let lines: Vec<_> = std::iter::once(header).chain(chosen.copied()).collect();
+    lines.join("\n")
+}
+
+fn section_index<S: Subject>(design: &S, wanted: &str) -> Result<usize> {
+    let names = design.section_names();
+    let found = names.iter().position(|name| name_matches(name, wanted));
+    found.ok_or_else(|| {
+        format!(
+            "There is no section “{wanted}”. There is: {}.",
+            names.join(", ")
+        )
+    })
+}
+
+/// The values of a section as they are shown.
+fn rows_of<S: Subject>(design: &mut S, section: usize) -> Result<Vec<Value>> {
+    let fields = design.fields().into_iter();
+    fields
+        .filter(|field| field.section == section)
+        .map(|field| write(field.show()))
+        .collect()
+}
+
+impl<S: Subject> Document<S> {
+    fn read_sections(&self, chosen: &[usize], with_choices: bool) -> Result<Vec<Value>> {
+        let mut design = self.design.clone();
+        let results = self.results()?;
+        let names = design.section_names();
+        let mut sections = Vec::new();
+        for (index, name) in names.into_iter().enumerate() {
+            let rows = rows_of(&mut design, index)?;
+            let readings = S::readings(results, index);
+            if !chosen.contains(&index) || (rows.is_empty() && readings.is_empty()) {
+                continue;
+            }
+            let (values, choices) = described(&rows);
+            let mut section = json!({ "section": name, "values": values, "results": readings });
+            if with_choices {
+                section["choices"] = choices;
+            }
+            sections.push(section);
+        }
+        Ok(sections)
+    }
+
+    fn read_study(&self, section: Option<&str>) -> Result<Value> {
+        if let Some(section) = section {
+            let index = section_index(&self.design, section)?;
+            return Ok(json!({ "sections": self.read_sections(&[index], true)? }));
+        }
+        let results = self.results()?;
+        let all: Vec<_> = (0..self.design.section_names().len()).collect();
+        let calculated = S::charts(results);
+        let plots = S::plots().all.iter().map(|(id, name)| {
+            let is_calculated = calculated.iter().any(|chart| chart.id == *id);
+            json!({ "id": id, "name": name, "is_calculated": is_calculated })
+        });
+        Ok(json!({
+            "sections": self.read_sections(&all, false)?,
+            "warnings": S::warnings(results),
+            "plots": plots.collect::<Vec<_>>(),
+        }))
+    }
+
+    fn set_values(&mut self, values: &[NamedValue]) -> Result<Value> {
+        let mut changed = Vec::new();
+        self.change(false, |design, _| {
+            for NamedValue {
+                section,
+                name,
+                value,
+            } in values
+            {
+                let index = section_index(design, section)?;
+                let rows = rows_of(design, index)?;
+                let row = find_row(&rows, name)?;
+                let text = text_for(row, value)?;
+                let place = row["row"].as_u64().unwrap_or_default() as usize;
+                field(design, index, place)?.set(&text)?;
+                design.settle()?;
+                changed.push(index);
+            }
+            Ok(())
+        })?;
+        Ok(json!({
+            "sections": self.read_sections(&changed, false)?,
+            "warnings": S::warnings(self.results()?),
+        }))
+    }
+
+    fn read_plot(&self, ReadPlot { id, rows }: &ReadPlot) -> Result<Value> {
+        let charts = S::charts(self.results()?);
+        let chart = charts.into_iter().find(|chart| chart.id == id);
+        let chart = chart.ok_or_else(|| match S::plots().all.iter().any(|(all, _)| all == id) {
+            true => format!("{id} is not calculated now. Try `show_plot` first."),
+            false => format!("There is no plot {id}. `read_study` lists them."),
+        })?;
+        Ok(json!({ "csv": thinned(&chart.table(), *rows) }))
+    }
+}
+
 fn field<S: Subject>(design: &mut S, section: usize, row: usize) -> Result<Field<'_>> {
     design
         .fields()
@@ -502,6 +705,28 @@ impl<S: Subject> Study for Document<S> {
     fn answer(&mut self, method: &str, params: Value) -> Result<Value> {
         match method {
             "state" => return Ok(self.state()),
+            "commands" => {
+                let mut commands = shared_commands();
+                commands.extend(S::commands());
+                return write(commands);
+            }
+            "problems" => {
+                let warnings = S::warnings(self.results()?).into_iter();
+                let problems = warnings.map(|text| Problem {
+                    is_error: false,
+                    text,
+                });
+                return write(problems.collect::<Vec<_>>());
+            }
+            "read_study" => {
+                let ReadStudy { section } = read(params)?;
+                return self.read_study(section.as_deref());
+            }
+            "set_values" => {
+                let SetValues { values } = read(params)?;
+                return self.set_values(&values);
+            }
+            "read_plot" => return self.read_plot(&read(params)?),
             "frame" => {
                 let request = read(params)?;
                 return write(self.frame(&request)?);

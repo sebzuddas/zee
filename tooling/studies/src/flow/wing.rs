@@ -890,6 +890,10 @@ impl Subject for Wing {
         study::ACTS
     }
 
+    fn commands() -> Vec<simulator_kit::Command> {
+        study::commands()
+    }
+
     fn act(&mut self, _: &Results, method: &str, params: Value) -> Result<()> {
         study::act(self, method, params)
     }

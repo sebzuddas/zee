@@ -1,5 +1,7 @@
 //! One open mechanism: its file, its editing, and what a canvas shows of it.
 
+pub mod agent;
+
 use std::{
     f64::consts::{PI, TAU},
     fs, io,
@@ -8,6 +10,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use simulator_kit::Run;
 
 use crate::{
     design::{
@@ -384,6 +387,9 @@ pub struct Mechanism {
     gesture: Gesture,
     hovered: Option<u32>,
     selected: Vec<u32>,
+    /// The run of an agent that has more to do, with the items that it watches.
+    run: Option<(Run<agent::Watch>, Vec<u32>)>,
+    run_revision: u64,
 }
 
 /// What geometry tells about a design, before anything moves.
@@ -589,6 +595,8 @@ impl Mechanism {
             gesture: Gesture::Nothing,
             hovered: None,
             selected: Vec::new(),
+            run: None,
+            run_revision: 1,
         };
         this.read_file()?;
         Ok(this)
@@ -1136,6 +1144,13 @@ impl Mechanism {
         if self.design.links.is_empty() {
             return;
         }
+        let wanted = seconds * RATE + self.rest;
+        let steps = wanted.max(0.) as usize;
+        self.rest = wanted - steps as f64;
+        self.take_steps(steps);
+    }
+
+    fn take_steps(&mut self, steps: usize) {
         let started = Instant::now();
         if self.simulation.is_none()
             && let Some(joint) = outside(&self.design, &self.joints, PUSHED)
@@ -1150,9 +1165,6 @@ impl Mechanism {
         let simulation = self
             .simulation
             .get_or_insert_with(|| Simulation::new(&self.design, &self.joints));
-        let wanted = seconds * RATE + self.rest;
-        let steps = wanted.max(0.) as usize;
-        self.rest = wanted - steps as f64;
         for step in 0..steps {
             let holds = simulation.step();
             // A stiff limit pulls the links apart before it gives way.
@@ -2040,13 +2052,19 @@ fn grid_step(seconds: f64) -> f64 {
         .unwrap_or(rough)
 }
 
+/// The unit that a person reads, and how many of it are in the plain one.
+fn shown_unit(quantity: Quantity) -> (f64, &'static str) {
+    match quantity {
+        Quantity::X | Quantity::Y | Quantity::Length => (1e3, "mm"),
+        Quantity::Speed => (1e3, "mm/s"),
+        Quantity::Torque => (1e3, "mN·m"),
+        _ => (1., quantity.unit()),
+    }
+}
+
 fn text_of(value: f64, quantity: Quantity) -> String {
-    let (value, unit) = match quantity {
-        Quantity::X | Quantity::Y | Quantity::Length => (value * 1e3, "mm"),
-        Quantity::Speed => (value * 1e3, "mm/s"),
-        Quantity::Torque => (value * 1e3, "mN·m"),
-        _ => (value, quantity.unit()),
-    };
+    let (factor, unit) = shown_unit(quantity);
+    let value = value * factor;
     let digits = match value.abs() {
         size if size >= 1000. => 0,
         size if size >= 100. => 1,

@@ -18,6 +18,12 @@ If that Zee was started with `--user-data-dir`, give the same option here.
 - Zee writes the address of the server to `zee_agent_server.json` in its data folder, which only the same user can read. The address changes each time Zee starts.
 - Each call of `run_commands` or `start_job` is one step for `undo`.
 
+## What agents can work with
+
+Agents can use every engineering workbench: Electrical and Mechanical CAD, Electronics and Mechanism Simulation, Control, Wing, and Propeller Design, and Heat Transfer. `create_design` makes a new empty file for any of them. It asks like a save does, so **Always Allow** for a type of file covers both, and it never replaces a file.
+
+To simulate a circuit, an agent uses Electronics Simulation. KiCad files in Electrical CAD are for the schematic and the board.
+
 ## See what agents did
 
 Choose **View > Agent Activity**. It lists commands, checks, saves, undone steps, and the answers to Zee's questions for the open project. The record is `agent_activity.jsonl` in the data folder. At 10 MB it is set aside, and only one older record is kept.

@@ -63,6 +63,9 @@ pub trait WorkbenchCanvas: Render + Sized {
     const NAME: &'static str;
     /// What the panel shows, for the button that opens it.
     const PANEL_TITLE: &'static str;
+    /// Whether the canvas shows the problems of a design all the time, so that
+    /// there is nothing to check.
+    const SHOWS_PROBLEMS: bool = false;
 
     fn new(design: Entity<Design>, focus_handle: FocusHandle, cx: &mut Context<Self>) -> Self;
 
@@ -582,9 +585,10 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
         let redo = ToolButton::new("redo", IconName::Redo, "Redo", Redo)
             .unavailable((!design.can_redo(cx)).then_some("Nothing to redo"));
         let undo_tools = [Tool::Button(undo), Tool::Button(redo), Tool::Separator];
-        let can_check = design
-            .session()
-            .is_some_and(|session| session.read(cx).can_check());
+        let can_check = !C::SHOWS_PROBLEMS
+            && design
+                .session()
+                .is_some_and(|session| session.read(cx).can_check());
         let (tabs, mut tools, end_tools) = self.canvas.update(cx, |canvas, cx| {
             (canvas.tabs(cx), canvas.tools(cx), canvas.end_tools(cx))
         });

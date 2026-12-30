@@ -5,13 +5,15 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use context_server::listener::{Caller, McpServerTool, ToolResponse};
 use context_server::types::{ToolAnnotations, ToolResponseContent};
 use engineering_engine::{AgentRequest, Author, CommandDefinition, EngineSession};
 use engineering_workbench::{AgentRules, UndoLabel};
+use futures::future::{Either, select};
 use gpui::{App, AsyncApp, Entity, WeakEntity};
 use project::Project;
 use schemars::JsonSchema;
@@ -29,6 +31,8 @@ use crate::{
 const FOUND_COMMANDS: usize = 10;
 const SHORT_DESCRIPTION: usize = 400;
 const LONGEST_REPLY: usize = 24_000;
+/// How often a long run looks whether it is still wanted.
+const STOP_INTERVAL: Duration = Duration::from_millis(200);
 
 pub(crate) fn text_response(text: String) -> ToolResponse<()> {
     ToolResponse {
@@ -419,7 +423,10 @@ impl McpServerTool for RunCommands {
             if approved.conversation.ensure_wanted().is_err() {
                 break;
             }
-            let ran = run_command(&approved.session, &approved.author, command, cx).await;
+            let conversation = &approved.conversation;
+            let is_stopped = |_: &AsyncApp| conversation.ensure_wanted().is_err();
+            let ran =
+                run_command(&approved.session, &approved.author, command, is_stopped, cx).await;
             let has_failed = ran.error.is_some();
             replies.push(ran);
             if has_failed {
@@ -500,13 +507,28 @@ pub(crate) async fn run_command(
     session: &Entity<EngineSession>,
     author: &Author,
     CommandInput { command, arguments }: CommandInput,
+    is_stopped: impl Fn(&AsyncApp) -> bool,
     cx: &mut AsyncApp,
 ) -> CommandReply {
     let arguments = Value::Object(arguments);
-    let ran = session.update(cx, |session, cx| {
-        session.run_as(author.clone(), &command, arguments.clone(), cx)
+    let runs_beside = session.read_with(cx, |session, _| session.runs_beside_changes(&command));
+    let mut ran = session.update(cx, |session, cx| match runs_beside {
+        true => session.query(&command, arguments.clone(), cx),
+        false => session.run_as(author.clone(), &command, arguments.clone(), cx),
     });
-    let (reply, error) = match ran.await {
+    // A change has to end, but what runs beside changes can stop at any time.
+    let ran = loop {
+        if !runs_beside {
+            break ran.await;
+        }
+        let pause = cx.background_executor().timer(STOP_INTERVAL);
+        match select(ran, pause).await {
+            Either::Left((ran, _)) => break ran,
+            Either::Right(_) if is_stopped(cx) => break Err(anyhow!("It was stopped.")),
+            Either::Right((_, running)) => ran = running,
+        }
+    };
+    let (reply, error) = match ran {
         Ok(reply) => (Some(limit_reply(reply)), None),
         Err(error) => (None, Some(format!("{error:#}"))),
     };

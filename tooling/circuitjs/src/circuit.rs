@@ -1,5 +1,7 @@
 //! One open circuit: the simulator, its file, and what a canvas shows of it.
 
+pub mod agent;
+
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -10,7 +12,7 @@ use std::{
 use circuit_core::{
     draw::TextMetrics,
     editor::{self, Editor, MouseMode},
-    elm::{EditInfo, EditWidget},
+    elm::{EditInfo, EditWidget, Elm},
     scope::{
         FLAG_SHOW_FREQ, FLAG_SHOW_I, FLAG_SHOW_MIN, FLAG_SHOW_V, Scope, ScopePlot, UNITS_A,
         UNITS_V, VAL_CURRENT, VAL_VOLTAGE,
@@ -20,6 +22,7 @@ use circuit_core::{
 };
 use circuit_wasm::Session;
 use serde::{Deserialize, Serialize};
+use simulator_kit::{Result, Run};
 
 use crate::catalogue;
 
@@ -32,8 +35,6 @@ const TERMINAL_LENGTH: f64 = 32.;
 const MOST_ROWS: usize = 128;
 /// Simulation steps for each column of a new scope.
 const SCOPE_SPEED: i32 = 64;
-
-pub type Result<T> = std::result::Result<T, String>;
 
 pub struct Circuit {
     session: Session,
@@ -50,6 +51,9 @@ pub struct Circuit {
     has_recovery: bool,
     copied_revision: u64,
     copied_at: Option<Instant>,
+    /// The run of an agent that has more to do.
+    run: Option<Run<agent::Watch>>,
+    run_revision: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -236,6 +240,8 @@ impl Circuit {
             pressed_at: None,
             copied_revision: 1,
             copied_at: None,
+            run: None,
+            run_revision: 1,
         };
         this.read_file()?;
         Ok(this)
@@ -490,22 +496,7 @@ impl Circuit {
     }
 
     pub fn set_value(&mut self, part: usize, row: usize, text: &str) -> Result<()> {
-        self.change(|session| {
-            let info = edit_info(session, part, row)?;
-            let is_text =
-                info.text_value().is_some() || matches!(info.widget, EditWidget::TextArea(..));
-            let is_set = if is_text {
-                session.set_edit_text(part, row, text)
-            } else {
-                let value = units::parse_units(text)
-                    .filter(|value| value.is_finite())
-                    .ok_or_else(|| format!("“{text}” is not a number."))?;
-                session.set_edit_value(part, row, value)
-            };
-            is_set
-                .then_some(())
-                .ok_or_else(|| format!("{} cannot be changed.", info.name))
-        })
+        self.change(|session| set_row(session, part, row, text))
     }
 
     pub fn add_scope(&mut self, part: usize) -> Result<()> {
@@ -670,15 +661,9 @@ impl Circuit {
             && self.pressed_at == Some(self.grid_point(x, y))
             && class != "WireElm";
         let scale = self.session.view.scale();
-        is_click.then(|| match class {
-            "GroundElm" => (x, y + TERMINAL_LENGTH * scale),
-            "RailElm" | "ACRailElm" | "SquareRailElm" | "ClockElm" => {
-                (x, y - TERMINAL_LENGTH * scale)
-            }
-            "LabeledNodeElm" | "OutputElm" | "LogicOutputElm" => (x + TERMINAL_LENGTH * scale, y),
-            "LogicInputElm" => (x - TERMINAL_LENGTH * scale, y),
-            "DCVoltageElm" | "ACVoltageElm" | "CurrentElm" => (x, y - PART_LENGTH * scale),
-            _ => (x + PART_LENGTH * scale, y),
+        is_click.then(|| {
+            let [across, down] = usual_size(class);
+            (x + across * scale, y + down * scale)
         })
     }
 
@@ -759,29 +744,6 @@ impl Circuit {
 
     fn part(&self, index: usize) -> Option<Part> {
         let element = self.session.sim.get_elm(index)?;
-        let values = (0..MOST_ROWS)
-            .map_while(|row| Some((row, element.edit_info(row)?)))
-            .filter_map(|(row, info)| {
-                let can_slide = can_slide(&info);
-                let text = info.text_value();
-                let kind = match info.widget {
-                    EditWidget::Checkbox(is_on) => ValueKind::Switch { is_on },
-                    EditWidget::Choice(choices, chosen) => ValueKind::Choice { choices, chosen },
-                    EditWidget::TextArea(text, _) => ValueKind::Text { text },
-                    EditWidget::Text => ValueKind::Text {
-                        text: text.unwrap_or_else(|| value_text(info.value)),
-                    },
-                    // The buttons open windows of CircuitJS1.
-                    EditWidget::Button(_) => return None,
-                };
-                Some(PartValue {
-                    row,
-                    name: plain(&info.name),
-                    kind,
-                    can_slide,
-                })
-            })
-            .collect();
         let mut readings = editor::info_lines(&self.session.sim, Some(index), false);
         if !readings.is_empty() {
             readings.remove(0);
@@ -790,7 +752,7 @@ impl Circuit {
             index,
             name: catalogue::spaced(&element.display_name()),
             readings,
-            values,
+            values: values_of(element),
             can_scope: element.post_count() > 0,
         })
     }
@@ -834,7 +796,9 @@ impl Circuit {
                 factor: geometry.mult,
                 offset: geometry.offset,
                 columns: samples
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|column| [seen(column[0]), seen(column[1])])
                     .collect(),
                 highest: text(stats.as_ref().map(|stats| stats.max)),
@@ -913,6 +877,60 @@ fn renumber(part: &mut Option<usize>, removed: &[usize]) -> bool {
     }
     *number -= removed.iter().filter(|gone| **gone < *number).count();
     true
+}
+
+/// Where a part ends that nobody gave a size, from its start.
+fn usual_size(class: &str) -> [f64; 2] {
+    match class {
+        "GroundElm" => [0., TERMINAL_LENGTH],
+        "RailElm" | "ACRailElm" | "SquareRailElm" | "ClockElm" => [0., -TERMINAL_LENGTH],
+        "LabeledNodeElm" | "OutputElm" | "LogicOutputElm" => [TERMINAL_LENGTH, 0.],
+        "LogicInputElm" => [-TERMINAL_LENGTH, 0.],
+        "DCVoltageElm" | "ACVoltageElm" | "CurrentElm" => [0., -PART_LENGTH],
+        _ => [PART_LENGTH, 0.],
+    }
+}
+
+fn values_of(element: &dyn Elm) -> Vec<PartValue> {
+    (0..MOST_ROWS)
+        .map_while(|row| Some((row, element.edit_info(row)?)))
+        .filter_map(|(row, info)| {
+            let can_slide = can_slide(&info);
+            let text = info.text_value();
+            let kind = match info.widget {
+                EditWidget::Checkbox(is_on) => ValueKind::Switch { is_on },
+                EditWidget::Choice(choices, chosen) => ValueKind::Choice { choices, chosen },
+                EditWidget::TextArea(text, _) => ValueKind::Text { text },
+                EditWidget::Text => ValueKind::Text {
+                    text: text.unwrap_or_else(|| value_text(info.value)),
+                },
+                // The buttons open windows of CircuitJS1.
+                EditWidget::Button(_) => return None,
+            };
+            Some(PartValue {
+                row,
+                name: plain(&info.name),
+                kind,
+                can_slide,
+            })
+        })
+        .collect()
+}
+
+fn set_row(session: &mut Session, part: usize, row: usize, text: &str) -> Result<()> {
+    let info = edit_info(session, part, row)?;
+    let is_text = info.text_value().is_some() || matches!(info.widget, EditWidget::TextArea(..));
+    let is_set = if is_text {
+        session.set_edit_text(part, row, text)
+    } else {
+        let value = units::parse_units(text)
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| format!("“{text}” is not a number."))?;
+        session.set_edit_value(part, row, value)
+    };
+    is_set
+        .then_some(())
+        .ok_or_else(|| format!("{} cannot be changed.", info.name))
 }
 
 fn edit_info(session: &Session, part: usize, row: usize) -> Result<EditInfo> {

@@ -142,6 +142,12 @@ pub trait EngineAdapter: Send + Sync + 'static {
         async move { bail!("{name} has no history to roll back") }.boxed()
     }
 
+    /// Whether a command leaves the design as it is and takes so long that the
+    /// person should not have to wait for it with their changes.
+    fn runs_beside_changes(&self, _command: &str) -> bool {
+        false
+    }
+
     /// Runs a command and returns its reply as the engine wrote it. Large
     /// replies are parsed straight into their own type from this.
     fn run_raw(

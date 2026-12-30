@@ -178,7 +178,8 @@ async fn work(
             problem = Some(error.to_string());
             break;
         }
-        let ran = run_command(&session, &author, command, cx).await;
+        let is_stopped = |cx: &AsyncApp| handle.is_stopping(cx);
+        let ran = run_command(&session, &author, command, is_stopped, cx).await;
         problem = ran.error.clone();
         replies.push(ran);
         if problem.is_some() {

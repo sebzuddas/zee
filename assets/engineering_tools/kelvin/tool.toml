@@ -4,7 +4,9 @@
 title = "Electrical CAD"
 engine = "Kelvin"
 extensions = ["kicad_sch", "kicad_pcb", "kicad_pro"]
-purpose = "KiCad schematics and circuit boards."
+creates = ["kicad_sch", "kicad_pcb", "kicad_pro"]
+purpose = """KiCad schematics and circuit boards that are to be made. It does not simulate: to try \
+out how a circuit behaves, use Electronics Simulation."""
 
 [commands]
 read = [

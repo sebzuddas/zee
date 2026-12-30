@@ -58,8 +58,8 @@ const ALWAYS: &str = "always";
 
 const INSTRUCTIONS: &str = "\
 Zee has engineering workbenches for parts, boards, and simulations. Use these tools for their \
-files instead of editing the files as text. Start with `overview`, and read the skill of the \
-workbench with `read_skill` before the first change. Zee asks the person before anything is \
+files instead of editing the files as text. Start with `overview`, choose the workbench by its \
+purpose, and read its skill with `read_skill` before the first change. Zee asks the person before anything is \
 saved, exported, or run outside the design. If they refuse, do not look for another way.";
 
 /// People take their time to answer a question.
@@ -193,6 +193,7 @@ impl AgentServer {
                 });
                 server.add_tool(tools::Overview(this.clone()));
                 server.add_tool(tools::OpenDesign(this.clone()));
+                server.add_tool(tools::CreateDesign(this.clone()));
                 server.add_tool(tools::Save(this.clone()));
                 server.add_tool(command_tools::ReadSkill(this.clone()));
                 server.add_tool(command_tools::FindCommands(this.clone()));
@@ -535,7 +536,13 @@ mod tests {
 
     use acp_thread::{AgentConnection as _, SelectedPermissionOutcome, StubAgentConnection};
     use engineering_engine::{
-        EngineAdapter, EngineSession, EngineStatus, fake::FakeEngine, kelvin::Kelvin,
+        EngineAdapter, EngineSession, EngineStatus,
+        fake::FakeEngine,
+        kelvin::Kelvin,
+        simulator::{
+            CIRCUITS, CONTROLLERS, HEAT_ESTIMATES, MECHANISMS, PROPELLERS, Program, Simulator,
+            WINGS,
+        },
         solidcraft::SolidCraft,
     };
     use engineering_workbench::{
@@ -700,7 +707,7 @@ mod tests {
         client.ask("initialize", hello).await;
         assert_eq!(client.reply().await["serverInfo"]["name"], "zee");
         client.ask("tools/list", json!({})).await;
-        assert_eq!(client.reply().await["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(client.reply().await["tools"].as_array().unwrap().len(), 12);
 
         client.call("overview", json!({})).await;
         let overview = client.reply().await["structuredContent"].take();
@@ -768,6 +775,7 @@ mod tests {
                     engine_for: |file, _| Ok((Arc::new(FakeEngine::default()), file.into())),
                     reads_extension: |extension| extension == "sc",
                 },
+                None,
                 cx,
             );
         });
@@ -887,6 +895,7 @@ mod tests {
                     },
                     reads_extension: |extension| extension == "sc",
                 },
+                None,
                 cx,
             );
         });
@@ -1416,6 +1425,166 @@ mod tests {
         }
     }
 
+    const SIMULATORS: [(&Program, &str, &str); 6] = [
+        (&CIRCUITS, "ZEE_CIRCUITJS", "circuit"),
+        (&MECHANISMS, "ZEE_MECHANISM", "mechanism"),
+        (&CONTROLLERS, "ZEE_STUDIES", "control"),
+        (&WINGS, "ZEE_STUDIES", "wing"),
+        (&PROPELLERS, "ZEE_STUDIES", "propeller"),
+        (&HEAT_ESTIMATES, "ZEE_STUDIES", "heat"),
+    ];
+
+    fn simulator(
+        program: &'static Program,
+        variable: &str,
+        file: &Path,
+    ) -> Result<(Arc<dyn EngineAdapter>, PathBuf)> {
+        let executable = executable(variable).context("the simulator is not built")?;
+        let recovery = file.with_extension("recovery");
+        let engine = Simulator::new(program, executable, file.into(), recovery);
+        Ok((Arc::new(engine), file.into()))
+    }
+
+    /// The example in a skill, which has to work as it is.
+    fn example(server: &Entity<AgentServer>, workbench: &str, cx: &TestAppContext) -> Value {
+        let skill = server.read_with(cx, |server, _| {
+            let mut tools = server.tools.iter();
+            let tool = tools.find(|tool| tool.title == workbench).unwrap();
+            tool.skill.clone()
+        });
+        let (_, example) = skill.split_once("```json").unwrap();
+        serde_json::from_str(example.split_once("```").unwrap().0).unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_an_agent_builds_and_runs_simulations_from_nothing(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        if executable("ZEE_CIRCUITJS").is_none() || executable("ZEE_MECHANISM").is_none() {
+            return;
+        }
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            trusted_worktrees::init(HashMap::default(), cx);
+            register_discipline(
+                Discipline {
+                    kind: WorkbenchKind::ElectronicsSimulation,
+                    engine_for: |file, _| simulator(&CIRCUITS, "ZEE_CIRCUITJS", file),
+                    reads_extension: |extension| extension == "circuit",
+                },
+                Some(|chosen, _| {
+                    let file = chosen.with_extension("circuit");
+                    Box::pin(async move { CIRCUITS.create_design(&file).map(|()| vec![file]) })
+                }),
+                cx,
+            );
+            register_discipline(
+                Discipline {
+                    kind: WorkbenchKind::MechanismSimulation,
+                    engine_for: |file, _| simulator(&MECHANISMS, "ZEE_MECHANISM", file),
+                    reads_extension: |extension| extension == "mechanism",
+                },
+                Some(|chosen, _| {
+                    let file = chosen.with_extension("mechanism");
+                    Box::pin(async move { MECHANISMS.create_design(&file).map(|()| vec![file]) })
+                }),
+                cx,
+            );
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let files = fs::RealFs::new(None, cx.executor());
+        let project = Project::test_with_worktree_trust(files, [folder.as_path()], cx).await;
+        let setup = Setup::for_project(project.clone(), &folder, cx).await;
+        let mut agent = Client::new(&setup.socket, &setup.token).await;
+        let circuit = json!({ "workbench": "Electronics Simulation", "name": "sims/filter" });
+        agent.call("create_design", circuit.clone()).await;
+        let refused = agent.reply().await;
+        assert!(text(&refused).contains("restricted"), "{refused}");
+        trust(&project, cx);
+        for wrong in ["../filter", "/filter", ".git/filter", "filter.circuit", ""] {
+            let wrong = json!({ "workbench": "Electronics Simulation", "name": wrong });
+            agent.call("create_design", wrong).await;
+            assert_eq!(agent.reply().await["isError"], true);
+        }
+        for is_allowed in [false, true] {
+            agent.call("create_design", circuit.clone()).await;
+            answer(&setup.thread, is_allowed, cx).await;
+            let created = agent.reply().await;
+            assert_eq!(created["isError"], !is_allowed, "{created}");
+            assert_eq!(folder.join("sims/filter.circuit").exists(), is_allowed);
+        }
+        agent.call("create_design", circuit).await;
+        let again = agent.reply().await;
+        assert!(text(&again).contains("already exists"), "{again}");
+        let mechanism = json!({ "workbench": "Mechanism Simulation", "name": "four-bar" });
+        agent.call("create_design", mechanism).await;
+        answer(&setup.thread, true, cx).await;
+        assert_eq!(read(&agent.reply().await)["design"], "four-bar.mechanism");
+
+        // 5 V at 1 kHz through 1 kΩ and 1 µF.
+        let filter = json!({ "command": "add_parts", "arguments": { "parts": [
+            { "kind": "AC Voltage Source", "from": [0, 128], "to": [0, 0],
+              "values": { "Max Voltage": 5, "Frequency (Hz)": 1000 } },
+            { "kind": "Resistor", "from": [0, 0], "to": [128, 0], "values": { "Resistance": "1k" } },
+            { "kind": "Capacitor", "from": [128, 0], "to": [128, 128], "values": { "Capacitance": "1u" } },
+            { "kind": "Wire", "from": [128, 128], "to": [0, 128] },
+            { "kind": "Ground", "from": [0, 128] },
+        ] } });
+        let step = json!({ "command": "set_time_step", "arguments": { "seconds": 1e-5 } });
+        let watch = json!([{ "part": 2, "quantity": "voltage" }]);
+        let run = json!({ "command": "advance", "arguments": { "watch": watch } });
+        let linkage = example(&setup.server, "Mechanism Simulation", cx);
+        let watch = json!([{ "item": "Crank", "quantity": "angular_speed" }]);
+        let turn = json!({ "command": "advance", "arguments": { "watch": watch } });
+        let circuit = json!({ "design": "sims/filter.circuit", "commands": [filter, step, run] });
+        let mechanism = json!({ "design": "four-bar.mechanism", "commands": [linkage, turn] });
+        let mut jobs = Vec::new();
+        for job in [circuit, mechanism] {
+            agent.call("start_job", job).await;
+            jobs.push(read(&agent.reply().await)["job"].clone());
+        }
+        let mut results = Vec::new();
+        for job in jobs {
+            let result = loop {
+                agent.call("job", json!({ "job": job })).await;
+                let reply = read(&agent.reply().await);
+                if ["done", "failed"].contains(&reply["status"].as_str().unwrap()) {
+                    break reply;
+                }
+                // The simulators are real processes, so the test clock cannot stand in.
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            assert_eq!(result["status"], "done", "{result}");
+            let replies = result["result"]["replies"].as_array().unwrap();
+            let run = replies.last().unwrap()["reply"].clone();
+            assert_eq!(run["is_complete"], true, "{run}");
+            assert_eq!(run["to_time"], 5., "{run}");
+            results.push(run["watched"][0].clone());
+        }
+        let expected = 5. / (1. + (std::f64::consts::TAU).powi(2)).sqrt() / 2f64.sqrt();
+        let voltage = results[0]["rms"].as_f64().unwrap();
+        assert!((voltage - expected).abs() < expected * 0.01, "{results:?}");
+        let speed = results[1]["average"].as_f64().unwrap();
+        assert!((speed - 360.).abs() < 0.5, "{results:?}");
+
+        for design in ["sims/filter.circuit", "four-bar.mechanism"] {
+            agent.call("check", json!({ "design": design })).await;
+            assert_eq!(read(&agent.reply().await)["problems"], json!([]));
+            agent.call("undo", json!({ "design": design })).await;
+            assert_eq!(agent.reply().await["isError"], false);
+        }
+        let divider = example(&setup.server, "Electronics Simulation", cx);
+        let watch = json!([{ "part": 3, "quantity": "voltage" }]);
+        let arguments = json!({ "seconds": 0.001, "watch": watch });
+        let run = json!({ "command": "advance", "arguments": arguments });
+        let build = json!({ "design": "sims/filter.circuit", "commands": [divider, run] });
+        agent.call("run_commands", build).await;
+        let reply = read(&agent.reply().await);
+        let watched = &reply["replies"][1]["reply"]["watched"][0];
+        assert_eq!(watched["last"], 6., "{reply}");
+    }
+
     /// A new version of an engine can bring commands that Zee does not know.
     #[gpui::test]
     async fn test_every_command_has_a_permission(cx: &mut TestAppContext) {
@@ -1435,15 +1604,25 @@ mod tests {
         let kelvin = Kelvin::new(kelvin);
         let board = kelvin.create_project(&board, &executor).await.unwrap();
         let tools = ToolFolder::built_in().unwrap();
-        let engines: [(Arc<dyn EngineAdapter>, _); 2] =
-            [(Arc::new(solidcraft), part), (Arc::new(kelvin), board)];
+        let mut engines: Vec<(Arc<dyn EngineAdapter>, _)> =
+            vec![(Arc::new(solidcraft), part), (Arc::new(kelvin), board)];
+        for (program, variable, extension) in SIMULATORS {
+            let Some(executable) = executable(variable) else {
+                return;
+            };
+            let file = folder.join("c").with_extension(extension);
+            program.create_design(&file).unwrap();
+            let recovery = folder.join("recovery");
+            let simulator = Simulator::new(program, executable, file.clone(), recovery);
+            engines.push((Arc::new(simulator), file));
+        }
         for (engine, file) in engines {
             let name = engine.name();
             let session = cx.new(|cx| EngineSession::new(engine, file.into(), cx));
             wait_until_ready(&session, cx).await;
             let tool = tools.iter().find(|tool| tool.engine == *name).unwrap();
             let commands = session.read_with(cx, |session, _| session.commands().clone());
-            assert!(commands.len() > 100, "{name}");
+            assert!(!commands.is_empty(), "{name}");
             let unknown: Vec<_> = commands
                 .iter()
                 .filter(|command| tool.permission(&command.name, command.read_only).is_none())

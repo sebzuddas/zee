@@ -9,24 +9,13 @@ mod circuit;
 #[cfg(test)]
 mod tests;
 
-use std::{
-    collections::BTreeMap,
-    io::{self, BufRead as _, Write as _},
-    path::PathBuf,
-};
+use std::{collections::BTreeMap, io, path::PathBuf};
 
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use circuit::{Circuit, FrameRequest, Result};
-
-#[derive(Deserialize)]
-struct Request {
-    id: Option<u64>,
-    method: String,
-    #[serde(default)]
-    params: Value,
-}
+use circuit::{Circuit, FrameRequest, agent};
+use simulator_kit::{Result, read, serve, write};
 
 #[derive(Deserialize)]
 struct Open {
@@ -72,12 +61,19 @@ struct Flag {
     is_on: bool,
 }
 
-fn read<T: DeserializeOwned>(params: Value) -> Result<T> {
-    serde_json::from_value(params).map_err(|error| format!("the request is wrong: {error}"))
+#[derive(Deserialize)]
+struct Parts {
+    parts: Vec<usize>,
 }
 
-fn write(reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|error| error.to_string())
+#[derive(Deserialize)]
+struct Part {
+    part: usize,
+}
+
+#[derive(Deserialize)]
+struct TimeStep {
+    seconds: f64,
 }
 
 pub(crate) fn answer(circuit: &mut Option<Circuit>, method: &str, params: Value) -> Result<Value> {
@@ -88,10 +84,29 @@ pub(crate) fn answer(circuit: &mut Option<Circuit>, method: &str, params: Value)
     if method == "catalogue" {
         return write(catalogue::entries().collect::<Vec<_>>());
     }
+    if method == "commands" {
+        return write(agent::commands());
+    }
+    if method == "list_part_kinds" {
+        let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for entry in catalogue::entries() {
+            groups.entry(entry.group).or_default().push(entry.name);
+        }
+        return write(groups);
+    }
     let circuit = circuit.as_mut().ok_or("No circuit is open.")?;
     match method {
         "state" => return write(circuit.state()),
         "frame" => return write(circuit.frame(read::<FrameRequest>(params)?)?),
+        "read_circuit" => return circuit.read_circuit(read(params)?),
+        "problems" => return write(circuit.problems()),
+        "add_parts" => return circuit.add_parts(read(params)?),
+        "change_parts" => return circuit.change_parts(read(params)?),
+        "remove_parts" => return circuit.remove_parts(&read::<Parts>(params)?.parts),
+        "flip_switch" => return circuit.flip_switch(read::<Part>(params)?.part),
+        "advance" => return circuit.advance(Some(read(params)?)),
+        "advance_on" => return circuit.advance(None),
+        "set_time_step" => circuit.set_time_step(read::<TimeStep>(params)?.seconds)?,
         "netlist" => return write(circuit.netlist()),
         "widths" => circuit.set_widths(read::<BTreeMap<char, f64>>(params)?),
         "save" => circuit.save()?,
@@ -139,39 +154,5 @@ pub(crate) fn answer(circuit: &mut Option<Circuit>, method: &str, params: Value)
 }
 
 fn main() -> io::Result<()> {
-    let mut circuit = None;
-    let mut output = io::BufWriter::new(io::stdout().lock());
-    for line in io::stdin().lock().lines() {
-        let Request { id, method, params } = match serde_json::from_str(&line?) {
-            Ok(request) => request,
-            Err(error) => {
-                eprintln!("a line is not a request: {error}");
-                continue;
-            }
-        };
-        let reply = answer(&mut circuit, &method, params);
-        if let Some(id) = id {
-            let reply = match reply {
-                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                Err(message) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32000, "message": message },
-                }),
-            };
-            serde_json::to_writer(&mut output, &reply)?;
-            output.write_all(b"\n")?;
-            output.flush()?;
-        }
-        keep_copy(&mut circuit, false);
-    }
-    // The input ends when Zee closes the circuit, and also when Zee crashes.
-    keep_copy(&mut circuit, true);
-    Ok(())
-}
-
-fn keep_copy(circuit: &mut Option<Circuit>, is_last: bool) {
-    if let Some(Err(error)) = circuit.as_mut().map(|circuit| circuit.keep_copy(is_last)) {
-        eprintln!("{error}");
-    }
+    serve(answer, Circuit::keep_copy)
 }
