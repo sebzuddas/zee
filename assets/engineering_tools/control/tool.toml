@@ -5,6 +5,14 @@ engine = "Zee Control"
 extensions = ["control"]
 purpose = "Designs PID, predictive (MPC), and transfer-function controllers for a plant, with time and frequency responses."
 
+# What a person can do here and an agent cannot. Check it whenever the engine or its
+# commands change (ENG-10). An empty list says that nothing is missing.
+gaps = [
+  "Pictures.",
+  "Writing the exported files. `export` gives their texts.",
+  "Adding or moving sliders.",
+]
+
 [commands]
 read = ["read_study", "read_plot", "find_best_controller", "export"]
 edit = ["set_values", "show_plot", "tune", "use_controller", "add_block"]

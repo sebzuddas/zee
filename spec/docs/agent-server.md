@@ -59,6 +59,8 @@ read = ["get"]
 edit = ["add"]
 ```
 
+`gaps = ["..."]` before `[commands]` tells agents what the tool cannot do for them. It is optional here, and the tools that come with Zee must have it.
+
 The classes are `read`, `edit`, `export`, `write`, `outside`, and `refused`. Agents run `read` and `edit` freely. Everything else asks, and so does a command that no class names, unless the program marks it as read-only.
 
 Zee needs five MCP tools from the program. Agents cannot call them as commands:

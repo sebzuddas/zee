@@ -8,6 +8,14 @@ creates = ["kicad_sch", "kicad_pcb", "kicad_pro"]
 purpose = """KiCad schematics and circuit boards that are to be made. It does not simulate: to try \
 out how a circuit behaves, use Electronics Simulation."""
 
+# What a person can do here and an agent cannot. Check it whenever the engine or its
+# commands change (ENG-10). An empty list says that nothing is missing.
+gaps = [
+  "The heat map of a board.",
+  "Stopping a command that has begun, such as a long autoroute.",
+  "Changing which layers the person sees.",
+]
+
 [commands]
 read = [
   "library_list", "library_items", "library_item", "library_search", "vcs_repository",

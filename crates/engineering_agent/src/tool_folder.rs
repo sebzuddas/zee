@@ -39,6 +39,10 @@ pub(crate) struct ToolFolder {
     #[serde(default)]
     pub creates: Vec<String>,
     pub purpose: String,
+    /// What a person can do with the tool and an agent cannot. Nothing if nobody
+    /// has said it, which is not the same as an empty list.
+    #[serde(default)]
+    pub gaps: Option<Vec<String>>,
     /// The path of the program in the folder of a tool that a project brings.
     #[serde(default)]
     pub program: Option<PathBuf>,
@@ -129,6 +133,17 @@ mod tests {
         assert!(matches("*.list", "joint.list"));
         assert!(!matches("*.list", "joint.list_all"));
         assert!(!matches("solid.*", "solids.box"));
+    }
+
+    #[test]
+    fn test_every_built_in_tool_says_what_agents_cannot_do() {
+        for tool in ToolFolder::built_in().unwrap() {
+            assert!(
+                tool.gaps.is_some(),
+                "{}: list in `gaps` what a person can do and an agent cannot, or leave it empty",
+                tool.title
+            );
+        }
     }
 
     #[test]

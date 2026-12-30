@@ -5,6 +5,14 @@ engine = "CircuitJS"
 extensions = ["circuit"]
 purpose = "Simulates circuits: voltages, currents, and signals over time. Use it to design a circuit or show how it works, before there is a schematic. The board itself is made in Electrical CAD."
 
+# What a person can do here and an agent cannot. Check it whenever the engine or its
+# commands change (ENG-10). An empty list says that nothing is missing.
+gaps = [
+  "Pictures.",
+  "Apply to Schematic. The person has to choose it.",
+  "Adding or moving sliders, and removing scopes.",
+]
+
 [commands]
 read = ["read_circuit", "list_part_kinds", "advance", "reset"]
 edit = [

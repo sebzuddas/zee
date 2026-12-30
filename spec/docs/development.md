@@ -40,6 +40,8 @@ The first command includes tests that run the real engines. Without `ZEE_KELVIN`
 
 `engineering_workbench` has everything around a canvas and names no engine. A new tool needs an `EngineAdapter` in `engineering_engine`, a crate with a `WorkbenchCanvas`, and a `WorkbenchKind` in `workspace`. `mechanical_workbench` is the smallest example. Canvases with three dimensions share the camera in `camera.rs` and the Metal code in `depth_canvas.rs`; their native view lies beneath the interface, so it cannot be inside something that scrolls. `engineering_materials` holds the shared materials and has no interface; its `library.json` gives every value with its source and license, so add a value only together with them. `engineering_heat` has the formulas for cooling and the solver for boards, without an interface; the studies program and `electrical_workbench` share it, so rebuild the program with `tooling/studies/build` after a change to it. A tool that is only values, charts, and exports needs no new crate: see the studies program below.
 
+**Record what agents can do.** Whenever you add an engine or change one, or consider it, check whether the agent server is complete for it (ENG-10): can an agent do everything that a person can? Give the tool a folder in `assets/engineering_tools`, with a permission for every command, and list in `gaps` of its `tool.toml` what only a person can do. Leave the list empty if nothing is missing. A test fails without it.
+
 ## Project files
 
 A `.zee` file at the root of a folder is a project. It is TOML, and Zee reads it in `crates/project_panel/src/designs.rs`:

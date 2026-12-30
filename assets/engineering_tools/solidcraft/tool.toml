@@ -6,6 +6,14 @@ engine = "SolidCraft"
 extensions = ["sc", "step", "stp"]
 purpose = "Parts, assemblies, sheet metal, frames, and their 2D drawings."
 
+# What a person can do here and an agent cannot. Check it whenever the engine or its
+# commands change (ENG-10). An empty list says that nothing is missing.
+gaps = [
+  "Pictures of 2D drawing sheets. `picture` shows only the part.",
+  "Stopping a command that has begun.",
+  "Turning the person's view or changing what it shows.",
+]
+
 [commands]
 read = [
   "inspect_design", "measure", "describe_command", "engine.describe", "view.pick",

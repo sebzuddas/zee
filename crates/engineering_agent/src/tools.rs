@@ -115,6 +115,9 @@ struct Workbench {
     engine: String,
     /// The files that it opens.
     extensions: Vec<String>,
+    /// What only the person can do there. Nothing if the tool does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_for_agents: Option<Vec<String>>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -198,6 +201,7 @@ impl McpServerTool for Overview {
                     purpose: tool.purpose.clone(),
                     engine: tool.engine.clone(),
                     extensions: tool.extensions.clone(),
+                    not_for_agents: tool.gaps.clone(),
                 })
                 .collect()
         })?;
