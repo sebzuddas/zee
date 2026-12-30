@@ -1,8 +1,11 @@
 //! The MCP server through which agents work with the engineering tools of Zee.
 
+mod activity;
 mod bridge;
 mod command_tools;
 mod job_tools;
+mod outside;
+mod own_tools;
 mod tool_folder;
 mod tools;
 
@@ -15,17 +18,18 @@ use std::{
 use acp_thread::{AcpThread, AuthorizationKind, PermissionOptions, RequestPermissionOutcome};
 use agent_client_protocol::v2::schema as acp;
 use agent_servers::{CONVERSATION_SERVER_NAME, ConversationServer};
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use collections::HashMap;
 use context_server::{
     ContextServerCommand,
-    listener::{Caller, McpServer},
+    listener::{Caller, Cancellation, McpServer},
     types::{
         Implementation, InitializeResponse, LATEST_PROTOCOL_VERSION, ProtocolVersion,
         ServerCapabilities, ToolsCapabilities, requests::Initialize,
     },
 };
-use engineering_workbench::{AgentRules, allow_saves};
+use engineering_engine::EngineSession;
+use engineering_workbench::{AgentRules, allow_saves, has_workbench};
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, Global, Subscription, Task, WeakEntity,
 };
@@ -35,12 +39,16 @@ use project::{
         ContextServerConfiguration,
         registry::{ContextServerDescriptor, ContextServerDescriptorRegistry},
     },
+    trusted_worktrees::TrustedWorktrees,
     worktree_store::WorktreeStore,
 };
 use settings::Settings as _;
 use util::ResultExt as _;
 use uuid::Uuid;
 
+use activity::Event;
+use outside::{Address, Outside};
+use own_tools::{OwnTool, OwnTools};
 use tool_folder::ToolFolder;
 
 pub use bridge::run_bridge;
@@ -62,7 +70,9 @@ struct GlobalAgentServer(#[expect(dead_code)] Entity<AgentServer>);
 impl Global for GlobalAgentServer {}
 
 pub fn init(cx: &mut App) {
-    let server = cx.new(AgentServer::new);
+    let folder: Arc<Path> = paths::data_dir().as_path().into();
+    activity::init(folder.clone(), cx);
+    let server = cx.new(|cx| AgentServer::new(Some(folder), cx));
     let weak_server = server.downgrade();
     agent_servers::provide_conversation_server(
         move |project, cx| {
@@ -105,8 +115,19 @@ struct AgentServer {
     /// share. With it, a call names its conversation.
     shared_token: String,
     threads: HashMap<String, WeakEntity<AcpThread>>,
+    /// The token of agents outside Zee, which can read it from a private file.
+    outside_token: String,
+    /// The designs that are open in tools of projects, each with the tool as it
+    /// was when the person allowed it.
+    own_designs: Vec<OwnDesign>,
     _new_threads: Subscription,
     _start: Task<()>,
+}
+
+struct OwnDesign {
+    session: WeakEntity<EngineSession>,
+    description: ToolFolder,
+    fingerprint: String,
 }
 
 /// Files that agents can write without asking, if the person says so.
@@ -120,16 +141,22 @@ struct Saves {
 struct Conversation {
     project: WeakEntity<Project>,
     thread: Option<WeakEntity<AcpThread>>,
+    /// Set for an agent that is not in the Agent panel.
+    outside: Option<Outside>,
+    cancellation: Cancellation,
 }
 
 impl AgentServer {
-    fn new(cx: &mut Context<Self>) -> Self {
+    /// Agents outside Zee find the server through a file in the folder.
+    fn new(folder: Option<Arc<Path>>, cx: &mut Context<Self>) -> Self {
         Self {
             server: None,
             tools: ToolFolder::built_in().log_err().unwrap_or_default(),
             conversations: HashMap::default(),
             shared_token: Uuid::new_v4().to_string(),
             threads: HashMap::default(),
+            outside_token: Uuid::new_v4().to_string(),
+            own_designs: Vec::new(),
             _new_threads: cx.observe_new::<AcpThread>({
                 let this = cx.weak_entity();
                 move |thread, _, cx| {
@@ -178,6 +205,14 @@ impl AgentServer {
                 let started = this.update(cx, |this, cx| {
                     let socket = server.socket_path().to_owned();
                     this.server = Some(server);
+                    if let Some(folder) = folder {
+                        let address = Address {
+                            socket: socket.clone(),
+                            token: this.outside_token.clone(),
+                        };
+                        cx.background_spawn(async move { address.write(&folder).log_err() })
+                            .detach();
+                    }
                     this.share_connection(socket, cx).log_err();
                 });
                 if let Err(error) = started {
@@ -221,6 +256,8 @@ impl AgentServer {
             Conversation {
                 project: project.downgrade(),
                 thread: None,
+                outside: None,
+                cancellation: Cancellation::default(),
             },
         );
         let this = cx.weak_entity();
@@ -245,6 +282,19 @@ impl AgentServer {
 
     fn conversation(&self, caller: &Caller, cx: &App) -> Result<Conversation> {
         let token = caller.token.as_ref();
+        if token == Some(&self.outside_token) {
+            let folder = caller.folder.as_deref();
+            let folder = folder.context("Say which folder you work in.")?;
+            return Ok(Conversation {
+                project: outside::project_of(folder, cx)?.downgrade(),
+                thread: None,
+                outside: Some(Outside {
+                    client: caller.client.as_deref().unwrap_or("An agent").into(),
+                    connection: caller.connection,
+                }),
+                cancellation: caller.cancellation.clone(),
+            });
+        }
         let conversation = if token == Some(&self.shared_token) {
             let id = caller.conversation.as_ref();
             id.and_then(|id| self.threads.get(id)?.upgrade())
@@ -252,12 +302,18 @@ impl AgentServer {
                 .map(|thread| Conversation {
                     project: thread.read(cx).project().downgrade(),
                     thread: Some(thread.downgrade()),
+                    outside: None,
+                    cancellation: Cancellation::default(),
                 })
         } else {
             token.and_then(|token| self.conversations.get(token).cloned())
         };
-        conversation
-            .context("Zee does not know this conversation. Start a new one in the Agent panel.")
+        let conversation = conversation
+            .context("Zee does not know this conversation. Start a new one in the Agent panel.")?;
+        Ok(Conversation {
+            cancellation: caller.cancellation.clone(),
+            ..conversation
+        })
     }
 }
 
@@ -275,11 +331,64 @@ impl Conversation {
         self.project.upgrade().context("The project is closed.")
     }
 
+    /// The tools that a trusted project brings. The text of others would reach
+    /// the agent like an instruction.
+    async fn own_tools(
+        &self,
+        server: &WeakEntity<AgentServer>,
+        cx: &mut AsyncApp,
+    ) -> Result<OwnTools> {
+        let project = self.project()?;
+        let folders: Vec<PathBuf> = cx.update(|cx| {
+            let Some(trust) = TrustedWorktrees::try_get_global(cx) else {
+                return Vec::new();
+            };
+            let store = project.read(cx).worktree_store();
+            let worktrees: Vec<_> = project.read(cx).visible_worktrees(cx).collect();
+            let worktrees = worktrees.into_iter().filter(|worktree| {
+                let id = worktree.read(cx).id();
+                trust.update(cx, |trust, cx| trust.can_trust(&store, id, cx))
+            });
+            let worktrees: Vec<_> = worktrees.collect();
+            let folders = worktrees.iter().map(|it| it.read(cx).abs_path());
+            folders.map(|folder| folder.to_path_buf()).collect()
+        });
+        let built_in = server.read_with(cx, |server, _| server.tools.clone())?;
+        let mut found = cx
+            .background_spawn(async move { own_tools::read(&folders, &built_in, |_| false) })
+            .await;
+        cx.update(|cx| {
+            let mut problems = Vec::new();
+            found.tools.retain(|OwnTool { description, .. }| {
+                let mut extensions = description.extensions.iter();
+                let taken = extensions.find(|extension| has_workbench(extension, cx));
+                if let Some(taken) = taken {
+                    let title = &description.title;
+                    problems.push(format!(
+                        "{title} cannot be used: a workbench opens .{taken}"
+                    ));
+                }
+                taken.is_none()
+            });
+            found.problems.extend(problems);
+        });
+        Ok(found)
+    }
+
+    /// An error if the agent does not wait for the answer any more, so that
+    /// nothing else happens.
+    fn ensure_wanted(&self) -> Result<()> {
+        ensure!(!self.cancellation.is_cancelled(), "The call was cancelled.");
+        Ok(())
+    }
+
     /// Asks the person in the conversation. Harnesses differ in what they ask
-    /// about, so Zee does not rely on them.
+    /// about, so Zee does not rely on them. The question is about a design or a
+    /// folder.
     async fn ask(
         &self,
         question: String,
+        place: &Path,
         details: Option<serde_json::Value>,
         saves: Option<Saves>,
         cx: &mut AsyncApp,
@@ -292,8 +401,26 @@ impl Conversation {
         if is_allowed {
             return Ok(());
         }
-        let thread = self.thread.as_ref().and_then(|thread| thread.upgrade());
-        let thread = thread.context("The conversation is closed, so nobody can allow this.")?;
+        let request = self.request(cx)?;
+        let answered = self.answer_to(question.clone(), details, saves, cx).await;
+        let answer = match &answered {
+            Ok(answer) => answer.clone(),
+            Err(error) => format!("{error:#}"),
+        };
+        let event = Event::Answer { question, answer };
+        cx.update(|cx| activity::record(&request, place.to_path_buf(), None, event, cx));
+        answered?;
+        self.ensure_wanted()
+    }
+
+    /// The name of the answer with which the person allowed something.
+    async fn answer_to(
+        &self,
+        question: String,
+        details: Option<serde_json::Value>,
+        saves: Option<Saves>,
+        cx: &mut AsyncApp,
+    ) -> Result<String> {
         let id = acp::ToolCallId::new(format!("zee-{}", Uuid::new_v4()));
         let mut options = vec![(
             "allow",
@@ -320,6 +447,24 @@ impl Conversation {
             acp::PermissionOption::new(acp::PermissionOptionId::new(id), label, kind)
         });
         let options = PermissionOptions::Flat(options.collect());
+        if let Some(outside) = &self.outside {
+            let project = self.project()?;
+            let client = &outside.client;
+            let cancellation = &self.cancellation;
+            let answer = outside::ask(
+                client,
+                &project,
+                question,
+                details,
+                options,
+                cancellation,
+                cx,
+            );
+            let answer = answer.await?;
+            return self.accept(answer.name, &answer.option_id, answer.kind, saves, cx);
+        }
+        let thread = self.thread.as_ref().and_then(|thread| thread.upgrade());
+        let thread = thread.context("The conversation is closed, so nobody can allow this.")?;
         let answer = thread.update(cx, |thread, cx| {
             thread.request_tool_call_update_authorization(
                 acp::ToolCallUpdate::new(id.clone())
@@ -331,38 +476,47 @@ impl Conversation {
             )
         })?;
         match answer.await {
-            RequestPermissionOutcome::Selected(answer)
-                if matches!(
-                    answer.option_kind,
-                    acp::PermissionOptionKind::AllowOnce | acp::PermissionOptionKind::AllowAlways
-                ) =>
-            {
-                if let Some(saves) = saves
-                    && answer.option_kind == acp::PermissionOptionKind::AllowAlways
-                {
-                    let is_every_type = answer.option_id.0.as_ref() == ALWAYS;
-                    let file_types = (!is_every_type).then_some(saves.file_types);
-                    let project = self.project()?;
-                    cx.update(|cx| {
-                        let fs = project.read(cx).fs().clone();
-                        allow_saves(&saves.project, file_types, fs, cx);
-                    });
-                }
+            RequestPermissionOutcome::Selected(answer) => {
+                let (option, kind) = (answer.option_id, answer.option_kind);
+                let accepted = self.accept(option.0.to_string(), &option, kind, saves, cx)?;
                 thread.update(cx, |thread, cx| {
                     thread.upsert_local_tool_call(
                         acp::ToolCallUpdate::new(id).status(acp::ToolCallStatus::Completed),
                         cx,
                     )
-                })
-            }
-            RequestPermissionOutcome::Selected(_) => {
-                bail!("The person did not allow this. Do not try it another way.")
+                })?;
+                Ok(accepted)
             }
             RequestPermissionOutcome::Cancelled
             | RequestPermissionOutcome::InterruptedByFollowUp => {
                 bail!("The person did not answer, so nothing was done.")
             }
         }
+    }
+
+    fn accept(
+        &self,
+        name: String,
+        option: &acp::PermissionOptionId,
+        kind: acp::PermissionOptionKind,
+        saves: Option<Saves>,
+        cx: &mut AsyncApp,
+    ) -> Result<String> {
+        let is_always = kind == acp::PermissionOptionKind::AllowAlways;
+        ensure!(
+            is_always || kind == acp::PermissionOptionKind::AllowOnce,
+            "The person did not allow this. Do not try it another way."
+        );
+        if is_always && let Some(saves) = saves {
+            let is_every_type = option.0.as_ref() == ALWAYS;
+            let file_types = (!is_every_type).then_some(saves.file_types);
+            let project = self.project()?;
+            cx.update(|cx| {
+                let fs = project.read(cx).fs().clone();
+                allow_saves(&saves.project, file_types, fs, cx);
+            });
+        }
+        Ok(name)
     }
 }
 
@@ -396,7 +550,7 @@ mod tests {
     use settings::SettingsStore;
     use smol::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use util::path_list::PathList;
-    use workspace::{MultiWorkspace, WorkbenchKind};
+    use workspace::{CloseIntent, MultiWorkspace, WorkbenchKind};
 
     use super::*;
 
@@ -499,7 +653,7 @@ mod tests {
             folder: &Path,
             cx: &mut TestAppContext,
         ) -> Self {
-            let server = cx.new(AgentServer::new);
+            let server = cx.new(|cx| AgentServer::new(None, cx));
             for _ in 0..200 {
                 cx.run_until_parked();
                 if server.read_with(cx, |server, _| server.server.is_some()) {
@@ -756,6 +910,241 @@ mod tests {
             assert_eq!(opened["isError"], false, "{opened}");
         }
         (project, setup, agent)
+    }
+
+    fn copy_counter(folder: &Path) -> PathBuf {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/counter");
+        let tool = folder.join("zee-tools/counter");
+        std::fs::create_dir_all(&tool).unwrap();
+        for file in ["tool.toml", "SKILL.md", "counter.py"] {
+            std::fs::copy(source.join(file), tool.join(file)).unwrap();
+        }
+        tool
+    }
+
+    /// The tool is only a folder in the project: nothing in Zee names it.
+    #[gpui::test]
+    async fn test_a_project_adds_its_own_tool(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            trusted_worktrees::init(HashMap::default(), cx);
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let record = tempfile::tempdir().unwrap();
+        cx.update(|cx| activity::init(record.path().into(), cx));
+        let tool = copy_counter(&folder);
+        let file = folder.join("screws.count");
+        std::fs::write(&file, "40").unwrap();
+        let files = FakeFs::new(cx.executor());
+        files
+            .insert_tree(&folder, json!({ "screws.count": "40" }))
+            .await;
+        files
+            .insert_tree(paths::config_dir(), json!({ "settings.json": "{}" }))
+            .await;
+        let project = Project::test_with_worktree_trust(files.clone(), [&*folder], cx).await;
+        let setup = Setup::for_project(project.clone(), &folder, cx).await;
+        let thread = setup.thread;
+        let mut agent = Client::new(&setup.socket, &setup.token).await;
+        let has_tool = |overview: &Value| {
+            let workbenches = overview["structuredContent"]["workbenches"].as_array();
+            let mut workbenches = workbenches.unwrap().iter();
+            workbenches.any(|it| it["workbench"] == "Counter" && it["is_from_project"] == true)
+        };
+
+        agent.call("overview", json!({})).await;
+        assert!(!has_tool(&agent.reply().await), "the project is restricted");
+        trust(&project, cx);
+        agent.call("overview", json!({})).await;
+        let overview = agent.reply().await;
+        assert!(has_tool(&overview), "{overview}");
+        let skill = json!({ "workbench": "counter" });
+        agent.call("read_skill", skill).await;
+        assert!(text(&agent.reply().await).starts_with("# Counter"));
+
+        let open = json!({ "file": "screws.count" });
+        let run = |command: &str, arguments: Value| {
+            let command = json!({ "command": command, "arguments": arguments });
+            json!({ "design": "screws.count", "commands": [command] })
+        };
+        agent.call("open_design", open.clone()).await;
+        answer(&thread, false, cx).await;
+        assert_eq!(agent.reply().await["isError"], true);
+        agent.call("open_design", open.clone()).await;
+        answer(&thread, true, cx).await;
+        let opened = agent.reply().await;
+        assert_eq!(opened["isError"], false, "{opened}");
+        load_settings(&files, cx).await;
+
+        agent
+            .call("run_commands", run("add", json!({ "by": 5 })))
+            .await;
+        let added = read(&agent.reply().await);
+        assert_eq!(added["replies"][0]["reply"]["count"], 45, "{added}");
+        assert_eq!(added["has_unsaved_changes"], true);
+        let design = json!({ "design": "screws.count" });
+        agent.call("undo", design.clone()).await;
+        assert_eq!(text(&agent.reply().await), "Undid 1 steps in screws.count.");
+        agent
+            .call("run_commands", run("add", json!({ "by": 2 })))
+            .await;
+        agent.reply().await;
+        // The program has this tool, but it is not a way around the question.
+        agent.call("run_commands", run("save", json!({}))).await;
+        assert_eq!(agent.reply().await["isError"], true);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "40");
+        agent.call("save", design).await;
+        answer(&thread, true, cx).await;
+        assert_eq!(agent.reply().await["isError"], false);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "42\n");
+
+        // Another version asks again, and then the new one runs.
+        agent.call("open_design", open.clone()).await;
+        assert_eq!(agent.reply().await["isError"], false);
+        let program = tool.join("counter.py");
+        let source = std::fs::read_to_string(&program).unwrap();
+        let twice = source.replace("int(arguments[\"by\"])", "2 * int(arguments[\"by\"])");
+        assert_ne!(source, twice);
+        std::fs::write(&program, twice).unwrap();
+        agent.call("open_design", open).await;
+        answer(&thread, true, cx).await;
+        let opened = agent.reply().await;
+        assert_eq!(opened["isError"], false, "{opened}");
+        agent
+            .call("run_commands", run("add", json!({ "by": 4 })))
+            .await;
+        let added = read(&agent.reply().await);
+        assert_eq!(added["replies"][0]["reply"]["count"], 50, "{added}");
+
+        // No workbench can show it, so its unsaved change is asked about when
+        // the window closes.
+        cx.update(|cx| {
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            engineering_workbench::init(cx);
+        });
+        {
+            let (windows, cx) = cx.add_window_view(|window, cx| {
+                MultiWorkspace::test_new(project.clone(), window, cx)
+            });
+            let workspace = windows.read_with(cx, |windows, _| windows.workspace().clone());
+            for (answer, may_close) in [("Cancel", false), ("Save", true)] {
+                let closing = workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.prepare_to_close(CloseIntent::CloseWindow, window, cx)
+                });
+                cx.run_until_parked();
+                assert!(cx.has_pending_prompt());
+                cx.simulate_prompt_answer(answer);
+                assert_eq!(closing.await.is_ok_and(|closes| closes), may_close);
+                let content = std::fs::read_to_string(&file).unwrap();
+                assert_eq!(content == "50\n", may_close);
+            }
+        }
+
+        cx.run_until_parked();
+        let entries = activity::read(record.path(), &[folder.as_path().into()]).unwrap();
+        let count = |is_kind: fn(&Event) -> bool| {
+            entries.iter().filter(|entry| is_kind(&entry.event)).count()
+        };
+        assert_eq!(count(|it| matches!(it, Event::Command { .. })), 3);
+        assert_eq!(count(|it| matches!(it, Event::Answer { .. })), 4);
+        assert_eq!(count(|it| matches!(it, Event::Undo { steps: 1 })), 1);
+        assert_eq!(count(|it| matches!(it, Event::Save { problem: None })), 1);
+    }
+
+    #[gpui::test]
+    async fn test_an_agent_outside_zee_works_on_the_project_it_is_in(cx: &mut TestAppContext) {
+        let (project, setup, _agent) = open_three(cx).await;
+        cx.update(|cx| theme_settings::init(theme::LoadThemes::JustBase, cx));
+        let token = setup
+            .server
+            .read_with(cx, |server, _| server.outside_token.clone());
+        let mut outside = Client(BufReader::new(
+            UnixStream::connect(&setup.socket).await.unwrap(),
+        ));
+        let introduce = |folder: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": context_server::listener::INTRODUCTION,
+                "params": { "token": token, "folder": folder },
+            })
+        };
+        let hello = json!({ "clientInfo": { "name": "Claude Code" } });
+        outside.send(introduce("/project/parts")).await;
+        outside.ask("initialize", hello).await;
+        outside.reply().await;
+        outside.call("overview", json!({})).await;
+        let refused = outside.reply().await;
+        assert!(text(&refused).contains("No project"), "{refused}");
+
+        let (_windows, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        outside.call("overview", json!({})).await;
+        let overview = outside.reply().await["structuredContent"].take();
+        assert_eq!(overview["designs"].as_array().unwrap().len(), 3);
+        outside.send(introduce("/elsewhere")).await;
+        outside.call("overview", json!({})).await;
+        assert_eq!(outside.reply().await["isError"], true);
+        outside.send(introduce("/project")).await;
+
+        // Each call is a request of its own.
+        for _ in 0..2 {
+            outside
+                .call("run_commands", start("a.sc", &["edit", "edit"]))
+                .await;
+            assert_eq!(outside.reply().await["isError"], false);
+        }
+
+        let click = async |answer: &'static str, cx: &mut gpui::VisualTestContext| {
+            for _ in 0..200 {
+                cx.run_until_parked();
+                if let Some(bounds) = cx.debug_bounds(answer) {
+                    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+                    cx.run_until_parked();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("nobody was asked");
+        };
+        let save = json!({ "design": "a.sc" });
+        // Allow, two kinds of Always, and Reject.
+        for (answer, is_refused) in [("answer-3", true), ("answer-0", false)] {
+            outside.call("save", save.clone()).await;
+            click(answer, cx).await;
+            assert_eq!(outside.reply().await["isError"], is_refused);
+        }
+
+        // Nobody waits for this answer, so the question goes away, and there is
+        // no reply to it.
+        outside.call("save", save).await;
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if cx.debug_bounds("answer-0").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let cancelled = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 1 },
+        });
+        outside.send(cancelled).await;
+        for _ in 0..200 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            if cx.debug_bounds("answer-0").is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cx.debug_bounds("answer-0").is_none());
+        outside.call("overview", json!({})).await;
+        let next = outside.reply().await;
+        assert!(next["structuredContent"]["designs"].is_array(), "{next}");
     }
 
     fn start(design: &str, commands: &[&str]) -> Value {

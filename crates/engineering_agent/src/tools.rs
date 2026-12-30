@@ -1,20 +1,28 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use context_server::{
     listener::{Caller, McpServerTool, ToolResponse},
     types::{ToolAnnotations, ToolResponseContent},
 };
-use engineering_engine::{EngineSession, EngineStatus, SaveMode};
-use engineering_workbench::{BackgroundDesigns, open_in_background};
-use gpui::{App, AsyncApp, Entity, WeakEntity};
-use project::Project;
+use engineering_engine::{EngineSession, EngineStatus, SaveMode, own_tool};
+use engineering_workbench::{
+    AgentRules, BackgroundDesigns, allow_tool, has_workbench, open_in_background, open_with_tool,
+    require_trust,
+};
+use gpui::{App, AppContext as _, AsyncApp, Entity, WeakEntity};
+use project::{Project, ProjectPath};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use settings::Settings as _;
 
 use crate::{
-    AgentServer, Conversation, Saves,
+    AgentServer, Conversation, OwnDesign, Saves,
+    activity::Event,
+    command_tools::record_on,
     job_tools::{JobSummary, unfinished_jobs},
+    own_tools::OwnTool,
     path_in_project,
 };
 
@@ -84,6 +92,9 @@ pub(crate) struct OverviewInput {}
 pub(crate) struct OverviewOutput {
     designs: Vec<DesignSummary>,
     workbenches: Vec<Workbench>,
+    /// Why tools of the project cannot be used.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    problems: Vec<String>,
     /// Background jobs that wait or run, of all agents.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     jobs: Vec<JobSummary>,
@@ -92,6 +103,9 @@ pub(crate) struct OverviewOutput {
 #[derive(Serialize, JsonSchema)]
 struct Workbench {
     workbench: String,
+    /// Whether the project brings it. Such a tool has no tab in Zee.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    is_from_project: bool,
     purpose: String,
     engine: String,
     /// The files that it opens.
@@ -158,7 +172,9 @@ impl McpServerTool for Overview {
         caller: Caller,
         cx: &mut AsyncApp,
     ) -> Result<ToolResponse<OverviewOutput>> {
-        let project = conversation(&self.0, &caller, cx)?.project()?;
+        let conversation = conversation(&self.0, &caller, cx)?;
+        let project = conversation.project()?;
+        let own = conversation.own_tools(&self.0, cx).await?;
         let designs = cx.update(|cx| {
             let designs = open_designs(&project, cx);
             let designs = designs.into_iter();
@@ -167,10 +183,13 @@ impl McpServerTool for Overview {
                 .collect()
         });
         let workbenches = self.0.read_with(cx, |server, _| {
-            let tools = server.tools.iter();
-            tools
-                .map(|tool| Workbench {
+            let built_in = server.tools.iter().map(|tool| (tool, false));
+            let own = own.tools.iter().map(|tool| (&tool.description, true));
+            built_in
+                .chain(own)
+                .map(|(tool, is_from_project)| Workbench {
                     workbench: tool.title.clone(),
+                    is_from_project,
                     purpose: tool.purpose.clone(),
                     engine: tool.engine.clone(),
                     extensions: tool.extensions.clone(),
@@ -180,6 +199,7 @@ impl McpServerTool for Overview {
         let output = OverviewOutput {
             designs,
             workbenches,
+            problems: own.problems,
             jobs: cx.update(|cx| unfinished_jobs(&project, cx)),
         };
         Ok(ToolResponse {
@@ -234,13 +254,17 @@ impl McpServerTool for OpenDesign {
         caller: Caller,
         cx: &mut AsyncApp,
     ) -> Result<ToolResponse<OpenDesignOutput>> {
-        let project = conversation(&self.0, &caller, cx)?.project()?;
+        let conversation = conversation(&self.0, &caller, cx)?;
+        let project = conversation.project()?;
         let path = project.read_with(cx, |project, cx| {
             let path = project.find_project_path(&file, cx)?;
             project.entry_for_path(&path, cx)?.is_file().then_some(path)
         });
         let path = path.with_context(|| format!("There is no file {file} in the project."))?;
-        let session = open_in_background(&project, path, cx).await?;
+        let session = match own_tool_for(&path, &conversation, &self.0, cx).await? {
+            Some(tool) => open_in_own_tool(tool, path, &conversation, &self.0, cx).await?,
+            None => open_in_background(&project, path, cx).await?,
+        };
         let output = cx.update(|cx| {
             let design = path_in_project(session.read(cx).project(), project.read(cx), cx);
             let documents = session.read(cx).state().documents.iter();
@@ -256,6 +280,114 @@ impl McpServerTool for OpenDesign {
             structured_content: output,
         })
     }
+}
+
+/// The tool of the project for a file that no workbench opens.
+async fn own_tool_for(
+    path: &ProjectPath,
+    conversation: &Conversation,
+    server: &WeakEntity<AgentServer>,
+    cx: &mut AsyncApp,
+) -> Result<Option<OwnTool>> {
+    let Some(extension) = path.path.extension() else {
+        return Ok(None);
+    };
+    if cx.update(|cx| has_workbench(extension, cx)) {
+        return Ok(None);
+    }
+    let own = conversation.own_tools(server, cx).await?;
+    Ok(own.tools.into_iter().find(|tool| {
+        let mut extensions = tool.description.extensions.iter();
+        extensions.any(|own| own.eq_ignore_ascii_case(extension))
+    }))
+}
+
+/// Opens a design with the program of a tool, once the person allowed the tool
+/// as it is now.
+async fn open_in_own_tool(
+    tool: OwnTool,
+    path: ProjectPath,
+    conversation: &Conversation,
+    server: &WeakEntity<AgentServer>,
+    cx: &mut AsyncApp,
+) -> Result<Entity<EngineSession>> {
+    let OwnTool {
+        description,
+        folder,
+        program,
+    } = tool;
+    let title = description.title.clone();
+    let project = conversation.project()?;
+    cx.update(|cx| require_trust(&project, path.worktree_id, &title, cx))?;
+    let design = project.read_with(cx, |project, cx| project.absolute_path(&path, cx));
+    let design = design.context("The file is not in the project.")?;
+    let fingerprint = cx
+        .background_spawn({
+            let (folder, program) = (folder.clone(), program.clone());
+            async move { own_tool::fingerprint(&folder, &program) }
+        })
+        .await?;
+
+    let open = server.read_with(cx, |server, cx| {
+        let own = server.own_designs.iter().find_map(|own| {
+            let session = own.session.upgrade()?;
+            (**session.read(cx).project() == *design).then_some((session, &own.fingerprint))
+        });
+        own.map(|(session, allowed)| (session, *allowed == fingerprint))
+    })?;
+    if let Some((session, is_current)) = open {
+        let has_changes = session.read_with(cx, |session, _| session.has_unsaved_changes());
+        let is_ready = session.read_with(cx, |session, _| *session.status() == EngineStatus::Ready);
+        if is_current && is_ready {
+            cx.update(|cx| {
+                BackgroundDesigns::global(cx).update(cx, |open, cx| open.touch(&session, cx))
+            });
+            return Ok(session);
+        }
+        ensure!(
+            !has_changes || !is_ready,
+            "{title} changed while the design has unsaved changes in the earlier version. Save              or undo them first."
+        );
+        // The program that runs is the earlier one, so it has to go first.
+        cx.update(|cx| {
+            BackgroundDesigns::global(cx).update(cx, |open, cx| open.close(&session, cx))
+        });
+    }
+
+    let is_allowed = cx.update(|cx| AgentRules::get_global(cx).allows_tool(&folder, &fingerprint));
+    if !is_allowed {
+        let details = json!({
+            "program": folder.join(&program),
+            "access": "It runs with your own access to files, programs, and the network.",
+            "allowed": "Until something in the folder of the tool changes.",
+        });
+        let question = format!("Run {title}, a tool of this project");
+        conversation
+            .ask(question, &folder, Some(details), None, cx)
+            .await?;
+        cx.update(|cx| {
+            let fs = project.read(cx).fs().clone();
+            allow_tool(&folder, fingerprint.clone(), fs, cx);
+        });
+    }
+    let engine = own_tool::OwnTool {
+        title: title.into(),
+        folder,
+        program,
+        fingerprint: fingerprint.clone(),
+        design,
+    };
+    let session = open_with_tool(&project, path, Arc::new(engine), cx).await?;
+    server.update(cx, |server, _| {
+        let designs = &mut server.own_designs;
+        designs.retain(|own| own.session.upgrade().is_some_and(|open| open != session));
+        designs.push(OwnDesign {
+            session: session.downgrade(),
+            description,
+            fingerprint,
+        });
+    })?;
+    Ok(session)
 }
 
 /// The types of the files that a design is saved to.
@@ -307,6 +439,7 @@ impl McpServerTool for Save {
         let conversation = conversation(&self.0, &caller, cx)?;
         let project = conversation.project()?;
         let session = cx.update(|cx| find_design(&project, &design, cx))?;
+        let place = session.read_with(cx, |session, _| session.project().clone());
         let saves = cx.update(|cx| {
             let file_types = file_types(session.read(cx));
             let project = worktree_folder(&project, session.read(cx).project(), cx)?;
@@ -316,9 +449,13 @@ impl McpServerTool for Save {
             })
         });
         let question = format!("Save {design}");
-        conversation.ask(question, None, saves, cx).await?;
+        conversation.ask(question, &place, None, saves, cx).await?;
         let saved = session.update(cx, |session, cx| session.save(SaveMode::Checked, cx));
-        let saved = saved.await?;
+        let saved = saved.await;
+        let problem = saved.as_ref().err().map(|error| format!("{error:#}"));
+        let request = conversation.request(cx)?;
+        record_on(&session, &request, Event::Save { problem }, cx);
+        let saved = saved?;
         let mut text = format!("Saved {design}.");
         if let Some(file) = saved.saved_as {
             text = format!("Saved {design} as the new file {}.", file.display());

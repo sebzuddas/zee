@@ -1,0 +1,65 @@
+# Zee's agent server
+
+Zee runs one MCP server while it is open. Agents in the Agent panel are connected to it without any setup.
+
+## Connect an agent outside Zee
+
+Start Zee's program with `--agent-server`. It connects the agent to the Zee that is running:
+
+```
+claude mcp add zee -- /path/to/zed --agent-server
+codex mcp add zee -- /path/to/zed --agent-server
+```
+
+If that Zee was started with `--user-data-dir`, give the same option here.
+
+- The agent works on the project that its own folder is in. That project has to be open in Zee.
+- Zee's questions appear in the window of the project, with the name of the agent. Closing a question refuses it.
+- Zee writes the address of the server to `zee_agent_server.json` in its data folder, which only the same user can read. The address changes each time Zee starts.
+- Each call of `run_commands` or `start_job` is one step for `undo`.
+
+## See what agents did
+
+Choose **View > Agent Activity**. It lists commands, checks, saves, undone steps, and the answers to Zee's questions for the open project. The record is `agent_activity.jsonl` in the data folder. At 10 MB it is set aside, and only one older record is kept.
+
+## Add a tool to a project
+
+A tool is a folder in the project, `zee-tools/<name>/`, with at least three files:
+
+| File | Content |
+|---|---|
+| `tool.toml` | What the tool is, which files it opens, and what its commands may do |
+| `SKILL.md` | How an agent works with it: the order of work, units, traps, and checks |
+| The program | An MCP server over standard input and output |
+
+`crates/engineering_agent/fixtures/counter` is a complete example.
+
+```toml
+title = "Counter"
+program = "counter.py"      # in this folder, and executable
+extensions = ["count"]      # files that no workbench opens
+purpose = "Counts things."
+
+[commands]                  # patterns; `*` stands for any text
+read = ["get"]
+edit = ["add"]
+```
+
+The classes are `read`, `edit`, `export`, `write`, `outside`, and `refused`. Agents run `read` and `edit` freely. Everything else asks, and so does a command that no class names, unless the program marks it as read-only.
+
+Zee needs five MCP tools from the program. Agents cannot call them as commands:
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `open` | `path` | Reads the file, also again |
+| `state` | none | `revision`, which rises with every change, and `undo`, `redo` (how many steps), `is_modified`, `is_changed_on_disk` |
+| `save` | none | Writes the file |
+| `undo`, `redo` | none | One step |
+
+Every other tool of the program is a command.
+
+Before the program runs for the first time, Zee asks. The answer holds until something in the folder of the tool changes. What a compiler leaves in `target` does not count, except the program itself. The folder cannot contain links.
+
+**The program is not confined yet.** It runs with the user's own access to files, programs, and the network, and the classes above are what the tool says about itself. Read a tool before you allow it. The answers are listed in the settings under **Engineering > What Agents May Do**, where they can be taken back.
+
+Such a tool has no tab in Zee yet, only agents work with it. Zee asks about its unsaved changes when the window closes, but it has no recovery copies after a crash.

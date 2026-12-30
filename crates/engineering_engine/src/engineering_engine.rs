@@ -6,6 +6,7 @@ mod connection;
 pub mod fake;
 pub mod kelvin;
 mod mcp;
+pub mod own_tool;
 mod session;
 pub mod simulator;
 pub mod solidcraft;

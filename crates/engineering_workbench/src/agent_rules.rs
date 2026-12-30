@@ -19,6 +19,7 @@ pub use settings::UndoLabelContent as UndoLabel;
 pub struct AgentRules {
     allowed_saves: Vec<AllowedSaves>,
     undo_labels: BTreeMap<String, UndoLabelContent>,
+    allowed_tools: BTreeMap<String, String>,
     parallel_jobs: usize,
 }
 
@@ -28,6 +29,7 @@ impl Settings for AgentRules {
         Self {
             allowed_saves: content.allowed_saves.unwrap_or_default(),
             undo_labels: content.undo_labels.unwrap_or_default(),
+            allowed_tools: content.allowed_tools.unwrap_or_default(),
             parallel_jobs: content.parallel_jobs.map_or(1, |jobs| jobs.get() as usize),
         }
     }
@@ -45,6 +47,12 @@ impl AgentRules {
             })
         };
         !file_types.is_empty() && file_types.iter().all(is_allowed)
+    }
+
+    /// Whether the person allowed the program of a tool, as it is now, to run.
+    pub fn allows_tool(&self, folder: &Path, fingerprint: &str) -> bool {
+        let allowed = self.allowed_tools.get(&*folder.to_string_lossy());
+        allowed.is_some_and(|allowed| allowed == fingerprint)
     }
 
     pub fn parallel_jobs(&self) -> usize {
@@ -81,6 +89,17 @@ pub fn allow_saves(
                 allowed.push(saves);
             }
         }
+    });
+}
+
+/// Remembers that the program of a tool can run until something in its folder
+/// changes.
+pub fn allow_tool(folder: &Path, fingerprint: String, fs: Arc<dyn Fs>, cx: &App) {
+    let folder = folder.to_string_lossy().into_owned();
+    update_settings_file(fs, cx, move |content, _| {
+        let content = content.engineering_agents.get_or_insert_default();
+        let allowed = content.allowed_tools.get_or_insert_default();
+        allowed.insert(folder, fingerprint);
     });
 }
 

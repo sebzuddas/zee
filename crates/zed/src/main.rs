@@ -228,7 +228,10 @@ fn main() {
     // `zed --agent-server` Connects an agent to the server in the running app
     #[cfg(not(target_os = "windows"))]
     if let Some(socket) = &args.agent_server {
-        if let Err(error) = engineering_agent::run_bridge(socket) {
+        if let Some(directory) = args.user_data_dir.as_deref() {
+            paths::set_custom_data_dir(directory);
+        }
+        if let Err(error) = engineering_agent::run_bridge(socket.as_deref()) {
             eprintln!("{error:#}");
             process::exit(1);
         }
@@ -2239,11 +2242,12 @@ struct Args {
     askpass: Option<String>,
 
     /// Connects an agent, which starts its servers as programs, to the server of
-    /// the engineering tools in the running app.
+    /// the engineering tools in the running app. Agents outside the app give no
+    /// socket, and get the project that their folder is in.
     #[arg(long)]
     #[cfg(not(target_os = "windows"))]
     #[arg(hide = true)]
-    agent_server: Option<PathBuf>,
+    agent_server: Option<Option<PathBuf>>,
 
     #[arg(long, hide = true)]
     dump_all_actions: bool,

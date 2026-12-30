@@ -158,6 +158,7 @@ async fn work(
         project,
         session,
         author,
+        ..
     } = approved;
     let mut replies = Vec::new();
     let mut problem = None;

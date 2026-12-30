@@ -19,36 +19,83 @@ use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 use util::ResultExt;
 
 use crate::{
     client::{CspResult, RequestId, Response},
     types::{
-        CallToolParams, CallToolResponse, ListToolsResponse, Request, Tool, ToolAnnotations,
-        ToolResponseContent,
-        requests::{CallTool, ListTools},
+        CallToolParams, CallToolResponse, CancelledParams, ListToolsResponse, Request, Tool,
+        ToolAnnotations, ToolResponseContent,
+        requests::{CallTool, Initialize, ListTools},
     },
 };
 
 /// The notification with which a connection can say what it belongs to, as
-/// `{ "token": "…" }`, before any request.
+/// `{ "token": "…" }`, before any request. It can also name the folder that the
+/// client works in.
 pub const INTRODUCTION: &str = "zee/introduction";
 
 /// The entry of a call's `_meta` that names the conversation. Zed's own agent
 /// shares one connection between all of its conversations.
 pub const CONVERSATION: &str = "zee/conversation";
 
+const CANCELLED: &str = "notifications/cancelled";
+
 /// Who calls a tool.
 #[derive(Clone, Debug, Default)]
 pub struct Caller {
     pub token: Option<String>,
     pub conversation: Option<String>,
+    /// The folder that the client works in.
+    pub folder: Option<PathBuf>,
+    /// The name that the client gives itself.
+    pub client: Option<String>,
+    /// Sets this connection apart from all others.
+    pub connection: u64,
+    pub cancellation: Cancellation,
 }
+
+/// Tells a tool that nobody waits for its answer any more. A tool that changes
+/// something looks at it between its steps, because stopping in the middle of
+/// one could leave a change half done.
+#[derive(Clone, Debug, Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+
+impl Cancellation {
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+type RunningCalls = Rc<RefCell<HashMap<RequestId, Cancellation>>>;
 
 #[derive(Deserialize)]
 struct Introduction {
     token: String,
+    #[serde(default)]
+    folder: Option<PathBuf>,
+}
+
+/// The part of a client's first request that says what it is. The rest is not
+/// needed, so a client that leaves some of it out is served all the same.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Hello {
+    client_info: HelloName,
+}
+
+#[derive(Deserialize)]
+struct HelloName {
+    name: String,
 }
 
 pub struct McpServer {
@@ -232,7 +279,12 @@ impl McpServer {
             .detach();
 
         cx.spawn(async move |cx| {
-            let mut caller = Caller::default();
+            static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+            let mut caller = Caller {
+                connection: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
+                ..Caller::default()
+            };
+            let running = RunningCalls::default();
             while let Some(request) = incoming_rx.next().await {
                 let Some(request_id) = request.id.clone() else {
                     if request.method == INTRODUCTION
@@ -241,15 +293,30 @@ impl McpServer {
                             serde_json::from_str::<Introduction>(params.get()).log_err()
                     {
                         caller.token = Some(introduction.token);
+                        caller.folder = introduction.folder;
+                    } else if request.method == CANCELLED
+                        && let Some(params) = &request.params
+                        && let Some(cancelled) =
+                            serde_json::from_str::<CancelledParams>(params.get()).log_err()
+                        && let Some(call) = running.borrow().get(&cancelled.request_id)
+                    {
+                        call.cancel();
                     }
                     continue;
                 };
 
+                if request.method == Initialize::METHOD
+                    && let Some(params) = &request.params
+                    && let Ok(hello) = serde_json::from_str::<Hello>(params.get())
+                {
+                    caller.client = Some(hello.client_info.name);
+                }
                 if request.method == CallTool::METHOD {
                     Self::handle_call_tool(
                         request_id,
                         request.params,
                         caller.clone(),
+                        &running,
                         &tools,
                         &outgoing_tx,
                         cx,
@@ -273,6 +340,9 @@ impl McpServer {
                         &outgoing_tx,
                     );
                 }
+            }
+            for call in running.borrow().values() {
+                call.cancel();
             }
         })
         .detach();
@@ -305,6 +375,7 @@ impl McpServer {
         request_id: RequestId,
         params: Option<Box<RawValue>>,
         mut caller: Caller,
+        running: &RunningCalls,
         tools: &Rc<RefCell<HashMap<&'static str, RegisteredTool>>>,
         outgoing_tx: &UnboundedSender<String>,
         cx: &mut AsyncApp,
@@ -322,10 +393,22 @@ impl McpServer {
                     .map(str::to_owned);
                 if let Some(tool) = tools.borrow().get(&params.name.as_ref()) {
                     let outgoing_tx = outgoing_tx.clone();
+                    caller.cancellation = Cancellation::default();
+                    let cancellation = caller.cancellation.clone();
+                    let running = running.clone();
+                    running
+                        .borrow_mut()
+                        .insert(request_id.clone(), cancellation.clone());
 
                     let task = (tool.handler)(params.arguments, caller, cx);
                     cx.spawn(async move |_| {
-                        let response = match task.await {
+                        let result = task.await;
+                        running.borrow_mut().remove(&request_id);
+                        // The protocol wants no answer to a cancelled request.
+                        if cancellation.is_cancelled() {
+                            return;
+                        }
+                        let response = match result {
                             Ok(result) => CallToolResponse {
                                 content: result.content,
                                 is_error: Some(false),

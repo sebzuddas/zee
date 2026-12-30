@@ -597,7 +597,12 @@ impl ProjectBill {
 
     fn read_again(&mut self, cx: &mut Context<Self>) {
         let worktree = self.source.worktree;
-        let trusted = require_trust(&self.project, worktree, WorkbenchKind::MechanicalCad, cx);
+        let trusted = require_trust(
+            &self.project,
+            worktree,
+            WorkbenchKind::MechanicalCad.title(),
+            cx,
+        );
         if let Err(error) = trusted {
             self.error = Some(error.to_string().into());
             cx.notify();

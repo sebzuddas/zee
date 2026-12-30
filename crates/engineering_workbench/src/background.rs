@@ -1,21 +1,21 @@
 //! Designs that are open without a tab, for agents.
 
 use std::{
-    path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
-use engineering_engine::{EngineSession, EngineStatus};
+use engineering_engine::{EngineAdapter, EngineSession, EngineStatus, SaveMode};
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
-    App, AppContext as _, AsyncApp, Context, Entity, EntityId, Global, Subscription, Task,
-    WeakEntity, Window,
+    App, AppContext as _, AsyncApp, AsyncWindowContext, Context, Entity, EntityId, Global,
+    PromptLevel, Subscription, Task, WeakEntity, Window,
 };
 use project::{Project, ProjectPath};
 use workspace::Workspace;
 
-use crate::{Design, Discipline, Jobs};
+use crate::{Design, Discipline, Jobs, design::Opener};
 
 /// An engine takes memory, so a design without changes closes when no agent
 /// used it for this long.
@@ -133,7 +133,8 @@ impl BackgroundDesigns {
     }
 
     /// Gives unsaved designs of a closing window a tab, so that the person is
-    /// asked about them like about any other.
+    /// asked about them like about any other. Those that no workbench can show
+    /// are asked about here.
     fn show_unsaved(
         workspace: &mut Workspace,
         window: &mut Window,
@@ -147,18 +148,47 @@ impl BackgroundDesigns {
             .collect();
         cx.spawn_in(window, async move |workspace, cx| {
             for design in unsaved {
-                show(&workspace, &design, cx).await?;
+                if design.read_with(cx, |design, _| design.kind().is_some()) {
+                    show(&workspace, &design, cx).await?;
+                } else {
+                    ask_about(&design, cx).await?;
+                }
             }
             Ok(())
         })
     }
 }
 
+/// Saves an unsaved design or lets go of it, as the person decides. An error
+/// keeps the window open.
+async fn ask_about(design: &Entity<Design>, cx: &mut AsyncWindowContext) -> Result<()> {
+    let (name, session) = design.read_with(cx, |design, _| {
+        (design.file_name().clone(), design.session().cloned())
+    });
+    let session = session.context("The design is not open any more.")?;
+    let question = format!("{name} has unsaved changes. Do you want to save them?");
+    let detail = "An agent has it open without a tab.";
+    let answers = ["Save", "Don't Save", "Cancel"];
+    let answer = cx.prompt(PromptLevel::Warning, &question, Some(detail), &answers);
+    match answer.await {
+        Ok(0) => {
+            let saved = session.update(cx, |session, cx| session.save(SaveMode::Unfinished, cx));
+            saved.await?;
+        }
+        Ok(1) => {}
+        _ => anyhow::bail!("{name} is not saved, so the window stays open."),
+    }
+    cx.update(|_, cx| {
+        let designs = BackgroundDesigns::global(cx);
+        designs.update(cx, |designs, cx| designs.close(&session, cx));
+    })
+}
+
 /// Shows a design in a tab of its workbench, with its unsaved changes.
 pub async fn show(
     workspace: &WeakEntity<Workspace>,
     design: &Entity<Design>,
-    cx: &mut gpui::AsyncWindowContext,
+    cx: &mut AsyncWindowContext,
 ) -> Result<()> {
     let (kind, path, session) = design.read_with(cx, |design, _| {
         (
@@ -167,6 +197,7 @@ pub async fn show(
             design.session().cloned(),
         )
     });
+    let kind = kind.context("No workbench shows this design.")?;
     let opened = workspace.update_in(cx, |workspace, window, cx| {
         workspace.open_path_in_workbench(kind, path, window, cx)
     })?;
@@ -203,12 +234,46 @@ pub async fn open_in_background(
     path: ProjectPath,
     cx: &mut AsyncApp,
 ) -> Result<Entity<EngineSession>> {
+    let opener = cx.update(|cx| {
+        let extension = path.path.extension();
+        let disciplines = cx.try_global::<Disciplines>().into_iter();
+        let mut disciplines = disciplines.flat_map(|disciplines| &disciplines.0);
+        let found = disciplines.find(|discipline| discipline.kind.accepts_extension(extension));
+        found
+            .copied()
+            .with_context(|| format!("No workbench opens {}.", path.path.as_unix_str()))
+    })?;
+    open_with(project, path, opener.into(), cx).await
+}
+
+/// Whether a workbench opens files with this extension.
+pub fn has_workbench(extension: &str, cx: &App) -> bool {
+    let disciplines = cx.try_global::<Disciplines>().into_iter();
+    let mut disciplines = disciplines.flat_map(|disciplines| &disciplines.0);
+    disciplines.any(|discipline| discipline.kind.accepts_extension(Some(extension)))
+}
+
+/// Like [`open_in_background`], with a tool that has no workbench.
+pub async fn open_with_tool(
+    project: &Entity<Project>,
+    path: ProjectPath,
+    engine: Arc<dyn EngineAdapter>,
+    cx: &mut AsyncApp,
+) -> Result<Entity<EngineSession>> {
+    open_with(project, path, Opener::for_tool(engine), cx).await
+}
+
+async fn open_with(
+    project: &Entity<Project>,
+    path: ProjectPath,
+    opener: Opener,
+    cx: &mut AsyncApp,
+) -> Result<Entity<EngineSession>> {
     let (design, already_open) = cx.update(|cx| {
         let abs_path = project.read(cx).absolute_path(&path, cx);
         let abs_path = abs_path.context("The file is not in the project.")?;
-        let discipline = discipline_for(&abs_path, cx)?;
         let already_open = EngineSession::all_open(cx);
-        let design = cx.new(|cx| Design::new(discipline, project.clone(), abs_path, path, cx));
+        let design = cx.new(|cx| Design::new(opener, project.clone(), abs_path, path, cx));
         anyhow::Ok((design, already_open))
     })?;
     let (sender, mut changes) = mpsc::unbounded();
@@ -249,14 +314,4 @@ pub async fn open_in_background(
             }
         }
     }
-}
-
-fn discipline_for(path: &Path, cx: &App) -> Result<Discipline> {
-    let extension = path.extension().and_then(|extension| extension.to_str());
-    let disciplines = cx.try_global::<Disciplines>().into_iter();
-    let mut disciplines = disciplines.flat_map(|disciplines| &disciplines.0);
-    let found = disciplines.find(|discipline| discipline.kind.accepts_extension(extension));
-    found
-        .copied()
-        .with_context(|| format!("No workbench opens {}.", path.display()))
 }

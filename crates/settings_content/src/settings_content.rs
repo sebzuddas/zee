@@ -1583,6 +1583,12 @@ pub struct EngineeringAgentsSettingsContent {
     ///
     /// Default: {}
     pub undo_labels: Option<BTreeMap<String, UndoLabelContent>>,
+    /// The tools of projects whose program can run, by the folder of the tool,
+    /// each with the content that you allowed. Zee adds to this list when you
+    /// allow a tool, and asks again when the tool changes.
+    ///
+    /// Default: {}
+    pub allowed_tools: Option<BTreeMap<String, String>>,
     /// How many jobs of agents run at once. The others wait. Each one can keep a
     /// processor core busy and take much memory, so more of them can slow down
     /// the computer.

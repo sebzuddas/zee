@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::{Context as _, Result};
 use assets::Assets;
@@ -26,14 +26,20 @@ pub(crate) enum Permission {
 }
 
 /// Describes an engineering tool to agents.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct ToolFolder {
     pub title: String,
-    /// The name of the engine that opens the files.
+    /// The name of the engine that opens the files. A tool of a project has none
+    /// but its program.
+    #[serde(default)]
     pub engine: String,
     pub extensions: Vec<String>,
     pub purpose: String,
-    commands: BTreeMap<Permission, Vec<String>>,
+    /// The path of the program in the folder of a tool that a project brings.
+    #[serde(default)]
+    pub program: Option<PathBuf>,
+    #[serde(default)]
+    pub commands: BTreeMap<Permission, Vec<String>>,
     #[serde(skip)]
     pub skill: String,
 }

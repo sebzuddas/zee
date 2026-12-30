@@ -29,9 +29,46 @@ pub struct Discipline {
     pub reads_extension: fn(&str) -> bool,
 }
 
+/// Finds the engine for a design in the folder of a project, and the file that
+/// it opens.
+type EngineFor =
+    Arc<dyn Fn(&Path, &Path) -> Result<(Arc<dyn EngineAdapter>, PathBuf)> + Send + Sync>;
+
+/// How a design gets its engine.
+#[derive(Clone)]
+pub(crate) struct Opener {
+    title: SharedString,
+    /// Nothing for a tool of a project, which has no workbench.
+    kind: Option<WorkbenchKind>,
+    engine_for: EngineFor,
+    reads_extension: fn(&str) -> bool,
+}
+
+impl Opener {
+    pub fn for_tool(engine: Arc<dyn EngineAdapter>) -> Self {
+        Self {
+            title: engine.name(),
+            kind: None,
+            engine_for: Arc::new(move |file, _| Ok((engine.clone(), file.into()))),
+            reads_extension: |_| false,
+        }
+    }
+}
+
+impl From<Discipline> for Opener {
+    fn from(discipline: Discipline) -> Self {
+        Self {
+            title: discipline.kind.title().into(),
+            kind: Some(discipline.kind),
+            engine_for: Arc::new(discipline.engine_for),
+            reads_extension: discipline.reads_extension,
+        }
+    }
+}
+
 /// An open file of a project, connected to the engine session of its design.
 pub struct Design {
-    discipline: Discipline,
+    opener: Opener,
     project: Entity<Project>,
     abs_path: Arc<Path>,
     project_path: ProjectPath,
@@ -73,10 +110,9 @@ impl EventEmitter<DesignEvent> for Design {}
 pub fn require_trust(
     project: &Entity<Project>,
     worktree: WorktreeId,
-    kind: WorkbenchKind,
+    title: &str,
     cx: &mut App,
 ) -> Result<()> {
-    let title = kind.title();
     let project = project.read(cx);
     ensure!(project.is_local(), "{title} requires a local project.");
     let store = project.worktree_store();
@@ -90,7 +126,7 @@ pub fn require_trust(
 
 impl Design {
     pub(crate) fn new(
-        discipline: Discipline,
+        opener: impl Into<Opener>,
         project: Entity<Project>,
         abs_path: PathBuf,
         project_path: ProjectPath,
@@ -100,7 +136,7 @@ impl Design {
         let file_name = SharedString::new(file_name.to_string_lossy());
         let project_events = cx.subscribe(&project, Self::handle_project_event);
         let mut this = Self {
-            discipline,
+            opener: opener.into(),
             project,
             abs_path: abs_path.into(),
             project_path,
@@ -117,8 +153,9 @@ impl Design {
         this
     }
 
-    pub fn kind(&self) -> WorkbenchKind {
-        self.discipline.kind
+    /// The workbench that shows the design, if there is one.
+    pub fn kind(&self) -> Option<WorkbenchKind> {
+        self.opener.kind
     }
 
     pub fn abs_path(&self) -> &Arc<Path> {
@@ -170,13 +207,13 @@ impl Design {
     fn connect(&mut self, cx: &mut Context<Self>) {
         self.error = None;
         let worktree = self.project_path.worktree_id;
-        if let Err(error) = require_trust(&self.project, worktree, self.discipline.kind, cx) {
+        if let Err(error) = require_trust(&self.project, worktree, &self.opener.title, cx) {
             self.error = Some(format!("{error:#}").into());
             cx.notify();
             return;
         }
         let design = self.abs_path.clone();
-        let engine_for = self.discipline.engine_for;
+        let engine_for = self.opener.engine_for.clone();
         let project = self.project.read(cx);
         let worktree = project.worktree_for_id(self.project_path.worktree_id, cx);
         let folder = worktree.map(|worktree| worktree.read(cx).abs_path());
@@ -495,10 +532,9 @@ impl Design {
             return;
         };
         cx.emit(DesignEvent::FilesChanged);
-        let is_design = changes.iter().any(|(path, _, _)| {
-            path.extension()
-                .is_some_and(self.discipline.reads_extension)
-        });
+        let is_design = changes
+            .iter()
+            .any(|(path, _, _)| path.extension().is_some_and(self.opener.reads_extension));
         let Some(session) = self
             .session
             .clone()

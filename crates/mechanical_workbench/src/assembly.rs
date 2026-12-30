@@ -134,7 +134,7 @@ pub fn combine(
             return Ok(());
         }
         let assembled = cx.update(|window, cx| {
-            require_trust(&project, worktree, WorkbenchKind::MechanicalCad, cx)?;
+            require_trust(&project, worktree, WorkbenchKind::MechanicalCad.title(), cx)?;
             let folder = folder.context("the project has no folder")?;
             let parts = [target_file, dropped_file];
             anyhow::Ok(assemble(workspace.clone(), parts, folder, window, cx))

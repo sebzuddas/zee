@@ -1,6 +1,8 @@
 //! What agents do without a tab: a button in the status bar with a list.
 
-use gpui::{DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Subscription, WeakEntity};
+use gpui::{
+    DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Subscription, WeakEntity, actions,
+};
 use project::Project;
 use ui::{Indicator, PopoverMenu, Tooltip, prelude::*};
 use workspace::{
@@ -8,6 +10,14 @@ use workspace::{
 };
 
 use crate::{BackgroundDesigns, Design, JobStatus, Jobs, show};
+
+actions!(
+    engineering_workbench,
+    [
+        /// Shows what agents did with the designs of this project.
+        OpenAgentActivity
+    ]
+);
 
 /// Shows while there are jobs or designs without a tab.
 pub struct BackgroundButton {
@@ -170,6 +180,7 @@ impl Render for BackgroundList {
                     false => "No unsaved changes",
                 };
                 let title = design.read(cx).project_path().path.as_unix_str().to_owned();
+                let can_show = design.read(cx).kind().is_some();
                 let button = IconButton::new(("show-design", index), IconName::ArrowUpRight)
                     .icon_size(IconSize::Small)
                     .tooltip(Tooltip::text("Show in a Tab"))
@@ -182,7 +193,8 @@ impl Render for BackgroundList {
                         shown.detach_and_notify_err(workspace, window, cx);
                         cx.emit(DismissEvent);
                     }));
-                row(title.into(), state.into(), Some(button.into_any_element()))
+                let button = can_show.then(|| button.into_any_element());
+                row(title.into(), state.into(), button)
             })
             .collect();
         let section =
@@ -207,5 +219,13 @@ impl Render for BackgroundList {
             .when(!designs.is_empty(), |list| {
                 list.child(section("Open without a Tab")).children(designs)
             })
+            .child(
+                Button::new("agent-activity", "What Agents Did")
+                    .label_size(LabelSize::Small)
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        cx.emit(DismissEvent);
+                        window.dispatch_action(Box::new(OpenAgentActivity), cx);
+                    })),
+            )
     }
 }

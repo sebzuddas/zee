@@ -46,10 +46,12 @@ use workspace::{
     register_serializable_item, register_workbench,
 };
 
-pub use agent_rules::{AgentRules, UndoLabel, allow_saves, set_undo_label};
+pub use agent_rules::{AgentRules, UndoLabel, allow_saves, allow_tool, set_undo_label};
 pub use apply::{Applied, applied_line};
-pub use background::{BackgroundDesigns, open_in_background, register_discipline, show};
-pub use background_list::BackgroundButton;
+pub use background::{
+    BackgroundDesigns, has_workbench, open_in_background, open_with_tool, register_discipline, show,
+};
+pub use background_list::{BackgroundButton, OpenAgentActivity};
 pub use bill_of_materials::{BILL_FOLDER, BillLine, BillOfMaterials, render_bill};
 pub use chart::{
     Axis, Chart, ChartCursor, ChartEvent, ChartHandle, ChartHold, ChartLine, ChartMark, Shape,

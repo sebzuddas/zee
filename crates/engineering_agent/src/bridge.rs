@@ -8,18 +8,29 @@ use anyhow::{Context as _, Result};
 use net::UnixStream;
 use serde_json::json;
 
+use crate::outside::Address;
+
 /// Names the conversation that a bridge belongs to.
 pub(crate) const TOKEN_VARIABLE: &str = "ZEE_AGENT_TOKEN";
 
 /// Connects the standard input and output of this process to the server in the
 /// running Zee. Agents start their servers as programs, and this is the program.
-pub fn run_bridge(socket: &Path) -> Result<()> {
+/// Without a socket, it belongs to an agent outside Zee.
+pub fn run_bridge(socket: Option<&Path>) -> Result<()> {
+    let (socket, token) = match socket {
+        Some(socket) => (socket.to_path_buf(), std::env::var(TOKEN_VARIABLE).ok()),
+        None => {
+            let address = Address::read(paths::data_dir())?;
+            (address.socket, Some(address.token))
+        }
+    };
     let mut stream = UnixStream::connect(socket).context("Zee is not running any more")?;
-    if let Ok(token) = std::env::var(TOKEN_VARIABLE) {
+    if let Some(token) = token {
+        let folder = std::env::current_dir()?.canonicalize()?;
         let introduction = json!({
             "jsonrpc": "2.0",
             "method": context_server::listener::INTRODUCTION,
-            "params": { "token": token },
+            "params": { "token": token, "folder": folder },
         });
         writeln!(stream, "{introduction}")?;
     }

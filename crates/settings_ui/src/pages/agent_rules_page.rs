@@ -45,6 +45,16 @@ pub(crate) fn render_agent_rules_page(
                 }
             })
         });
+    let tools = rules.allowed_tools.unwrap_or_default();
+    let tools = tools.into_keys().enumerate().map(|(index, folder)| {
+        let name = folder.rsplit('/').next().unwrap_or(&folder).to_owned();
+        let title = format!("Run {name}");
+        render_rule(("tool", index), title, folder.clone(), move |rules| {
+            if let Some(tools) = &mut rules.allowed_tools {
+                tools.remove(&folder);
+            }
+        })
+    });
     v_flex()
         .id("agent-rules-page")
         .min_w_0()
@@ -64,6 +74,11 @@ pub(crate) fn render_agent_rules_page(
             "Undo Labels",
             "Right-click a design in the project panel and choose Undo by Agents to label it.",
             labels.collect(),
+        ))
+        .child(render_section(
+            "Tools of Projects",
+            "Programs that you allowed to run. Zee asks again when one of them changes.",
+            tools.collect(),
         ))
         .into_any_element()
 }

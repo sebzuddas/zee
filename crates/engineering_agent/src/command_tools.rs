@@ -1,13 +1,16 @@
 use std::{
     collections::BTreeSet,
     path::{Component, Path},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
 use context_server::listener::{Caller, McpServerTool, ToolResponse};
 use context_server::types::{ToolAnnotations, ToolResponseContent};
-use engineering_engine::{Author, CommandDefinition, EngineSession};
+use engineering_engine::{AgentRequest, Author, CommandDefinition, EngineSession};
 use engineering_workbench::{AgentRules, UndoLabel};
 use gpui::{App, AsyncApp, Entity, WeakEntity};
 use project::Project;
@@ -18,6 +21,7 @@ use settings::Settings as _;
 
 use crate::{
     AgentServer, Conversation, Saves,
+    activity::{self, Event, command_event},
     tool_folder::{Permission, ToolFolder},
     tools::{conversation, find_design, worktree_folder},
 };
@@ -47,7 +51,7 @@ pub(crate) fn annotations(title: &str, is_read_only: bool) -> ToolAnnotations {
     }
 }
 
-fn shorten(text: &str, length: usize) -> String {
+pub(crate) fn shorten(text: &str, length: usize) -> String {
     match text.char_indices().nth(length) {
         Some((end, _)) => format!("{}…", text.get(..end).unwrap_or(text)),
         None => text.to_owned(),
@@ -61,11 +65,16 @@ fn with_tool<T>(
     cx: &mut AsyncApp,
     read: impl FnOnce(&ToolFolder, &EngineSession) -> T,
 ) -> Result<T> {
+    let opened = &session.downgrade();
     server.read_with(cx, |server, cx| {
         let session = session.read(cx);
         let engine = session.engine_name();
+        let mut own = server.own_designs.iter();
+        let own = own.find(|own| own.session == *opened);
         let mut tools = server.tools.iter();
-        let tool = tools.find(|tool| tool.engine == *engine);
+        let tool = own
+            .map(|own| &own.description)
+            .or_else(|| tools.find(|tool| tool.engine == *engine));
         let tool = tool.with_context(|| format!("Agents cannot work with {engine} yet."))?;
         Ok(read(tool, session))
     })?
@@ -95,15 +104,24 @@ impl McpServerTool for ReadSkill {
     async fn run(
         &self,
         ReadSkillInput { workbench }: ReadSkillInput,
-        _: Caller,
+        caller: Caller,
         cx: &mut AsyncApp,
     ) -> Result<ToolResponse<()>> {
-        self.0.read_with(cx, |server, _| {
-            let mut tools = server.tools.iter();
-            let tool = tools.find(|tool| tool.title.eq_ignore_ascii_case(&workbench));
-            let tool = tool.with_context(|| format!("There is no skill for {workbench}."))?;
-            Ok(text_response(tool.skill.clone()))
-        })?
+        let skill = |tool: &ToolFolder| {
+            let is_named = tool.title.eq_ignore_ascii_case(&workbench);
+            is_named.then(|| tool.skill.clone())
+        };
+        let built_in = self
+            .0
+            .read_with(cx, |server, _| server.tools.iter().find_map(skill))?;
+        if let Some(built_in) = built_in {
+            return Ok(text_response(built_in));
+        }
+        let conversation = conversation(&self.0, &caller, cx)?;
+        let own = conversation.own_tools(&self.0, cx).await?.tools;
+        let found = own.iter().find_map(|tool| skill(&tool.description));
+        let found = found.with_context(|| format!("There is no skill for {workbench}."))?;
+        Ok(text_response(found))
     }
 }
 
@@ -398,6 +416,9 @@ impl McpServerTool for RunCommands {
         let approved = approve(&self.0, &design, commands, &caller, cx).await?;
         let mut replies = Vec::new();
         for command in approved.commands {
+            if approved.conversation.ensure_wanted().is_err() {
+                break;
+            }
             let ran = run_command(&approved.session, &approved.author, command, cx).await;
             let has_failed = ran.error.is_some();
             replies.push(ran);
@@ -415,6 +436,7 @@ pub(crate) struct Approved {
     pub project: Entity<Project>,
     pub session: Entity<EngineSession>,
     pub author: Author,
+    pub conversation: Conversation,
 }
 
 pub(crate) async fn approve(
@@ -445,13 +467,14 @@ pub(crate) async fn approve(
         let question = format!("Run {} on {design}", texts.join(", "));
         let file_types = questions.iter().map(|question| question.file_type.clone());
         let file_types: Option<BTreeSet<_>> = file_types.collect();
-        let folder = cx.update(|cx| worktree_folder(&project, session.read(cx).project(), cx));
+        let place = session.read_with(cx, |session, _| session.project().clone());
+        let folder = cx.update(|cx| worktree_folder(&project, &place, cx));
         let saves = folder.zip(file_types).map(|(project, file_types)| Saves {
             project,
             file_types,
         });
         conversation
-            .ask(question, Some(details.collect()), saves, cx)
+            .ask(question, &place, Some(details.collect()), saves, cx)
             .await?;
     }
     Ok(Approved {
@@ -459,6 +482,7 @@ pub(crate) async fn approve(
         project,
         session,
         author: Author::Agent(conversation.request(cx)?),
+        conversation,
     })
 }
 
@@ -478,13 +502,18 @@ pub(crate) async fn run_command(
     CommandInput { command, arguments }: CommandInput,
     cx: &mut AsyncApp,
 ) -> CommandReply {
+    let arguments = Value::Object(arguments);
     let ran = session.update(cx, |session, cx| {
-        session.run_as(author.clone(), &command, Value::Object(arguments), cx)
+        session.run_as(author.clone(), &command, arguments.clone(), cx)
     });
     let (reply, error) = match ran.await {
         Ok(reply) => (Some(limit_reply(reply)), None),
         Err(error) => (None, Some(format!("{error:#}"))),
     };
+    if let Author::Agent(request) = author {
+        let event = command_event(command.clone(), &arguments, error.clone());
+        record_on(session, request, event, cx);
+    }
     CommandReply {
         command,
         reply,
@@ -505,6 +534,20 @@ pub(crate) fn outcome(
             "failing_steps": failing_steps(session),
         })
     })
+}
+
+/// Records what an agent did in a design.
+pub(crate) fn record_on(
+    session: &Entity<EngineSession>,
+    request: &AgentRequest,
+    event: Event,
+    cx: &mut AsyncApp,
+) {
+    cx.update(|cx| {
+        let session = session.read(cx);
+        let place = session.project().to_path_buf();
+        activity::record(request, place, Some(session.design_version()), event, cx);
+    });
 }
 
 fn limit_reply(reply: Value) -> Value {
@@ -553,7 +596,8 @@ impl McpServerTool for Check {
         caller: Caller,
         cx: &mut AsyncApp,
     ) -> Result<ToolResponse<()>> {
-        let project = conversation(&self.0, &caller, cx)?.project()?;
+        let conversation = conversation(&self.0, &caller, cx)?;
+        let project = conversation.project()?;
         let session = cx.update(|cx| find_design(&project, &design, cx))?;
         let (documents, failing_steps, version) = session.read_with(cx, |session, _| {
             let documents = session.state().documents.iter();
@@ -583,6 +627,11 @@ impl McpServerTool for Check {
                 }
             }
         }
+        let event = Event::Check {
+            failing_steps: failing_steps.len(),
+            problems: problems.len(),
+        };
+        record_on(&session, &conversation.request(cx)?, event, cx);
         json_response(&json!({
             "version": version,
             "failing_steps": failing_steps,
@@ -723,22 +772,25 @@ impl McpServerTool for Undo {
             );
         }
         let current = conversation.request(cx)?;
+        let place = session.read_with(cx, |session, _| session.project().clone());
         let request = session.read_with(cx, |session, _| {
             session.last_request_of(&current.conversation).cloned()
         });
         let request = request.context("You have changed nothing here that can be undone.")?;
         if label == Some(UndoLabel::AskBeforeUndoing) {
             let question = format!("Undo what the agent did in {design}");
-            conversation.ask(question, None, None, cx).await?;
+            conversation.ask(question, &place, None, None, cx).await?;
         }
         let mut allowed = Vec::new();
         loop {
+            conversation.ensure_wanted()?;
             let undone = session.update(cx, |session, cx| {
                 session.undo_request(request.clone(), allowed.clone(), cx)
             });
             let undone = undone.await?;
             if undone.others == allowed {
                 let steps = undone.steps;
+                record_on(&session, &current, Event::Undo { steps }, cx);
                 return Ok(text_response(format!("Undid {steps} steps in {design}.")));
             }
             // Someone can make another change while the person decides, so what
@@ -748,15 +800,24 @@ impl McpServerTool for Undo {
                 undone.steps,
                 names_of(&undone.others)
             );
-            conversation.ask(question, None, None, cx).await?;
+            conversation.ask(question, &place, None, None, cx).await?;
             allowed = undone.others;
         }
     }
 }
 
 impl Conversation {
-    /// What the agent does now belongs to the last message of the person.
-    pub(crate) fn request(&self, cx: &mut AsyncApp) -> Result<engineering_engine::AgentRequest> {
+    /// What the agent does now belongs to the last message of the person. Zee
+    /// does not see the messages of an agent outside, so each call is its own.
+    pub(crate) fn request(&self, cx: &mut AsyncApp) -> Result<AgentRequest> {
+        static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
+        if let Some(outside) = &self.outside {
+            return Ok(AgentRequest {
+                agent: outside.client.clone().into(),
+                conversation: format!("outside-{}", outside.connection).into(),
+                number: NEXT_CALL.fetch_add(1, Ordering::Relaxed),
+            });
+        }
         let thread = self.thread.as_ref().and_then(|thread| thread.upgrade());
         let thread = thread.context("The conversation is closed.")?;
         Ok(thread.read_with(cx, |thread, _| {
@@ -764,7 +825,7 @@ impl Conversation {
                 .entries()
                 .iter()
                 .filter(|entry| matches!(entry, acp_thread::AgentThreadEntry::UserMessage(_)));
-            engineering_engine::AgentRequest {
+            AgentRequest {
                 agent: thread.connection().agent_id().0,
                 conversation: thread.session_id().to_string().into(),
                 number: messages.count() as u64,

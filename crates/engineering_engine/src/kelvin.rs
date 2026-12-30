@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use util::command::{Command, new_command};
 
 use crate::{
-    CommandDefinition, Connection, DesignDocument, DesignState, EngineAdapter, OpenedProject,
-    Picture, Problem, ProblemItem, Recovery, SaveMode, SaveOutcome, mcp,
+    Connection, DesignDocument, DesignState, EngineAdapter, OpenedProject, Picture, Problem,
+    ProblemItem, Recovery, SaveMode, SaveOutcome, mcp,
 };
 
 const EXECUTABLE_VARIABLE: &str = "ZEE_KELVIN";
@@ -33,32 +33,6 @@ struct Settings {
     kicad: PathBuf,
     copy: PathBuf,
     packages: Option<PathBuf>,
-}
-
-#[derive(Deserialize)]
-struct ToolPage {
-    tools: Vec<Tool>,
-    #[serde(rename = "nextCursor")]
-    next_cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Tool {
-    name: String,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    description: String,
-    input_schema: Value,
-    #[serde(default)]
-    annotations: ToolAnnotations,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct ToolAnnotations {
-    read_only_hint: bool,
 }
 
 #[derive(Deserialize)]
@@ -440,35 +414,6 @@ impl Kelvin {
         }
         Ok(command)
     }
-
-    async fn commands(connection: &Connection) -> Result<Vec<CommandDefinition>> {
-        let mut commands = Vec::new();
-        let mut cursor = None;
-        loop {
-            let mut params = json!({ "_meta": { "dev.trykelvin/tools": { "limit": 500 } } });
-            if let Some(cursor) = &cursor {
-                params["cursor"] = json!(cursor);
-            }
-            let reply = connection.request("tools/list", params).await?;
-            let page: ToolPage = serde_json::from_str(reply.get())?;
-            commands.extend(page.tools.into_iter().map(|tool| CommandDefinition {
-                name: tool.name.into(),
-                title: tool.title.into(),
-                description: tool.description.into(),
-                group: SharedString::default(),
-                arguments: tool.input_schema,
-                read_only: tool.annotations.read_only_hint,
-            }));
-            ensure!(
-                page.next_cursor.is_none() || page.next_cursor != cursor,
-                "Kelvin repeated a page of its commands"
-            );
-            cursor = page.next_cursor;
-            if cursor.is_none() {
-                return Ok(commands);
-            }
-        }
-    }
 }
 
 impl EngineAdapter for Kelvin {
@@ -490,7 +435,11 @@ impl EngineAdapter for Kelvin {
             self.run(connection, "open", json!({ "path": project }))
                 .await?;
             Ok(OpenedProject {
-                commands: Self::commands(connection).await?,
+                commands: mcp::commands(
+                    connection,
+                    json!({ "dev.trykelvin/tools": { "limit": 500 } }),
+                )
+                .await?,
                 state: self.state(connection).await?,
             })
         }
