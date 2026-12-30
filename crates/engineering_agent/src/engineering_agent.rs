@@ -3,9 +3,12 @@
 mod activity;
 mod bridge;
 mod command_tools;
+mod holds;
 mod job_tools;
+mod notes;
 mod outside;
 mod own_tools;
+mod timeline;
 mod tool_folder;
 mod tools;
 
@@ -55,12 +58,16 @@ pub use bridge::run_bridge;
 
 const ALWAYS_THESE_TYPES: &str = "always_these_types";
 const ALWAYS: &str = "always";
+const NOT_ALLOWED: &str = "The person did not allow this. Do not try it another way.";
 
 const INSTRUCTIONS: &str = "\
 Zee has engineering workbenches for parts, boards, and simulations. Use these tools for their \
 files instead of editing the files as text. Start with `overview`, choose the workbench by its \
-purpose, and read its skill with `read_skill` before the first change. Zee asks the person before anything is \
-saved, exported, or run outside the design. If they refuse, do not look for another way.";
+purpose, and read its skill with `read_skill` before the first change. Before you design, read the \
+requirements that matter for the task with `read_notes`, and record what you decide and why with \
+`write_note`. If a task would break a decision that the person holds, stop and ask them. Zee asks \
+the person before anything is saved, exported, or run outside the design. If they refuse, do not \
+look for another way.";
 
 /// People take their time to answer a question.
 const TIMEOUT_SECONDS: u64 = 60 * 60;
@@ -72,6 +79,7 @@ impl Global for GlobalAgentServer {}
 pub fn init(cx: &mut App) {
     let folder: Arc<Path> = paths::data_dir().as_path().into();
     activity::init(folder.clone(), cx);
+    timeline::init(cx);
     let server = cx.new(|cx| AgentServer::new(Some(folder), cx));
     let weak_server = server.downgrade();
     agent_servers::provide_conversation_server(
@@ -203,6 +211,8 @@ impl AgentServer {
                 server.add_tool(command_tools::TakePicture(this.clone()));
                 server.add_tool(job_tools::StartJob(this.clone()));
                 server.add_tool(job_tools::ReadJob(this.clone()));
+                server.add_tool(notes::ReadNotes(this.clone()));
+                server.add_tool(notes::WriteNote(this.clone()));
                 let started = this.update(cx, |this, cx| {
                     let socket = server.socket_path().to_owned();
                     this.server = Some(server);
@@ -506,7 +516,7 @@ impl Conversation {
         let is_always = kind == acp::PermissionOptionKind::AllowAlways;
         ensure!(
             is_always || kind == acp::PermissionOptionKind::AllowOnce,
-            "The person did not allow this. Do not try it another way."
+            "{NOT_ALLOWED}"
         );
         if is_always && let Some(saves) = saves {
             let is_every_type = option.0.as_ref() == ALWAYS;
@@ -707,7 +717,7 @@ mod tests {
         client.ask("initialize", hello).await;
         assert_eq!(client.reply().await["serverInfo"]["name"], "zee");
         client.ask("tools/list", json!({})).await;
-        assert_eq!(client.reply().await["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(client.reply().await["tools"].as_array().unwrap().len(), 14);
 
         client.call("overview", json!({})).await;
         let overview = client.reply().await["structuredContent"].take();
@@ -1423,6 +1433,176 @@ mod tests {
             assert_eq!(agent.reply().await["isError"], !is_allowed);
             assert_eq!(steps(cx), steps_left);
         }
+    }
+
+    const HEIGHT: &str = "/bodies/0/bbox/max/2";
+
+    /// What a person says in the timeline and in the questions, with a real
+    /// engine: an agent cannot make a held wall thinner on its own.
+    #[gpui::test]
+    async fn test_a_held_decision_stops_agents(cx: &mut TestAppContext) {
+        let Some(executable) = executable("ZEE_SOLIDCRAFT") else {
+            return;
+        };
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            trusted_worktrees::init(HashMap::default(), cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let file = folder.join("plate.sc");
+        let files = FakeFs::new(cx.executor());
+        files.insert_tree(&folder, json!({ "plate.sc": "" })).await;
+        files
+            .insert_tree(paths::config_dir(), json!({ "settings.json": "{}" }))
+            .await;
+        let records = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            <dyn fs::Fs>::set_global(files.clone(), cx);
+            activity::init(records.path().into(), cx);
+            timeline::init(cx);
+        });
+        let project =
+            Project::test_with_worktree_trust(files.clone(), [folder.as_path()], cx).await;
+        trust(&project, cx);
+        let setup = Setup::for_project(project.clone(), &folder, cx).await;
+        let engine = SolidCraft::new(executable, file.clone());
+        engine
+            .create_design(&cx.background_executor.clone())
+            .await
+            .unwrap();
+        let session = cx.update(|cx| EngineSession::for_project(Arc::new(engine), file.into(), cx));
+        wait_until_ready(&session, cx).await;
+        let (windows, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(800.)));
+        let workspace = windows.read_with(cx, |windows, _| windows.workspace().clone());
+        workspace.update_in(cx, |_, window, cx| {
+            window.dispatch_action(Box::new(engineering_workbench::OpenAgentTimeline), cx)
+        });
+
+        let mut agent = Client::new(&setup.socket, &setup.token).await;
+        let set_height = |height: f64| {
+            let set = json!({ "feature": "Box1", "set": { "height": height } });
+            let command = json!({ "command": "timeline.edit", "arguments": set });
+            json!({ "design": "plate.sc", "commands": [command] })
+        };
+        let size = json!({ "length": 60, "width": 40, "height": 8 });
+        let command = json!({ "command": "solid.box", "arguments": size });
+        let build = json!({ "design": "plate.sc", "commands": [command] });
+        agent.call("run_commands", build).await;
+        assert_eq!(agent.reply().await["isError"], false);
+
+        // Requirements ask, and decisions do not.
+        let requirement =
+            json!({ "kind": "requirement", "text": "It carries 50 N", "design": "plate.sc" });
+        for is_allowed in [false, true] {
+            agent.call("write_note", requirement.clone()).await;
+            answer(&setup.thread, is_allowed, cx).await;
+            assert_eq!(agent.reply().await["isError"], !is_allowed);
+        }
+        let decision = |at_least: f64, command: &str| {
+            json!({
+                "kind": "decision",
+                "text": "The wall is at least 3 mm",
+                "why": "It bends less",
+                "requirement": "R-1",
+                "design": "plate.sc",
+                "measure": { "command": command, "value": HEIGHT, "at_least": at_least },
+            })
+        };
+        for wrong in [decision(9.0, "inspect_design"), decision(3.0, "solid.box")] {
+            agent.call("write_note", wrong).await;
+            assert_eq!(agent.reply().await["isError"], true);
+        }
+        agent
+            .call("write_note", decision(3.0, "inspect_design"))
+            .await;
+        assert_eq!(read(&agent.reply().await)["name"], "D-1");
+        let notes = files.load(&folder.join("zee-notes.md")).await.unwrap();
+        assert!(
+            notes.contains("### R-1: It carries 50 N\n- Design: plate.sc"),
+            "{notes}"
+        );
+        assert!(notes.contains("- Why: It bends less\n"), "{notes}");
+
+        // Without a hold, the agent is free.
+        agent.call("run_commands", set_height(2.0)).await;
+        assert_eq!(agent.reply().await["isError"], false);
+        agent.call("run_commands", set_height(8.0)).await;
+        assert_eq!(agent.reply().await["isError"], false);
+
+        let click = |element: &'static str, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds(element).unwrap();
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        click("only-decisions", cx);
+        click("hold-D-1", cx);
+        load_settings(&files, cx).await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("release-D-1").is_some());
+
+        // Another conversation is told and stopped as well.
+        let later = setup.server.update(cx, |server, cx| {
+            let own = server.connect(&project, cx).unwrap();
+            let token = own.configuration.command().unwrap().env.clone().unwrap();
+            let token = token[bridge::TOKEN_VARIABLE].clone();
+            (own.opened, token)
+        });
+        cx.update(|_, cx| (later.0)(&setup.thread, cx));
+        let mut later = Client::new(&setup.socket, &later.1).await;
+        for (is_later, is_allowed) in [(false, false), (true, false), (true, true)] {
+            let agent = if is_later { &mut later } else { &mut agent };
+            agent.call("overview", json!({})).await;
+            let overview = agent.reply().await["structuredContent"].take();
+            assert_eq!(
+                overview["held_decisions"],
+                json!(["D-1: The wall is at least 3 mm (plate.sc)"])
+            );
+            agent.call("run_commands", set_height(2.0)).await;
+            answer(&setup.thread, is_allowed, cx).await;
+            let reply = agent.reply().await;
+            assert_eq!(reply["isError"], !is_allowed, "{reply}");
+            if !is_allowed {
+                assert!(text(&reply).contains("it is 2, not at least 3"), "{reply}");
+            }
+            let inspect = session.update(cx, |session, cx| {
+                session.query("inspect_design", json!({}), cx)
+            });
+            let height = inspect.await.unwrap().pointer(HEIGHT).unwrap().as_f64();
+            assert_eq!(height, Some(if is_allowed { 2.0 } else { 8.0 }));
+        }
+        // What the person kept is not asked about again.
+        let rename =
+            json!({ "command": "parameters.add", "arguments": { "name": "a", "value": 5 } });
+        let other = json!({ "design": "plate.sc", "commands": [rename] });
+        later.call("run_commands", other).await;
+        assert_eq!(later.reply().await["isError"], false);
+        // A job in the background is stopped as well.
+        later.call("run_commands", set_height(8.0)).await;
+        assert_eq!(later.reply().await["isError"], false);
+        later.call("start_job", set_height(2.0)).await;
+        let job = read(&later.reply().await)["job"].take();
+        answer(&setup.thread, false, cx).await;
+        later.call("job", json!({ "job": job, "wait": 50 })).await;
+        let job = read(&later.reply().await);
+        assert_eq!(job["status"], "failed", "{job}");
+        assert!(job["problem"].to_string().contains("D-1"), "{job}");
+        let change = json!({ "kind": "decision", "name": "D-1", "text": "Any wall will do" });
+        later.call("write_note", change.clone()).await;
+        assert_eq!(later.reply().await["isError"], true);
+
+        click("release-D-1", cx);
+        load_settings(&files, cx).await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("release-D-1").is_none());
+        later.call("write_note", change).await;
+        assert_eq!(later.reply().await["isError"], false);
     }
 
     const SIMULATORS: [(&Program, &str, &str); 6] = [

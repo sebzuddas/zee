@@ -4,7 +4,7 @@ For solid parts, assemblies, sheet metal, frames, and their 2D drawings (`.sc`, 
 Lengths are millimetres and angles degrees unless you write a unit, as in `"1 in"`.
 
 ## Order of work
-1. Read the requirements that matter for the task. Work out the sizes as numbers first.
+1. Read the requirements that matter for the task with `read_notes`. Work out the sizes as numbers first.
 2. Run `inspect_design`. It lists the bodies with their sizes, the sketches, the parameters,
    and the history (`timeline`). `{"measure": false}` is shorter.
 3. Look up a command with `find_commands` before you use it for the first time. Its exact name
@@ -33,6 +33,14 @@ Lengths are millimetres and angles degrees unless you write a unit, as in `"1 in
   with none there is nothing to extrude.
 - A step can fail after a change to an earlier one. The reply of `run_commands` names those
   steps. Repair them or undo.
+
+## Decisions about a size
+Give `write_note` a `measure`, so that Zee can check the size when the person holds the decision.
+This is the top of the first body:
+
+```json
+{"command": "inspect_design", "value": "/bodies/0/bbox/max/2", "at_least": 3}
+```
 
 ## Pictures and long work
 - `picture` shows the part from the top, front, right, and in 3D. For one larger picture, give a

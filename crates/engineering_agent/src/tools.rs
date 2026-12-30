@@ -26,7 +26,9 @@ use crate::{
     AgentServer, Conversation, OwnDesign, Saves,
     activity::Event,
     command_tools::record_on,
+    holds,
     job_tools::{JobSummary, unfinished_jobs},
+    notes::requirements_of,
     own_tools::OwnTool,
     path_in_project,
 };
@@ -97,6 +99,9 @@ pub(crate) struct OverviewInput {}
 pub(crate) struct OverviewOutput {
     designs: Vec<DesignSummary>,
     workbenches: Vec<Workbench>,
+    /// Decisions that the person holds. If a task would break one, stop and ask.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    held_decisions: Vec<String>,
     /// Why tools of the project cannot be used.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     problems: Vec<String>,
@@ -208,6 +213,7 @@ impl McpServerTool for Overview {
         let output = OverviewOutput {
             designs,
             workbenches,
+            held_decisions: cx.update(|cx| holds::describe(&project, cx)),
             problems: own.problems,
             jobs: cx.update(|cx| unfinished_jobs(&project, cx)),
         };
@@ -239,6 +245,12 @@ pub(crate) struct OpenDesignOutput {
     summary: DesignSummary,
     /// The files that belong to the design.
     documents: Vec<String>,
+    /// What the project notes require of it, and what must not change.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    requirements: Vec<String>,
+    /// Decisions that the person holds. If a task would break one, stop and ask.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    held_decisions: Vec<String>,
 }
 
 impl McpServerTool for OpenDesign {
@@ -274,7 +286,7 @@ impl McpServerTool for OpenDesign {
             Some(tool) => open_in_own_tool(tool, path, &conversation, &self.0, cx).await?,
             None => open_in_background(&project, path, cx).await?,
         };
-        let output = opened(&session, &project, cx);
+        let output = opened(&session, &project, cx).await;
         Ok(ToolResponse {
             content: vec![ToolResponseContent::Text {
                 text: serde_json::to_string(&output)?,
@@ -403,7 +415,7 @@ impl McpServerTool for CreateDesign {
         let session = open_in_background(&project, path, cx).await?;
         let request = conversation.request(cx)?;
         record_on(&session, &request, Event::Save { problem: None }, cx);
-        let output = opened(&session, &project, cx);
+        let output = opened(&session, &project, cx).await;
         Ok(ToolResponse {
             content: vec![ToolResponseContent::Text {
                 text: serde_json::to_string(&output)?,
@@ -413,16 +425,19 @@ impl McpServerTool for CreateDesign {
     }
 }
 
-fn opened(
+async fn opened(
     session: &Entity<EngineSession>,
     project: &Entity<Project>,
     cx: &mut AsyncApp,
 ) -> OpenDesignOutput {
+    let design = cx.update(|cx| path_in_project(session.read(cx).project(), project.read(cx), cx));
+    let requirements = requirements_of(project, &design, cx).await;
     cx.update(|cx| {
-        let design = path_in_project(session.read(cx).project(), project.read(cx), cx);
         let documents = session.read(cx).state().documents.iter();
         OpenDesignOutput {
             documents: documents.map(|it| it.path.to_string()).collect(),
+            requirements,
+            held_decisions: holds::describe(project, cx),
             summary: summarize(design, session, project, cx),
         }
     })

@@ -24,6 +24,7 @@ use settings::Settings as _;
 use crate::{
     AgentServer, Conversation, Saves,
     activity::{self, Event, command_event},
+    holds::HoldCheck,
     tool_folder::{Permission, ToolFolder},
     tools::{conversation, find_design, worktree_folder},
 };
@@ -385,6 +386,28 @@ fn questions(
     Ok(questions)
 }
 
+/// An error unless a command does nothing but read from the design.
+pub(crate) fn require_only_reads(
+    server: &WeakEntity<AgentServer>,
+    session: &Entity<EngineSession>,
+    command: &str,
+    arguments: &Value,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let only_reads = with_tool(server, session, cx, |tool, session| {
+        let mut definitions = session.commands().iter();
+        let definition = definitions.find(|definition| *definition.name == *command);
+        let is_known = definition.is_some() || tool.names(command);
+        let is_read_only = definition.is_some_and(|definition| definition.read_only);
+        is_known && tool.permission(command, is_read_only) == Some(Permission::Read)
+    })?;
+    ensure!(
+        only_reads && !leaves_project(arguments, &[]),
+        "{command} does more than read from the design. Choose another command."
+    );
+    Ok(())
+}
+
 /// Text with unsaved changes would be lost, and a person has to decide about
 /// recovered work.
 fn require_editable(session: &EngineSession, project: &Project, cx: &App) -> Result<()> {
@@ -418,6 +441,7 @@ impl McpServerTool for RunCommands {
         cx: &mut AsyncApp,
     ) -> Result<ToolResponse<()>> {
         let approved = approve(&self.0, &design, commands, &caller, cx).await?;
+        let holds = HoldCheck::new(&approved.project, &approved.session, cx).await;
         let mut replies = Vec::new();
         for command in approved.commands {
             if approved.conversation.ensure_wanted().is_err() {
@@ -432,6 +456,10 @@ impl McpServerTool for RunCommands {
             if has_failed {
                 break;
             }
+        }
+        if let Author::Agent(request) = &approved.author {
+            let (conversation, session) = (&approved.conversation, &approved.session);
+            holds.finish(conversation, session, request, cx).await?;
         }
         json_response(&outcome(&replies, &approved.session, cx))
     }
@@ -568,7 +596,8 @@ pub(crate) fn record_on(
     cx.update(|cx| {
         let session = session.read(cx);
         let place = session.project().to_path_buf();
-        activity::record(request, place, Some(session.design_version()), event, cx);
+        let version = session.design_version();
+        activity::record(request, place, Some(version), event, cx);
     });
 }
 
@@ -803,6 +832,7 @@ impl McpServerTool for Undo {
             let question = format!("Undo what the agent did in {design}");
             conversation.ask(question, &place, None, None, cx).await?;
         }
+        let holds = HoldCheck::new(&project, &session, cx).await;
         let mut allowed = Vec::new();
         loop {
             conversation.ensure_wanted()?;
@@ -813,7 +843,15 @@ impl McpServerTool for Undo {
             if undone.others == allowed {
                 let steps = undone.steps;
                 record_on(&session, &current, Event::Undo { steps }, cx);
-                return Ok(text_response(format!("Undid {steps} steps in {design}.")));
+                let broken = holds.newly_broken(&session, cx).await;
+                let warning = match broken {
+                    Some(broken) => format!(
+                        " This broke what the person holds: {broken}. Stop here and tell them."
+                    ),
+                    None => String::new(),
+                };
+                let undid = format!("Undid {steps} steps in {design}.{warning}");
+                return Ok(text_response(undid));
             }
             // Someone can make another change while the person decides, so what
             // was allowed is compared again.

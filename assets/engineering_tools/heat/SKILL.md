@@ -3,7 +3,7 @@
 For quick estimates (`.heat`), such as whether a chip needs a heat sink.
 
 ## Order of work
-1. Read the requirements that matter for the task.
+1. Read the requirements that matter for the task with `read_notes`.
 2. Run `read_study`. It gives all values by section, with the results below them. With a `section`,
    it also gives what each choice can be.
 3. Change values with `set_values`, several at once. The reply has the new results.

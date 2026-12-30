@@ -14,8 +14,8 @@ use crate::{BackgroundDesigns, Design, JobStatus, Jobs, show};
 actions!(
     engineering_workbench,
     [
-        /// Shows what agents did with the designs of this project.
-        OpenAgentActivity
+        /// Shows what agents did and decided in this project.
+        OpenAgentTimeline
     ]
 );
 
@@ -224,7 +224,7 @@ impl Render for BackgroundList {
                     .label_size(LabelSize::Small)
                     .on_click(cx.listener(|_, _, window, cx| {
                         cx.emit(DismissEvent);
-                        window.dispatch_action(Box::new(OpenAgentActivity), cx);
+                        window.dispatch_action(Box::new(OpenAgentTimeline), cx);
                     })),
             )
     }

@@ -7,7 +7,7 @@ use std::{
 use fs::Fs;
 use gpui::App;
 use settings::{
-    AllowedSaves, RegisterSetting, Settings, SettingsContent, UndoLabelContent,
+    AllowedSaves, HeldDecision, RegisterSetting, Settings, SettingsContent, UndoLabelContent,
     update_settings_file,
 };
 
@@ -21,6 +21,7 @@ pub struct AgentRules {
     undo_labels: BTreeMap<String, UndoLabelContent>,
     allowed_tools: BTreeMap<String, String>,
     parallel_jobs: usize,
+    held_decisions: Vec<HeldDecision>,
 }
 
 impl Settings for AgentRules {
@@ -30,6 +31,7 @@ impl Settings for AgentRules {
             allowed_saves: content.allowed_saves.unwrap_or_default(),
             undo_labels: content.undo_labels.unwrap_or_default(),
             allowed_tools: content.allowed_tools.unwrap_or_default(),
+            held_decisions: content.held_decisions.unwrap_or_default(),
             parallel_jobs: content.parallel_jobs.map_or(1, |jobs| jobs.get() as usize),
         }
     }
@@ -57,6 +59,12 @@ impl AgentRules {
 
     pub fn parallel_jobs(&self) -> usize {
         self.parallel_jobs
+    }
+
+    /// The decisions that agents have to keep to in a project.
+    pub fn held_decisions(&self, project: &Path) -> impl Iterator<Item = &HeldDecision> {
+        let held = self.held_decisions.iter();
+        held.filter(move |held| Path::new(&held.project) == project)
     }
 
     pub fn undo_label(&self, file: &Path) -> Option<UndoLabel> {
@@ -100,6 +108,25 @@ pub fn allow_tool(folder: &Path, fingerprint: String, fs: Arc<dyn Fs>, cx: &App)
         let content = content.engineering_agents.get_or_insert_default();
         let allowed = content.allowed_tools.get_or_insert_default();
         allowed.insert(folder, fingerprint);
+    });
+}
+
+/// Holds a decision, also instead of an older one with its name.
+pub fn hold_decision(decision: HeldDecision, fs: Arc<dyn Fs>, cx: &App) {
+    update_settings_file(fs, cx, move |content, _| {
+        let content = content.engineering_agents.get_or_insert_default();
+        let held = content.held_decisions.get_or_insert_default();
+        held.retain(|held| held.project != decision.project || held.name != decision.name);
+        held.push(decision);
+    });
+}
+
+pub fn release_decision(project: &Path, name: String, fs: Arc<dyn Fs>, cx: &App) {
+    let project = project.to_string_lossy().into_owned();
+    update_settings_file(fs, cx, move |content, _| {
+        let content = content.engineering_agents.get_or_insert_default();
+        let held = content.held_decisions.get_or_insert_default();
+        held.retain(|held| held.project != project || held.name != name);
     });
 }
 

@@ -7,7 +7,7 @@ Coordinates are on a grid of 16, with y down. Values are in SI units and take pr
 `4.7k` or `10u`.
 
 ## Order of work
-1. Read the requirements that matter for the task. Calculate the values that you expect.
+1. Read the requirements that matter for the task with `read_notes`. Calculate the values that you expect.
 2. For a new circuit, use `create_design`.
 3. Run `list_part_kinds` for the exact names of parts.
 4. Place all parts and wires with one `add_parts`, so that one undo takes them back.

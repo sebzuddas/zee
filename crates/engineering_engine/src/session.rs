@@ -1,6 +1,6 @@
 use std::{path::Path, sync::Arc};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use collections::HashMap;
 use futures::{FutureExt as _, channel::oneshot, future::BoxFuture};
 use gpui::{
@@ -275,6 +275,34 @@ impl EngineSession {
         self.change(effect, author, cx, move |adapter, connection, _| {
             adapter.run(connection, &command, arguments)
         })
+    }
+
+    /// Undoes what an agent just did for a request, back to an earlier undo
+    /// depth. It fails if someone else changed the design since.
+    pub fn undo_since(
+        &mut self,
+        request: AgentRequest,
+        undo_depth: usize,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<usize>> {
+        self.change_when_due(
+            Effect::Changes,
+            Author::Agent(request.clone()),
+            cx,
+            move |this| {
+                let steps = this.authors.steps_since(&request, undo_depth);
+                steps.context("The change cannot be undone alone.")
+            },
+            move |adapter, connection, _, steps| {
+                async move {
+                    for _ in 0..steps {
+                        adapter.run(connection, "undo", json!({})).await?;
+                    }
+                    Ok(steps)
+                }
+                .boxed()
+            },
+        )
     }
 
     pub fn last_request_of(&self, conversation: &str) -> Option<&AgentRequest> {

@@ -6,7 +6,7 @@ Positions and lengths are millimetres with y up, angles are degrees counterclock
 motors are rpm. Gravity pulls along -y.
 
 ## Order of work
-1. Read the requirements that matter for the task. Work out the lengths, and whether it can turn all
+1. Read the requirements that matter for the task with `read_notes`. Work out the lengths, and whether it can turn all
    the way: in a four-bar linkage, the shortest and longest link together have to be shorter than the
    other two.
 2. For a new mechanism, use `create_design`.

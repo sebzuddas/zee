@@ -22,6 +22,7 @@ use crate::{
         Approved, CommandInput, annotations, approve, find_editable, json_response, outcome,
         run_command,
     },
+    holds::HoldCheck,
     tools::conversation,
 };
 
@@ -158,8 +159,9 @@ async fn work(
         project,
         session,
         author,
-        ..
+        conversation,
     } = approved;
+    let holds = HoldCheck::new(&project, &session, cx).await;
     let mut replies = Vec::new();
     let mut problem = None;
     for command in commands {
@@ -189,6 +191,11 @@ async fn work(
             problem = Some(error.to_string());
             break;
         }
+    }
+    if let Author::Agent(request) = &author
+        && let Err(broken) = holds.finish(&conversation, &session, request, cx).await
+    {
+        problem = Some(format!("{broken:#}"));
     }
     JobOutcome {
         result: outcome(&replies, &session, cx),

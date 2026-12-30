@@ -7,7 +7,7 @@ Positions and lengths are whole nanometres: 1 mm is 1000000, and 1 mil is 25400.
 points down.
 
 ## Order of work
-1. Read the requirements that matter for the task.
+1. Read the requirements that matter for the task with `read_notes`.
 2. Run `summary` for the documents, then `components` or `items` for what is in them. `nets`
    lists the nets of the board.
    Name the document in commands that have a `document` argument.

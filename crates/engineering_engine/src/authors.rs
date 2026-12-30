@@ -93,6 +93,17 @@ impl Authors {
     }
 }
 
+impl Authors {
+    /// How many steps to undo to get back to a depth, if nobody but the request
+    /// made them.
+    pub fn steps_since(&self, request: &AgentRequest, undo_depth: usize) -> Option<usize> {
+        let undoable = self.steps.get(..self.undo_depth).unwrap_or(&self.steps);
+        let steps = undoable.get(undo_depth..)?;
+        let is_own = |author: &Author| matches!(author, Author::Agent(own) if own == request);
+        (!steps.is_empty() && steps.iter().flatten().all(is_own)).then_some(steps.len())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Change {
     None,
@@ -135,6 +146,17 @@ mod tests {
             }
         );
         assert_eq!(authors.undo_of(&request(2)).others, []);
+    }
+
+    #[test]
+    fn test_finds_the_last_steps_of_a_request() {
+        let mut authors = Authors::default();
+        authors.record(&agent(1), Change::Made, 2);
+        authors.record(&agent(1), Change::Made, 3);
+        assert_eq!(authors.steps_since(&request(1), 2), Some(1));
+        assert_eq!(authors.steps_since(&request(1), 3), None);
+        authors.record(&Author::Person, Change::Made, 4);
+        assert_eq!(authors.steps_since(&request(1), 2), None);
     }
 
     #[test]

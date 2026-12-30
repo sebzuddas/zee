@@ -1595,6 +1595,44 @@ pub struct EngineeringAgentsSettingsContent {
     ///
     /// Default: 2
     pub parallel_jobs: Option<std::num::NonZeroU32>,
+    /// Decisions that agents have to keep to. Zee adds to this list when you
+    /// hold a decision in the timeline of agents. Only your own settings count,
+    /// not those of a project.
+    ///
+    /// Default: []
+    pub held_decisions: Option<Vec<HeldDecision>>,
+}
+
+/// A decision of a project that agents have to keep to.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+pub struct HeldDecision {
+    /// The folder of the project.
+    pub project: String,
+    /// The short name of the decision in the project notes, such as "D-1".
+    pub name: String,
+    pub text: String,
+    /// The path in the project of the design that the decision is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design: Option<String>,
+    /// How Zee checks it after each change of an agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure: Option<Measure>,
+}
+
+/// A number that a command reads from a design, and its limits.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+pub struct Measure {
+    /// A command of the design that only reads.
+    pub command: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+    /// Where the number is in the reply, as a JSON pointer such as
+    /// "/bodies/0/size/2".
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_least: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_most: Option<f64>,
 }
 
 /// The files of a project that agents save and export without asking.

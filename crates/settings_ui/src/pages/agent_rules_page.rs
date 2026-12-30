@@ -55,6 +55,16 @@ pub(crate) fn render_agent_rules_page(
             }
         })
     });
+    let held = rules.held_decisions.unwrap_or_default();
+    let held = held.into_iter().enumerate().map(|(index, decision)| {
+        let title = format!("{}: {}", decision.name, decision.text);
+        let project = decision.project.clone();
+        render_rule(("held", index), title, project, move |rules| {
+            if let Some(held) = &mut rules.held_decisions {
+                held.retain(|held| *held != decision);
+            }
+        })
+    });
     v_flex()
         .id("agent-rules-page")
         .min_w_0()
@@ -69,6 +79,11 @@ pub(crate) fn render_agent_rules_page(
             "Allowed Without Asking",
             "Agents ask before they save or export. Answer Always there to add a line here.",
             saves.collect(),
+        ))
+        .child(render_section(
+            "Held Decisions",
+            "Agents have to keep to these. Hold decisions in View > Agent Timeline.",
+            held.collect(),
         ))
         .child(render_section(
             "Undo Labels",

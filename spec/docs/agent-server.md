@@ -32,9 +32,26 @@ With the message, the agent gets the file, the measurements with their units, an
 
 A wing, a propeller, a heat study, or a controller is added as a whole. Agents outside Zee do not get these items, because they have no text box in Zee. In a terminal of the Agent panel, the details are pasted as text.
 
+## Project notes
+
+`zee-notes.md` in the top folder of the project, beside its `.zee` file, holds the goals (`G-1`), requirements (`R-1`), decisions (`D-1`), and what must not change (`F-1`). It is ordinary text, so you can write in it yourself: a note starts with a line such as `### R-1: It carries 50 N`, and lines such as `- Design: plate.sc` right below belong to it. Zee leaves all other text alone.
+
+Agents read it with `read_notes` and write with `write_note`. Zee asks you before they add, change, or remove a requirement or something that must not change. Opening a design tells the agent which of these belong to it. A removed note keeps its name, so that the name never means something else. While you have unsaved changes in the file, agents cannot write to it.
+
+## Hold agents to a decision
+
+Choose **View > Agent Timeline** and then **Hold** on a decision. **Release** takes it back.
+
+- Every agent is told about held decisions, also in later conversations, and cannot change them in the notes.
+- If the agent gave the decision a measure, Zee reads that number before and after the commands of each call or job. If a change breaks the decision, Zee asks you. Refuse, and it undoes that change and tells the agent to stop.
+- A decision without a measure depends on the agent keeping to it.
+- Zee keeps its own copy in your settings. Editing the notes does not release a decision.
+
+Zee does not check changes that you make yourself, or that an agent makes to a file without Zee.
+
 ## See what agents did
 
-Choose **View > Agent Activity**. It lists commands, checks, saves, undone steps, and the answers to Zee's questions for the open project. The record is `agent_activity.jsonl` in the data folder. At 10 MB it is set aside, and only one older record is kept.
+Choose **View > Agent Timeline**. It lists decisions, commands, checks, saves, undone steps, and the answers to Zee's questions for the open project, with the newest first. The steps are what Zee recorded, and the decisions are what the agent said. The record is `agent_activity.jsonl` in the data folder. At 10 MB it is set aside, and only one older record is kept.
 
 ## Add a tool to a project
 
