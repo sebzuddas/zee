@@ -8,7 +8,9 @@ use std::{
     time::Duration,
 };
 
-use engineering_engine::{EngineSession, EngineStatus, Recovery, SaveMode, kelvin::Kelvin};
+use engineering_engine::{
+    AgentRequest, Author, EngineSession, EngineStatus, Recovery, SaveMode, kelvin::Kelvin,
+};
 use gpui::{AppContext as _, Entity, TestAppContext};
 use serde_json::json;
 
@@ -333,4 +335,38 @@ async fn test_names_the_pages_of_each_sheet_file(cx: &mut TestAppContext) {
         assert_eq!(pages("a.kicad_sch"), ["1"]);
         assert_eq!(pages("part.kicad_sch"), ["2", "3"]);
     });
+}
+
+#[gpui::test]
+async fn test_undoes_the_request_of_an_agent(cx: &mut TestAppContext) {
+    let Some(executable) = executable() else {
+        return;
+    };
+    let design = Design::new();
+    let session = open(&executable, design.project(), cx).await;
+    let request = AgentRequest {
+        agent: "Codex".into(),
+        conversation: "a".into(),
+        number: 1,
+    };
+    retitle(&session, "mine", cx).await.unwrap();
+    for title in ["agent 1", "agent 2", "agent 3"] {
+        let author = Author::Agent(request.clone());
+        let arguments = json!({ "title": title });
+        session
+            .update(cx, |session, cx| {
+                session.run_as(author, "board_set_page_settings", arguments, cx)
+            })
+            .await
+            .unwrap();
+    }
+    save(&session, cx).await.unwrap();
+    assert!(design.board().contains("agent 3"));
+    let undone = session.update(cx, |session, cx| {
+        session.undo_request(request.clone(), Vec::new(), cx)
+    });
+    let undone = undone.await.unwrap();
+    assert_eq!((undone.steps, undone.others), (3, Vec::new()));
+    save(&session, cx).await.unwrap();
+    assert!(design.board().contains("mine"));
 }

@@ -9,7 +9,7 @@ use std::{
 };
 
 use engineering_engine::{
-    EngineSession, EngineStatus, SaveMode,
+    AgentRequest, Author, EngineSession, EngineStatus, SaveMode,
     solidcraft::{
         MATERIAL_DEFINITION, SolidCraft, create_assembly, create_part, material_definition,
     },
@@ -152,6 +152,50 @@ async fn test_builds_edits_and_saves_a_part(cx: &mut TestAppContext) {
     part.session.read_with(cx, |session, _| {
         assert_eq!(session.state().changed_on_disk, ["part.sc"])
     });
+}
+
+#[gpui::test]
+async fn test_undoes_the_request_of_an_agent(cx: &mut TestAppContext) {
+    let Some(part) = Part::new(cx).await else {
+        return;
+    };
+    part.draw_box(cx).await;
+    let request = |number| AgentRequest {
+        agent: "Codex".into(),
+        conversation: "a".into(),
+        number,
+    };
+    let edit = |number, distance, cx: &mut TestAppContext| {
+        let author = Author::Agent(request(number));
+        part.session.update(cx, |session, cx| {
+            session.run_as(author, "timeline.edit", length(distance), cx)
+        })
+    };
+    let undo = |number, allowed, cx: &mut TestAppContext| {
+        part.session.update(cx, |session, cx| {
+            session.undo_request(request(number), allowed, cx)
+        })
+    };
+    for distance in [25, 30, 35] {
+        edit(1, distance, cx).await.unwrap();
+    }
+    assert_eq!(part.volume(cx).await, 84_000.);
+    assert_eq!(undo(1, Vec::new(), cx).await.unwrap().steps, 3);
+    assert_eq!(part.volume(cx).await, 48_000.);
+    assert!(undo(1, Vec::new(), cx).await.is_err());
+
+    // The undo is asked for before the change of the person is done.
+    edit(2, 50, cx).await.unwrap();
+    let own = part.session.update(cx, |session, cx| {
+        session.run("timeline.edit", length(60), cx)
+    });
+    let refused = undo(2, Vec::new(), cx);
+    own.await.unwrap();
+    let refused = refused.await.unwrap();
+    assert_eq!(refused.others, [Author::Person]);
+    assert_eq!(part.volume(cx).await, 144_000.);
+    undo(2, refused.others, cx).await.unwrap();
+    assert_eq!(part.volume(cx).await, 48_000.);
 }
 
 #[gpui::test]

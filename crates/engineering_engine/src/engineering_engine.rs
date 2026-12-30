@@ -1,5 +1,6 @@
 //! Engineering tools that run as separate processes behind one interface.
 
+mod authors;
 mod connection;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
@@ -19,6 +20,7 @@ use futures::{FutureExt as _, future::BoxFuture};
 use gpui::{BackgroundExecutor, SharedString};
 use serde_json::Value;
 
+pub use authors::{AgentRequest, Author, RequestUndo};
 pub use connection::Connection;
 pub use session::{EngineSession, EngineStatus, SessionEvent};
 

@@ -1,6 +1,6 @@
 use std::{path::Path, sync::Arc};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use collections::HashMap;
 use futures::{FutureExt as _, channel::oneshot, future::BoxFuture};
 use gpui::{
@@ -8,11 +8,12 @@ use gpui::{
     WeakEntity,
 };
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
-    CommandDefinition, Connection, DesignState, EngineAdapter, Problem, Recovery, SaveMode,
-    SaveOutcome,
+    AgentRequest, Author, CommandDefinition, Connection, DesignState, EngineAdapter, Problem,
+    Recovery, RequestUndo, SaveMode, SaveOutcome,
+    authors::{Authors, Change},
 };
 
 /// One engine process with one open project. Every view of the project, and
@@ -25,6 +26,7 @@ pub struct EngineSession {
     commands: Arc<[CommandDefinition]>,
     state: DesignState,
     design_version: u64,
+    authors: Authors,
     /// Ends when the change that was asked for last is done.
     last_change: Option<oneshot::Receiver<()>>,
     _lifecycle: Task<()>,
@@ -88,6 +90,7 @@ impl EngineSession {
             commands: Arc::default(),
             state: DesignState::default(),
             design_version: 0,
+            authors: Authors::default(),
             last_change: None,
             _lifecycle: Task::ready(()),
         };
@@ -176,6 +179,7 @@ impl EngineSession {
             this.connection = Some(connection);
             this.commands = opened.commands.into();
             this.state = opened.state;
+            this.authors.reset(this.state.undo_depth);
             this.design_version += 1;
             this.set_status(EngineStatus::Ready, cx);
             cx.emit(SessionEvent::DesignChanged);
@@ -241,10 +245,58 @@ impl EngineSession {
         arguments: Value,
         cx: &mut Context<Self>,
     ) -> Task<Result<Value>> {
+        self.run_as(Author::Person, command, arguments, cx)
+    }
+
+    /// Like [`Self::run`], for a change that is not made by a person.
+    pub fn run_as(
+        &mut self,
+        author: Author,
+        command: &str,
+        arguments: Value,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Value>> {
         let command = command.to_owned();
-        self.change(Reread::No, cx, move |adapter, connection, _| {
+        let effect = match command.as_str() {
+            "redo" => Effect::Redoes,
+            _ => Effect::Changes,
+        };
+        self.change(effect, author, cx, move |adapter, connection, _| {
             adapter.run(connection, &command, arguments)
         })
+    }
+
+    /// Undoes everything that an agent did for a request. Steps of others that
+    /// came later go with it, so without `allowed` for exactly those steps this
+    /// changes nothing and returns them.
+    pub fn undo_request(
+        &mut self,
+        request: AgentRequest,
+        allowed: Vec<Author>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<RequestUndo>> {
+        let author = Author::Agent(request.clone());
+        self.change_when_due(
+            Effect::Changes,
+            author,
+            cx,
+            move |this| {
+                let undo = this.authors.undo_of(&request);
+                ensure!(undo.steps > 0, "This request has nothing left to undo.");
+                Ok(undo)
+            },
+            move |adapter, connection, _, undo| {
+                async move {
+                    if undo.others == allowed {
+                        for _ in 0..undo.steps {
+                            adapter.run(connection, "undo", json!({})).await?;
+                        }
+                    }
+                    Ok(undo)
+                }
+                .boxed()
+            },
+        )
     }
 
     /// Reads what a canvas draws.
@@ -324,34 +376,46 @@ impl EngineSession {
     }
 
     pub fn roll_history(&mut self, position: usize, cx: &mut Context<Self>) -> Task<Result<()>> {
-        self.change(Reread::No, cx, move |adapter, connection, _| {
-            adapter.roll_history(connection, position)
-        })
+        self.change(
+            Effect::Changes,
+            Author::Person,
+            cx,
+            move |adapter, connection, _| adapter.roll_history(connection, position),
+        )
     }
 
     pub fn save(&mut self, mode: SaveMode, cx: &mut Context<Self>) -> Task<Result<SaveOutcome>> {
-        self.change(Reread::No, cx, move |adapter, connection, _| {
-            adapter.save(connection, mode)
-        })
+        self.change(
+            Effect::Nothing,
+            Author::Person,
+            cx,
+            move |adapter, connection, _| adapter.save(connection, mode),
+        )
     }
 
     pub fn recover(&mut self, recovery: Recovery, cx: &mut Context<Self>) -> Task<Result<()>> {
-        self.change(Reread::Yes, cx, move |adapter, connection, _| {
-            adapter.recover(connection, recovery)
-        })
+        self.change(
+            Effect::ReadsAgain,
+            Author::Person,
+            cx,
+            move |adapter, connection, _| adapter.recover(connection, recovery),
+        )
     }
 
     /// Reads the project from disk again and gives up all unsaved changes.
     pub fn discard_changes(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
-        self.change(Reread::Yes, cx, |adapter, connection, project| {
-            adapter.reopen(connection, project, true)
-        })
+        self.change(
+            Effect::ReadsAgain,
+            Author::Person,
+            cx,
+            |adapter, connection, project| adapter.reopen(connection, project, true),
+        )
     }
 
     /// Looks for files that something else changed, and reads them again
     /// unless that would lose unsaved changes.
     pub fn check_disk(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
-        let checked = self.change(Reread::No, cx, |_, _, _| {
+        let checked = self.change(Effect::Nothing, Author::Person, cx, |_, _, _| {
             futures::future::ready(Ok(())).boxed()
         });
         cx.spawn(async move |this, cx| {
@@ -360,9 +424,12 @@ impl EngineSession {
                 let is_needed =
                     !this.state.changed_on_disk.is_empty() && !this.has_unsaved_changes();
                 is_needed.then(|| {
-                    this.change(Reread::Yes, cx, |adapter, connection, project| {
-                        adapter.reopen(connection, project, false)
-                    })
+                    this.change(
+                        Effect::ReadsAgain,
+                        Author::Person,
+                        cx,
+                        |adapter, connection, project| adapter.reopen(connection, project, false),
+                    )
                 })
             })?;
             match reread {
@@ -376,12 +443,39 @@ impl EngineSession {
     /// before it, and an old state could replace a newer one.
     fn change<T: Send + 'static>(
         &mut self,
-        reread: Reread,
+        effect: Effect,
+        author: Author,
         cx: &mut Context<Self>,
         change: impl for<'a> FnOnce(
             &'a dyn EngineAdapter,
             &'a Connection,
             &'a Path,
+        ) -> BoxFuture<'a, Result<T>>
+        + Send
+        + 'static,
+    ) -> Task<Result<T>> {
+        self.change_when_due(
+            effect,
+            author,
+            cx,
+            |_| Ok(()),
+            move |adapter, connection, project, ()| change(adapter, connection, project),
+        )
+    }
+
+    /// Prepares the change when those before it are done, and nothing can come
+    /// between the two.
+    fn change_when_due<P: Send + 'static, T: Send + 'static>(
+        &mut self,
+        effect: Effect,
+        author: Author,
+        cx: &mut Context<Self>,
+        prepare: impl FnOnce(&mut Self) -> Result<P> + 'static,
+        change: impl for<'a> FnOnce(
+            &'a dyn EngineAdapter,
+            &'a Connection,
+            &'a Path,
+            P,
         ) -> BoxFuture<'a, Result<T>>
         + Send
         + 'static,
@@ -400,11 +494,12 @@ impl EngineSession {
             if let Some(previous) = previous {
                 previous.await.ok();
             }
+            let prepared = this.update(cx, |this, _| prepare(this))??;
             let (reply, state) = cx
                 .background_spawn({
                     let connection = connection.clone();
                     async move {
-                        let reply = change(&*adapter, &connection, &project).await;
+                        let reply = change(&*adapter, &connection, &project, prepared).await;
                         (reply, adapter.state(&connection).await)
                     }
                 })
@@ -419,9 +514,20 @@ impl EngineSession {
                 }
                 match state {
                     Ok(state) => {
-                        let was_reread = reread == Reread::Yes && reply.is_ok();
+                        let was_reread = effect == Effect::ReadsAgain && reply.is_ok();
                         let is_changed = was_reread || state.revision != this.state.revision;
                         let is_other_state = state != this.state;
+                        if was_reread {
+                            this.authors.reset(state.undo_depth);
+                        } else {
+                            let change = match effect {
+                                Effect::Nothing => Change::None,
+                                _ if !is_changed => Change::None,
+                                Effect::Redoes => Change::Redone,
+                                _ => Change::Made,
+                            };
+                            this.authors.record(&author, change, state.undo_depth);
+                        }
                         this.state = state;
                         if is_changed {
                             this.design_version += 1;
@@ -439,12 +545,17 @@ impl EngineSession {
     }
 }
 
-/// Whether a change makes the engine read the design again, after which its
-/// revision does not tell whether the design differs.
+/// What a change does to the design besides raising its revision.
 #[derive(Clone, Copy, PartialEq)]
-enum Reread {
-    Yes,
-    No,
+enum Effect {
+    /// It stays the same, as when it is saved.
+    Nothing,
+    Changes,
+    /// Steps that were undone come back.
+    Redoes,
+    /// The engine reads the files again, and then counts its revisions from
+    /// zero, so that they do not tell whether the design differs.
+    ReadsAgain,
 }
 
 #[cfg(test)]
