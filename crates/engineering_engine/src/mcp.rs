@@ -3,7 +3,7 @@ use futures::{FutureExt as _, future::BoxFuture};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
-use crate::{Connection, connection::Requests};
+use crate::{Connection, Picture, connection::Requests};
 
 /// What an engine with an MCP interface answers to a tool call.
 #[derive(Deserialize)]
@@ -17,9 +17,12 @@ pub struct ToolReply {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ToolContent {
     #[serde(default)]
     text: String,
+    data: Option<String>,
+    mime_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +42,26 @@ impl ToolReply {
             return Err(anyhow!(text));
         }
         Ok(text)
+    }
+
+    /// The pictures, each with the text that comes before it.
+    pub fn into_pictures(self) -> Result<Vec<Picture>> {
+        if self.is_error {
+            return Err(anyhow!(self.into_text()?));
+        }
+        let mut pictures = Vec::new();
+        let mut label = String::new();
+        for content in self.content {
+            match (content.data, content.mime_type) {
+                (Some(data), Some(mime_type)) => pictures.push(Picture {
+                    label: std::mem::take(&mut label),
+                    mime_type,
+                    data,
+                }),
+                _ => label = content.text,
+            }
+        }
+        Ok(pictures)
     }
 
     /// The reply as data, without the notes that the text has for an agent.

@@ -15,10 +15,11 @@ pub use settings::UndoLabelContent as UndoLabel;
 
 /// What a person lets agents do. Read it with `get_global` only: the settings of
 /// a project come with its files, so they must not give permissions.
-#[derive(Clone, Debug, Default, RegisterSetting)]
+#[derive(Clone, Debug, RegisterSetting)]
 pub struct AgentRules {
     allowed_saves: Vec<AllowedSaves>,
     undo_labels: BTreeMap<String, UndoLabelContent>,
+    parallel_jobs: usize,
 }
 
 impl Settings for AgentRules {
@@ -27,6 +28,7 @@ impl Settings for AgentRules {
         Self {
             allowed_saves: content.allowed_saves.unwrap_or_default(),
             undo_labels: content.undo_labels.unwrap_or_default(),
+            parallel_jobs: content.parallel_jobs.map_or(1, |jobs| jobs.get() as usize),
         }
     }
 }
@@ -43,6 +45,10 @@ impl AgentRules {
             })
         };
         !file_types.is_empty() && file_types.iter().all(is_allowed)
+    }
+
+    pub fn parallel_jobs(&self) -> usize {
+        self.parallel_jobs
     }
 
     pub fn undo_label(&self, file: &Path) -> Option<UndoLabel> {

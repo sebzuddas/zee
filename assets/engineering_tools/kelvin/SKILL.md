@@ -23,6 +23,11 @@ points down.
 - The board does not follow the schematic by itself. `board_update_from_schematic` does that.
 - Items are named by `id`, which is a UUID. References such as `R1` can change.
 
+## Pictures and long work
+- `picture` shows a sheet or the board. `view` is `board`, `schematic`, or the page number of a
+  sheet. Text is only readable in a small `region`.
+- Routing a board can take minutes. Run `board_autoroute` with `start_job`.
+
 ## Checks before you say it is done
 - `check` finds no new errors.
 - Every new connection is in the net that you meant. Read it back with

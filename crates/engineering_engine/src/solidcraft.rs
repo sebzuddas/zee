@@ -20,7 +20,8 @@ use util::command::new_command;
 
 use crate::{
     CommandDefinition, Connection, DesignDocument, DesignState, EngineAdapter, History,
-    HistoryStep, OpenedProject, Recovery, SaveMode, SaveOutcome, connection::Requests, mcp,
+    HistoryStep, OpenedProject, Picture, Recovery, SaveMode, SaveOutcome, connection::Requests,
+    mcp,
 };
 
 pub use material::{MATERIAL_DEFINITION, material_definition};
@@ -1052,6 +1053,25 @@ impl EngineAdapter for SolidCraft {
                 self.scene_with_beads(connection, json!([])).await
             })
             .await
+        }
+        .boxed()
+    }
+
+    fn pictures<'a>(
+        &'a self,
+        connection: &'a Connection,
+        view: Option<&'a str>,
+        region: Option<[f64; 4]>,
+    ) -> BoxFuture<'a, Result<Vec<Picture>>> {
+        async move {
+            ensure!(region.is_none(), "A part has views, but no regions.");
+            let arguments = match view {
+                Some(view) => json!({ "views": [view], "width": 1000, "height": 700 }),
+                None => json!({}),
+            };
+            let _turn = self.turn.lock().await;
+            let reply = mcp::call(connection.requests(), "capture_views", arguments);
+            reply.await?.into_pictures()
         }
         .boxed()
     }

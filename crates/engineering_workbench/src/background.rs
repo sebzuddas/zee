@@ -9,12 +9,13 @@ use anyhow::{Context as _, Result};
 use engineering_engine::{EngineSession, EngineStatus};
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
-    App, AppContext as _, AsyncApp, Context, Entity, Global, Subscription, Task, WeakEntity, Window,
+    App, AppContext as _, AsyncApp, Context, Entity, EntityId, Global, Subscription, Task,
+    WeakEntity, Window,
 };
 use project::{Project, ProjectPath};
 use workspace::Workspace;
 
-use crate::{Design, Discipline};
+use crate::{Design, Discipline, Jobs};
 
 /// An engine takes memory, so a design without changes closes when no agent
 /// used it for this long.
@@ -69,6 +70,14 @@ impl BackgroundDesigns {
             .collect()
     }
 
+    pub(crate) fn has(&self, session: EntityId, cx: &App) -> bool {
+        let mut designs = self.designs.iter();
+        designs.any(|open| {
+            let open = open.design.read(cx).session();
+            open.is_some_and(|open| open.entity_id() == session)
+        })
+    }
+
     /// Keeps a design open for longer.
     pub fn touch(&mut self, session: &Entity<EngineSession>, cx: &App) {
         for open in &mut self.designs {
@@ -112,7 +121,11 @@ impl BackgroundDesigns {
         let count = self.designs.len();
         let now = cx.background_executor().now();
         self.designs.retain(|open| {
-            now.duration_since(open.used) < idle_time || open.design.read(cx).is_dirty(cx)
+            let design = open.design.read(cx);
+            let session = design.session();
+            now.duration_since(open.used) < idle_time
+                || design.is_dirty(cx)
+                || session.is_some_and(|session| Jobs::needs(session.entity_id(), cx))
         });
         if self.designs.len() != count {
             cx.notify();
@@ -190,11 +203,13 @@ pub async fn open_in_background(
     path: ProjectPath,
     cx: &mut AsyncApp,
 ) -> Result<Entity<EngineSession>> {
-    let design = cx.update(|cx| {
+    let (design, already_open) = cx.update(|cx| {
         let abs_path = project.read(cx).absolute_path(&path, cx);
         let abs_path = abs_path.context("The file is not in the project.")?;
         let discipline = discipline_for(&abs_path, cx)?;
-        anyhow::Ok(cx.new(|cx| Design::new(discipline, project.clone(), abs_path, path, cx)))
+        let already_open = EngineSession::all_open(cx);
+        let design = cx.new(|cx| Design::new(discipline, project.clone(), abs_path, path, cx));
+        anyhow::Ok((design, already_open))
     })?;
     let (sender, mut changes) = mpsc::unbounded();
     let _changes = cx.update(|cx| {
@@ -216,7 +231,15 @@ pub async fn open_in_background(
             Some((EngineStatus::Ready, session)) => {
                 cx.update(|cx| {
                     let designs = BackgroundDesigns::global(cx);
-                    designs.update(cx, |designs, cx| designs.add(design, cx));
+                    designs.update(cx, |designs, cx| {
+                        // Its tab or an earlier call keeps it open.
+                        let is_kept =
+                            already_open.contains(&session) || designs.has(session.entity_id(), cx);
+                        match is_kept {
+                            true => designs.touch(&session, cx),
+                            false => designs.add(design, cx),
+                        }
+                    });
                 });
                 return Ok(session);
             }

@@ -26,18 +26,18 @@ const FOUND_COMMANDS: usize = 10;
 const SHORT_DESCRIPTION: usize = 400;
 const LONGEST_REPLY: usize = 24_000;
 
-fn text_response(text: String) -> ToolResponse<()> {
+pub(crate) fn text_response(text: String) -> ToolResponse<()> {
     ToolResponse {
         content: vec![ToolResponseContent::Text { text }],
         structured_content: (),
     }
 }
 
-fn json_response(value: &impl Serialize) -> Result<ToolResponse<()>> {
+pub(crate) fn json_response(value: &impl Serialize) -> Result<ToolResponse<()>> {
     Ok(text_response(serde_json::to_string(value)?))
 }
 
-fn annotations(title: &str, is_read_only: bool) -> ToolAnnotations {
+pub(crate) fn annotations(title: &str, is_read_only: bool) -> ToolAnnotations {
     ToolAnnotations {
         title: Some(title.into()),
         read_only_hint: Some(is_read_only),
@@ -265,20 +265,20 @@ pub(crate) struct RunCommandsInput {
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct CommandInput {
+pub(crate) struct CommandInput {
     /// The name, as `find_commands` gives it.
-    command: String,
+    pub command: String,
     #[serde(default)]
-    arguments: Map<String, Value>,
+    pub arguments: Map<String, Value>,
 }
 
 #[derive(Serialize)]
-struct CommandReply {
-    command: String,
+pub(crate) struct CommandReply {
+    pub command: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Whether a text in the arguments names a file that is not in the project.
@@ -395,72 +395,116 @@ impl McpServerTool for RunCommands {
         caller: Caller,
         cx: &mut AsyncApp,
     ) -> Result<ToolResponse<()>> {
-        ensure!(!commands.is_empty(), "There are no commands to run.");
-        let conversation = conversation(&self.0, &caller, cx)?;
-        let project = conversation.project()?;
-        let session = cx.update(|cx| {
-            let session = find_design(&project, &design, cx)?;
-            require_editable(session.read(cx), project.read(cx), cx)?;
-            anyhow::Ok(session)
-        })?;
-        let folders: Vec<_> = project.read_with(cx, |project, cx| {
-            let worktrees = project.visible_worktrees(cx);
-            worktrees
-                .map(|worktree| worktree.read(cx).abs_path())
-                .collect()
-        });
-        let questions = with_tool(&self.0, &session, cx, |tool, session| {
-            questions(&commands, tool, session, &folders)
-        })??;
-        if !questions.is_empty() {
-            let details = commands.iter().map(|CommandInput { command, arguments }| {
-                json!({ "command": command, "arguments": arguments })
-            });
-            let texts: Vec<_> = questions.iter().map(|it| it.text.as_str()).collect();
-            let question = format!("Run {} on {design}", texts.join(", "));
-            let file_types = questions.iter().map(|question| question.file_type.clone());
-            let file_types: Option<BTreeSet<_>> = file_types.collect();
-            let folder = cx.update(|cx| worktree_folder(&project, session.read(cx).project(), cx));
-            let saves = folder.zip(file_types).map(|(project, file_types)| Saves {
-                project,
-                file_types,
-            });
-            conversation
-                .ask(question, Some(details.collect()), saves, cx)
-                .await?;
-        }
-
-        let author = Author::Agent(conversation.request(cx)?);
+        let approved = approve(&self.0, &design, commands, &caller, cx).await?;
         let mut replies = Vec::new();
-        for CommandInput { command, arguments } in commands {
-            let ran = session.update(cx, |session, cx| {
-                session.run_as(author.clone(), &command, Value::Object(arguments), cx)
-            });
-            let ran = ran.await;
-            let has_failed = ran.is_err();
-            let (reply, error) = match ran {
-                Ok(reply) => (Some(limit_reply(reply)), None),
-                Err(error) => (None, Some(format!("{error:#}"))),
-            };
-            replies.push(CommandReply {
-                command,
-                reply,
-                error,
-            });
+        for command in approved.commands {
+            let ran = run_command(&approved.session, &approved.author, command, cx).await;
+            let has_failed = ran.error.is_some();
+            replies.push(ran);
             if has_failed {
                 break;
             }
         }
-        let output = session.read_with(cx, |session, _| {
-            json!({
-                "replies": replies,
-                "version": session.design_version(),
-                "has_unsaved_changes": session.has_unsaved_changes(),
-                "failing_steps": failing_steps(session),
-            })
-        });
-        json_response(&output)
+        json_response(&outcome(&replies, &approved.session, cx))
     }
+}
+
+/// Commands that the person does not have to be asked about any more.
+pub(crate) struct Approved {
+    pub commands: Vec<CommandInput>,
+    pub project: Entity<Project>,
+    pub session: Entity<EngineSession>,
+    pub author: Author,
+}
+
+pub(crate) async fn approve(
+    server: &WeakEntity<AgentServer>,
+    design: &str,
+    commands: Vec<CommandInput>,
+    caller: &Caller,
+    cx: &mut AsyncApp,
+) -> Result<Approved> {
+    ensure!(!commands.is_empty(), "There are no commands to run.");
+    let conversation = conversation(server, caller, cx)?;
+    let project = conversation.project()?;
+    let session = cx.update(|cx| find_editable(&project, design, cx))?;
+    let folders: Vec<_> = project.read_with(cx, |project, cx| {
+        let worktrees = project.visible_worktrees(cx);
+        worktrees
+            .map(|worktree| worktree.read(cx).abs_path())
+            .collect()
+    });
+    let questions = with_tool(server, &session, cx, |tool, session| {
+        questions(&commands, tool, session, &folders)
+    })??;
+    if !questions.is_empty() {
+        let details = commands.iter().map(|CommandInput { command, arguments }| {
+            json!({ "command": command, "arguments": arguments })
+        });
+        let texts: Vec<_> = questions.iter().map(|it| it.text.as_str()).collect();
+        let question = format!("Run {} on {design}", texts.join(", "));
+        let file_types = questions.iter().map(|question| question.file_type.clone());
+        let file_types: Option<BTreeSet<_>> = file_types.collect();
+        let folder = cx.update(|cx| worktree_folder(&project, session.read(cx).project(), cx));
+        let saves = folder.zip(file_types).map(|(project, file_types)| Saves {
+            project,
+            file_types,
+        });
+        conversation
+            .ask(question, Some(details.collect()), saves, cx)
+            .await?;
+    }
+    Ok(Approved {
+        commands,
+        project,
+        session,
+        author: Author::Agent(conversation.request(cx)?),
+    })
+}
+
+pub(crate) fn find_editable(
+    project: &Entity<Project>,
+    design: &str,
+    cx: &mut App,
+) -> Result<Entity<EngineSession>> {
+    let session = find_design(project, design, cx)?;
+    require_editable(session.read(cx), project.read(cx), cx)?;
+    Ok(session)
+}
+
+pub(crate) async fn run_command(
+    session: &Entity<EngineSession>,
+    author: &Author,
+    CommandInput { command, arguments }: CommandInput,
+    cx: &mut AsyncApp,
+) -> CommandReply {
+    let ran = session.update(cx, |session, cx| {
+        session.run_as(author.clone(), &command, Value::Object(arguments), cx)
+    });
+    let (reply, error) = match ran.await {
+        Ok(reply) => (Some(limit_reply(reply)), None),
+        Err(error) => (None, Some(format!("{error:#}"))),
+    };
+    CommandReply {
+        command,
+        reply,
+        error,
+    }
+}
+
+pub(crate) fn outcome(
+    replies: &[CommandReply],
+    session: &Entity<EngineSession>,
+    cx: &AsyncApp,
+) -> Value {
+    session.read_with(cx, |session, _| {
+        json!({
+            "replies": replies,
+            "version": session.design_version(),
+            "has_unsaved_changes": session.has_unsaved_changes(),
+            "failing_steps": failing_steps(session),
+        })
+    })
 }
 
 fn limit_reply(reply: Value) -> Value {
@@ -545,6 +589,75 @@ impl McpServerTool for Check {
             "has_rule_checks": has_rule_checks,
             "problems": limit_reply(problems.into()),
         }))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TakePicture(pub WeakEntity<AgentServer>);
+
+/// Shows what an open design looks like, with unsaved changes. Use it to
+/// find things and to notice what looks wrong, not to measure: `check` and the
+/// commands of the engine give exact values.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct PictureInput {
+    /// The design, as `overview` names it.
+    design: String,
+    /// What to show, as the skill of the workbench names it. Without it, the
+    /// most useful views.
+    #[serde(default)]
+    view: Option<String>,
+    /// Only this part of a sheet or board: left, top, right, and bottom in mm.
+    #[serde(default)]
+    region: Option<[f64; 4]>,
+}
+
+impl McpServerTool for TakePicture {
+    type Input = PictureInput;
+    type Output = ();
+
+    const NAME: &'static str = "picture";
+
+    fn annotations(&self) -> ToolAnnotations {
+        annotations("Picture", true)
+    }
+
+    async fn run(
+        &self,
+        PictureInput {
+            design,
+            view,
+            region,
+        }: PictureInput,
+        caller: Caller,
+        cx: &mut AsyncApp,
+    ) -> Result<ToolResponse<()>> {
+        let project = conversation(&self.0, &caller, cx)?.project()?;
+        let session = cx.update(|cx| find_design(&project, &design, cx))?;
+        let version = session.read_with(cx, |session, _| session.design_version());
+        let pictures = session.update(cx, |session, cx| session.pictures(view, region, cx));
+        let pictures = pictures.await?;
+        ensure!(
+            !pictures.is_empty(),
+            "There is nothing to show in {design}."
+        );
+        let mut content = vec![ToolResponseContent::Text {
+            text: format!("{design}, version {version}"),
+        }];
+        for picture in pictures {
+            if !picture.label.is_empty() {
+                content.push(ToolResponseContent::Text {
+                    text: picture.label,
+                });
+            }
+            content.push(ToolResponseContent::Image {
+                data: picture.data,
+                mime_type: picture.mime_type,
+            });
+        }
+        Ok(ToolResponse {
+            content,
+            structured_content: (),
+        })
     }
 }
 
@@ -643,7 +756,7 @@ impl McpServerTool for Undo {
 
 impl Conversation {
     /// What the agent does now belongs to the last message of the person.
-    fn request(&self, cx: &mut AsyncApp) -> Result<engineering_engine::AgentRequest> {
+    pub(crate) fn request(&self, cx: &mut AsyncApp) -> Result<engineering_engine::AgentRequest> {
         let thread = self.thread.as_ref().and_then(|thread| thread.upgrade());
         let thread = thread.context("The conversation is closed.")?;
         Ok(thread.read_with(cx, |thread, _| {

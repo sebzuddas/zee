@@ -129,6 +129,10 @@
     // Whether agents can undo in a file, by its path: "ask_before_undoing" or
     // "never_undo".
     "undo_labels": {},
+    // How many jobs of agents run at once. The others wait. Each one can keep a
+    // processor core busy and take much memory, so more of them can slow down
+    // the computer.
+    "parallel_jobs": 2,
   },
   // Mechanical CAD settings
   "mechanical_cad": {

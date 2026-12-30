@@ -231,6 +231,17 @@ async fn test_draws_the_board(cx: &mut TestAppContext) {
             .iter()
             .any(|item| item["id"] == "00000000-0000-4000-8000-000000000001")
     );
+
+    let picture = |region, cx: &mut TestAppContext| {
+        session.update(cx, |session, cx| {
+            session.pictures(Some("board".into()), region, cx)
+        })
+    };
+    let whole = picture(None, cx).await.unwrap();
+    assert_eq!(whole.len(), 1);
+    assert_eq!(whole[0].mime_type, "image/png");
+    let part = picture(Some([9., 9., 12., 11.]), cx).await.unwrap();
+    assert_ne!(part[0].data, whole[0].data);
 }
 
 #[gpui::test]

@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::{
-    AgentRequest, Author, CommandDefinition, Connection, DesignState, EngineAdapter, Problem,
-    Recovery, RequestUndo, SaveMode, SaveOutcome,
+    AgentRequest, Author, CommandDefinition, Connection, DesignState, EngineAdapter, Picture,
+    Problem, Recovery, RequestUndo, SaveMode, SaveOutcome,
     authors::{Authors, Change},
 };
 
@@ -356,6 +356,20 @@ impl EngineSession {
     ) -> Task<Result<Vec<Problem>>> {
         let (adapter, connection) = (self.adapter.clone(), self.connection());
         cx.background_spawn(async move { adapter.check(&*connection?, &document).await })
+    }
+
+    pub fn pictures(
+        &self,
+        view: Option<String>,
+        region: Option<[f64; 4]>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<Picture>>> {
+        let (adapter, connection) = (self.adapter.clone(), self.connection());
+        cx.background_spawn(async move {
+            adapter
+                .pictures(&*connection?, view.as_deref(), region)
+                .await
+        })
     }
 
     /// Reads what a canvas draws after each step of the history.

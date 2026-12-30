@@ -1583,6 +1583,12 @@ pub struct EngineeringAgentsSettingsContent {
     ///
     /// Default: {}
     pub undo_labels: Option<BTreeMap<String, UndoLabelContent>>,
+    /// How many jobs of agents run at once. The others wait. Each one can keep a
+    /// processor core busy and take much memory, so more of them can slow down
+    /// the computer.
+    ///
+    /// Default: 2
+    pub parallel_jobs: Option<std::num::NonZeroU32>,
 }
 
 /// The files of a project that agents save and export without asking.

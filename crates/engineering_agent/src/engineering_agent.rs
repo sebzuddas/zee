@@ -2,6 +2,7 @@
 
 mod bridge;
 mod command_tools;
+mod job_tools;
 mod tool_folder;
 mod tools;
 
@@ -46,6 +47,12 @@ pub use bridge::run_bridge;
 
 const ALWAYS_THESE_TYPES: &str = "always_these_types";
 const ALWAYS: &str = "always";
+
+const INSTRUCTIONS: &str = "\
+Zee has engineering workbenches for parts, boards, and simulations. Use these tools for their \
+files instead of editing the files as text. Start with `overview`, and read the skill of the \
+workbench with `read_skill` before the first change. Zee asks the person before anything is \
+saved, exported, or run outside the design. If they refuse, do not look for another way.";
 
 /// People take their time to answer a question.
 const TIMEOUT_SECONDS: u64 = 60 * 60;
@@ -153,6 +160,7 @@ impl AgentServer {
                             version: env!("CARGO_PKG_VERSION").into(),
                             description: None,
                         },
+                        instructions: Some(INSTRUCTIONS.into()),
                         meta: None,
                     }))
                 });
@@ -164,6 +172,9 @@ impl AgentServer {
                 server.add_tool(command_tools::RunCommands(this.clone()));
                 server.add_tool(command_tools::Check(this.clone()));
                 server.add_tool(command_tools::Undo(this.clone()));
+                server.add_tool(command_tools::TakePicture(this.clone()));
+                server.add_tool(job_tools::StartJob(this.clone()));
+                server.add_tool(job_tools::ReadJob(this.clone()));
                 let started = this.update(cx, |this, cx| {
                     let socket = server.socket_path().to_owned();
                     this.server = Some(server);
@@ -373,7 +384,10 @@ mod tests {
         EngineAdapter, EngineSession, EngineStatus, fake::FakeEngine, kelvin::Kelvin,
         solidcraft::SolidCraft,
     };
-    use engineering_workbench::{Discipline, UndoLabel, register_discipline, set_undo_label};
+    use engineering_workbench::{
+        BackgroundButton, BackgroundDesigns, Discipline, JobStatus, Jobs, UndoLabel,
+        register_discipline, set_undo_label,
+    };
     use fs::{FakeFs, Fs as _};
     use gpui::TestAppContext;
     use net::async_net::UnixStream;
@@ -382,7 +396,7 @@ mod tests {
     use settings::SettingsStore;
     use smol::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use util::path_list::PathList;
-    use workspace::WorkbenchKind;
+    use workspace::{MultiWorkspace, WorkbenchKind};
 
     use super::*;
 
@@ -532,7 +546,7 @@ mod tests {
         client.ask("initialize", hello).await;
         assert_eq!(client.reply().await["serverInfo"]["name"], "zee");
         client.ask("tools/list", json!({})).await;
-        assert_eq!(client.reply().await["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(client.reply().await["tools"].as_array().unwrap().len(), 11);
 
         client.call("overview", json!({})).await;
         let overview = client.reply().await["structuredContent"].take();
@@ -565,6 +579,17 @@ mod tests {
         stranger.call("overview", json!({})).await;
         assert_eq!(stranger.reply().await["isError"], true);
         drop(plate);
+    }
+
+    fn trust(project: &Entity<Project>, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = project.read(cx).worktree_store();
+            let worktrees = project.read(cx).visible_worktrees(cx);
+            let worktrees = worktrees.map(|it| PathTrust::Worktree(it.read(cx).id()));
+            let worktrees = worktrees.collect();
+            let trust = TrustedWorktrees::try_get_global(cx).unwrap();
+            trust.update(cx, |trust, cx| trust.trust(&store, worktrees, cx));
+        });
     }
 
     /// Applies the settings file as Zee does when it changes.
@@ -617,14 +642,7 @@ mod tests {
         client.call("open_design", plate.clone()).await;
         let refused = client.reply().await;
         assert!(text(&refused).contains("restricted"), "{refused}");
-        cx.update(|cx| {
-            let store = project.read(cx).worktree_store();
-            let worktrees = project.read(cx).visible_worktrees(cx);
-            let worktrees = worktrees.map(|it| PathTrust::Worktree(it.read(cx).id()));
-            let worktrees = worktrees.collect();
-            let trust = TrustedWorktrees::try_get_global(cx).unwrap();
-            trust.update(cx, |trust, cx| trust.trust(&store, worktrees, cx));
-        });
+        trust(&project, cx);
         for wrong in ["parts/a.txt", "parts/none.sc", "parts", "../secret.sc"] {
             client.call("open_design", json!({ "file": wrong })).await;
             assert_eq!(client.reply().await["isError"], true, "{wrong}");
@@ -685,6 +703,191 @@ mod tests {
             overview["designs"].as_array().unwrap().is_empty(),
             "{overview}"
         );
+    }
+
+    thread_local! {
+        static ENGINES: std::cell::RefCell<Vec<FakeEngine>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn release_engine(index: usize, cx: &mut TestAppContext) {
+        cx.run_until_parked();
+        let is_released = ENGINES.with_borrow(|engines| engines[index].release());
+        assert!(is_released, "engine {index} is not at work");
+    }
+
+    /// Opens three designs without a tab, each in a fake engine of its own.
+    async fn open_three(cx: &mut TestAppContext) -> (Entity<Project>, Setup, Client) {
+        cx.executor().allow_parking();
+        ENGINES.with_borrow_mut(Vec::clear);
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            trusted_worktrees::init(HashMap::default(), cx);
+            register_discipline(
+                Discipline {
+                    kind: WorkbenchKind::MechanicalCad,
+                    engine_for: |file, _| {
+                        let engine = FakeEngine::default();
+                        ENGINES.with_borrow_mut(|engines| engines.push(engine.clone()));
+                        Ok((Arc::new(engine), file.into()))
+                    },
+                    reads_extension: |extension| extension == "sc",
+                },
+                cx,
+            );
+        });
+        let files = FakeFs::new(cx.executor());
+        let folder = Path::new("/project");
+        files
+            .insert_tree(folder, json!({ "a.sc": "", "b.sc": "", "c.sc": "" }))
+            .await;
+        let project = Project::test_with_worktree_trust(files, [folder], cx).await;
+        trust(&project, cx);
+        let setup = Setup::for_project(project.clone(), folder, cx).await;
+        setup.server.update(cx, |server, _| {
+            let tool = "title = 'Test'\nengine = 'Fake Engine'\nextensions = ['sc']\npurpose = ''\n\
+                        [commands]\nedit = ['edit', 'hold', 'wrong']";
+            server.tools.push(toml::from_str(tool).unwrap());
+        });
+        let mut agent = Client::new(&setup.socket, &setup.token).await;
+        for name in ["a.sc", "b.sc", "c.sc", "a.sc"] {
+            agent.call("open_design", json!({ "file": name })).await;
+            let opened = agent.reply().await;
+            assert_eq!(opened["isError"], false, "{opened}");
+        }
+        (project, setup, agent)
+    }
+
+    fn start(design: &str, commands: &[&str]) -> Value {
+        let commands = commands.iter().map(|command| json!({ "command": command }));
+        json!({ "design": design, "commands": commands.collect::<Vec<_>>() })
+    }
+
+    #[gpui::test]
+    async fn test_the_person_stops_jobs_in_the_list(cx: &mut TestAppContext) {
+        let (project, _setup, mut agent) = open_three(cx).await;
+        // Opening a design twice does not list it twice.
+        let count = cx.update(|cx| {
+            let designs = BackgroundDesigns::global(cx).read(cx);
+            designs.of_project(&project, cx).len()
+        });
+        assert_eq!(count, 3);
+        cx.update(|cx| theme_settings::init(theme::LoadThemes::JustBase, cx));
+        let (windows, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = windows.read_with(cx, |windows, _| windows.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let button = cx.new(|cx| BackgroundButton::new(workspace, cx));
+            workspace.status_bar().update(cx, |status_bar, cx| {
+                status_bar.add_right_item(button, window, cx);
+            });
+        });
+        for design in ["a.sc", "a.sc"] {
+            agent
+                .call("start_job", start(design, &["hold", "edit"]))
+                .await;
+            agent.reply().await;
+        }
+        let click = |element: &'static str, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds(element).unwrap();
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        click("background-button", cx);
+        let state = |id: u64, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| Jobs::global(cx).read(cx).job(id).unwrap().status.clone())
+        };
+        click("stop-job-2", cx);
+        assert_eq!(state(2, cx), JobStatus::Stopped);
+        click("stop-job-1", cx);
+        assert_eq!(state(1, cx), JobStatus::Stopping);
+        assert!(cx.debug_bounds("stop-job-1").is_none());
+        release_engine(0, cx);
+        agent.call("job", json!({ "job": 1, "wait": 50 })).await;
+        assert_eq!(read(&agent.reply().await)["status"], "stopped");
+    }
+
+    #[gpui::test]
+    async fn test_jobs_wait_in_one_queue(cx: &mut TestAppContext) {
+        let (project, setup, mut agent) = open_three(cx).await;
+        let long = ["hold", "edit"];
+        let mut states = Vec::new();
+        for name in ["a.sc", "a.sc", "b.sc", "c.sc"] {
+            agent.call("start_job", start(name, &long)).await;
+            states.push(read(&agent.reply().await)["status"].take());
+        }
+        // The second one would only wait for the first, which has the design.
+        assert_eq!(states, ["running", "waiting", "running", "waiting"]);
+        let mut other = Client::new(&setup.socket, "guessed").await;
+        other.call("job", json!({ "job": 1, "stop": true })).await;
+        assert_eq!(other.reply().await["isError"], true);
+
+        release_engine(0, cx);
+        agent.call("job", json!({ "job": 1, "wait": 50 })).await;
+        let done = read(&agent.reply().await);
+        assert_eq!(done["status"], "done", "{done}");
+        assert_eq!(done["result"]["replies"][1]["reply"]["revision"], 2);
+        agent.call("overview", json!({})).await;
+        let overview = agent.reply().await["structuredContent"].take();
+        let unfinished: Vec<_> = overview["jobs"].as_array().unwrap().iter().collect();
+        assert_eq!(unfinished.len(), 3, "{overview}");
+        assert_eq!(unfinished[0]["status"], "running");
+        assert_eq!(unfinished[2]["status"], "waiting");
+
+        // A person who allows more gets the next one at once.
+        let set_limit = |limit: u32, cx: &mut TestAppContext| {
+            let settings = json!({ "engineering_agents": { "parallel_jobs": limit } });
+            cx.update_global(|store: &mut SettingsStore, cx| {
+                store.set_user_settings(&settings.to_string(), cx).unwrap();
+            });
+        };
+        set_limit(3, cx);
+        agent.call("job", json!({ "job": 4 })).await;
+        assert_eq!(read(&agent.reply().await)["status"], "running");
+
+        // What runs is finished, and nothing after it starts.
+        agent.call("job", json!({ "job": 4, "stop": true })).await;
+        assert_eq!(read(&agent.reply().await)["status"], "stopping");
+        release_engine(2, cx);
+        agent.call("job", json!({ "job": 4, "wait": 50 })).await;
+        let stopped = read(&agent.reply().await);
+        assert_eq!(stopped["status"], "stopped");
+        assert_eq!(stopped["commands_done"], 1);
+
+        set_limit(1, cx);
+        agent.call("start_job", start("c.sc", &["edit"])).await;
+        assert_eq!(read(&agent.reply().await)["status"], "waiting");
+        agent.call("job", json!({ "job": 5, "stop": true })).await;
+        assert_eq!(read(&agent.reply().await)["status"], "stopped");
+
+        set_limit(4, cx);
+        agent
+            .call("start_job", start("c.sc", &["wrong", "edit"]))
+            .await;
+        agent.reply().await;
+        agent.call("job", json!({ "job": 6, "wait": 50 })).await;
+        let failed = read(&agent.reply().await);
+        assert_eq!(failed["status"], "failed");
+        assert!(failed["problem"].as_str().unwrap().contains("unknown"));
+
+        // The time that a job waited does not count, and a design stays open
+        // for its job.
+        let mut limited = start("b.sc", &long);
+        limited["time_limit"] = json!(60);
+        agent.call("start_job", limited).await;
+        assert_eq!(read(&agent.reply().await)["status"], "waiting");
+        cx.executor().advance_clock(Duration::from_secs(3600));
+        release_engine(1, cx);
+        agent.call("job", json!({ "job": 3, "wait": 50 })).await;
+        let over = read(&agent.reply().await);
+        assert_eq!(over["status"], "failed", "{over}");
+        assert!(over["problem"].as_str().unwrap().contains("time limit"));
+        release_engine(1, cx);
+        agent.call("job", json!({ "job": 7, "wait": 50 })).await;
+        assert_eq!(read(&agent.reply().await)["status"], "done");
+        release_engine(0, cx);
+        drop(project);
     }
 
     /// `script/zee test` passes the paths of the engines. Without them, tests
@@ -775,6 +978,13 @@ mod tests {
             assert_eq!(agent.reply().await["isError"], !is_allowed);
             assert_eq!(exported.exists(), is_allowed);
         }
+
+        agent.call("picture", json!({ "design": "plate.sc" })).await;
+        let shown = agent.reply().await;
+        let content = shown["content"].as_array().unwrap();
+        assert!(text(&shown).starts_with("plate.sc, version"), "{shown}");
+        let pictures = content.iter().filter(|it| it["type"] == "image");
+        assert_eq!(pictures.count(), 4);
 
         agent.call("check", json!({ "design": "plate.sc" })).await;
         assert_eq!(read(&agent.reply().await)["failing_steps"], json!([]));

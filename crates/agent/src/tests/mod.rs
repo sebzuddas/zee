@@ -5585,6 +5585,7 @@ fn setup_context_server(
                     }),
                     ..Default::default()
                 },
+                instructions: None,
                 meta: None,
             }
         })

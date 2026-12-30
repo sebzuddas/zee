@@ -214,6 +214,23 @@ async fn test_playback_and_previews_leave_the_design_as_it_is(cx: &mut TestAppCo
     assert_eq!(scene.await.unwrap(), 0);
 
     part.draw_box(cx).await;
+    let revision = |cx: &mut TestAppContext| {
+        part.session
+            .read_with(cx, |session, _| session.state().revision)
+    };
+    let before = revision(cx);
+    let pictures = |view: Option<&str>, cx: &mut TestAppContext| {
+        let view = view.map(str::to_owned);
+        part.session
+            .update(cx, |session, cx| session.pictures(view, None, cx))
+    };
+    let views = pictures(None, cx).await.unwrap();
+    assert_eq!(views.len(), 4);
+    assert!(views[0].label.contains("top"), "{}", views[0].label);
+    assert_eq!(pictures(Some("back"), cx).await.unwrap().len(), 1);
+    assert!(pictures(Some("wrong"), cx).await.is_err());
+    part.run("parameters.list", json!({}), cx).await;
+    assert_eq!(revision(cx), before);
     part.run("timeline.edit", length(35), cx).await;
     part.run("undo", json!({}), cx).await;
     let state = part

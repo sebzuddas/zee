@@ -14,16 +14,23 @@ use crate::{
     Recovery, SaveMode, SaveOutcome,
 };
 
-/// An engine inside the test process. Its one command, `edit`, raises the
-/// revision, which starts at zero again when the project is reopened.
+/// An engine inside the test process. Its command `edit` raises the revision,
+/// which starts at zero again when the project is reopened. `hold` does the same
+/// once the test calls [`FakeEngine::release`].
 #[derive(Clone, Default)]
 pub struct FakeEngine {
     stop: Arc<Mutex<Option<async_channel::Sender<()>>>>,
+    hold: Arc<Mutex<Option<async_channel::Sender<()>>>>,
 }
 
 impl FakeEngine {
     pub fn stop(&self) {
         self.stop.lock().take();
+    }
+
+    /// Lets the engine finish the command `hold`. Returns whether it was at one.
+    pub fn release(&self) -> bool {
+        self.hold.lock().take().is_some()
     }
 }
 
@@ -37,6 +44,7 @@ impl EngineAdapter for FakeEngine {
         let (mut replies, output) = async_pipe::pipe();
         let (stop, stopped) = async_channel::bounded::<()>(1);
         *self.stop.lock() = Some(stop);
+        let hold = self.hold.clone();
         executor
             .spawn(async move {
                 let mut requests = BufReader::new(requests);
@@ -52,6 +60,14 @@ impl EngineAdapter for FakeEngine {
                     let reply = match request["method"].as_str() {
                         Some("state") => json!({ "id": id, "result": { "revision": revision } }),
                         Some("edit") => {
+                            revision += 1;
+                            json!({ "id": id, "result": { "revision": revision } })
+                        }
+                        Some("hold") => {
+                            let (release, released) = async_channel::bounded::<()>(1);
+                            *hold.lock() = Some(release);
+                            // Nothing is sent: it ends when the sender is gone.
+                            released.recv().await.ok();
                             revision += 1;
                             json!({ "id": id, "result": { "revision": revision } })
                         }

@@ -9,7 +9,7 @@ use util::command::{Command, new_command};
 
 use crate::{
     CommandDefinition, Connection, DesignDocument, DesignState, EngineAdapter, OpenedProject,
-    Problem, ProblemItem, Recovery, SaveMode, SaveOutcome, mcp,
+    Picture, Problem, ProblemItem, Recovery, SaveMode, SaveOutcome, mcp,
 };
 
 const EXECUTABLE_VARIABLE: &str = "ZEE_KELVIN";
@@ -637,6 +637,27 @@ impl EngineAdapter for Kelvin {
             let arguments = json!({ "command": command, "args": arguments });
             let scene = self.run_raw(connection, "preview", arguments).await?;
             Ok(scene.into_bytes())
+        }
+        .boxed()
+    }
+
+    fn pictures<'a>(
+        &'a self,
+        connection: &'a Connection,
+        view: Option<&'a str>,
+        region: Option<[f64; 4]>,
+    ) -> BoxFuture<'a, Result<Vec<Picture>>> {
+        let mut arguments = match view {
+            None => json!({}),
+            Some(view @ ("board" | "schematic")) => json!({ "view": view }),
+            Some(sheet) => json!({ "view": "schematic", "sheet": sheet }),
+        };
+        if let Some(region) = region {
+            arguments["region"] = json!(region);
+        }
+        async move {
+            let reply = mcp::call(connection.requests(), "render", arguments);
+            reply.await?.into_pictures()
         }
         .boxed()
     }

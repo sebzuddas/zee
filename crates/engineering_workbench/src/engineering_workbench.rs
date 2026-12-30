@@ -5,6 +5,7 @@
 mod agent_rules;
 mod apply;
 mod background;
+mod background_list;
 mod bill_of_materials;
 pub mod camera;
 mod chart;
@@ -13,6 +14,7 @@ pub mod depth_canvas;
 mod design;
 mod field_editor;
 mod file_chooser;
+mod jobs;
 mod live;
 mod materials;
 #[cfg(target_os = "macos")]
@@ -47,6 +49,7 @@ use workspace::{
 pub use agent_rules::{AgentRules, UndoLabel, allow_saves, set_undo_label};
 pub use apply::{Applied, applied_line};
 pub use background::{BackgroundDesigns, open_in_background, register_discipline, show};
+pub use background_list::BackgroundButton;
 pub use bill_of_materials::{BILL_FOLDER, BillLine, BillOfMaterials, render_bill};
 pub use chart::{
     Axis, Chart, ChartCursor, ChartEvent, ChartHandle, ChartHold, ChartLine, ChartMark, Shape,
@@ -55,6 +58,7 @@ pub use chart::{
 pub use design::{Design, DesignEvent, Discipline, require_trust};
 pub use field_editor::{FieldEditor, editable_value};
 pub use file_chooser::choose_file;
+pub use jobs::{Job, JobHandle, JobOutcome, JobStatus, Jobs, NewJob};
 pub use live::{Live, LiveCanvas, LiveFrame, Part, PartValue, ValueKind, ValueSlider, readings};
 pub use materials::{
     MaterialLibrary, Materials, NewMaterial, OpenMaterialLibrary, open_material_library,

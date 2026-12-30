@@ -34,6 +34,11 @@ Lengths are millimetres and angles degrees unless you write a unit, as in `"1 in
 - A step can fail after a change to an earlier one. The reply of `run_commands` names those
   steps. Repair them or undo.
 
+## Pictures and long work
+- `picture` shows the part from the top, front, right, and in 3D. For one larger picture, give a
+  `view`: iso, front, back, top, bottom, left, or right.
+- Patterns with hundreds of copies can take a minute. Run those with `start_job`.
+
 ## Checks before you say it is done
 - `inspect_design`: the expected number of bodies, and every size within 0.01 mm.
 - No step of the history has a problem.

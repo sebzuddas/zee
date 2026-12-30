@@ -24,6 +24,14 @@ pub use authors::{AgentRequest, Author, RequestUndo};
 pub use connection::Connection;
 pub use session::{EngineSession, EngineStatus, SessionEvent};
 
+/// A picture that an engine made of a design, in Base64.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picture {
+    pub label: String,
+    pub mime_type: String,
+    pub data: String,
+}
+
 /// Connects one engine to the shared interface.
 ///
 /// The commands `undo` and `redo` take no arguments and work with every engine.
@@ -99,6 +107,18 @@ pub trait EngineAdapter: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Vec<Problem>>> {
         let name = self.name();
         async move { bail!("{name} cannot check designs") }.boxed()
+    }
+
+    /// Draws the design as it is now. A view has the name that the engine gives
+    /// it, and a region is the left, top, right, and bottom in millimetres.
+    fn pictures<'a>(
+        &'a self,
+        _connection: &'a Connection,
+        _view: Option<&'a str>,
+        _region: Option<[f64; 4]>,
+    ) -> BoxFuture<'a, Result<Vec<Picture>>> {
+        let name = self.name();
+        async move { bail!("{name} makes no pictures") }.boxed()
     }
 
     /// The scene after each step of the history, from an empty design to all

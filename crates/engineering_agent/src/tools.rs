@@ -12,7 +12,11 @@ use project::Project;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentServer, Conversation, Saves, path_in_project};
+use crate::{
+    AgentServer, Conversation, Saves,
+    job_tools::{JobSummary, unfinished_jobs},
+    path_in_project,
+};
 
 pub(crate) fn conversation(
     server: &WeakEntity<AgentServer>,
@@ -80,6 +84,9 @@ pub(crate) struct OverviewInput {}
 pub(crate) struct OverviewOutput {
     designs: Vec<DesignSummary>,
     workbenches: Vec<Workbench>,
+    /// Background jobs that wait or run, of all agents.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    jobs: Vec<JobSummary>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -173,6 +180,7 @@ impl McpServerTool for Overview {
         let output = OverviewOutput {
             designs,
             workbenches,
+            jobs: cx.update(|cx| unfinished_jobs(&project, cx)),
         };
         Ok(ToolResponse {
             content: vec![ToolResponseContent::Text {
