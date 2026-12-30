@@ -331,20 +331,14 @@ impl AnyAgentTool for ContextServerTool {
         let Some(server) = self.store.read(cx).get_running_server(&self.server_id) else {
             return Task::ready(Err(anyhow::anyhow!("Context server not found").into()));
         };
-        // Only Zee's own server learns which conversation a call belongs to.
-        let meta = (self.server_id.0.as_ref() == agent_servers::CONVERSATION_SERVER_NAME)
-            .then(|| event_stream.conversation_id(cx))
-            .flatten()
-            .map(|id| {
-                let id = serde_json::Value::String(id.to_string());
-                HashMap::from_iter([(context_server::listener::CONVERSATION.to_string(), id)])
-            });
         let tool_name = self.tool.name.clone();
         let tool_id = mcp_tool_id(&self.server_id.0, &self.tool.name);
         let display_name = self.tool.name.clone();
         let initial_title = self.initial_title(serde_json::Value::Null, cx);
         let authorize =
             event_stream.authorize_third_party_tool(initial_title, tool_id, display_name, cx);
+
+        let is_own_server = self.server_id.0.as_ref() == agent_servers::CONVERSATION_SERVER_NAME;
 
         cx.spawn(async move |cx| {
             let input = input
@@ -365,6 +359,17 @@ impl AnyAgentTool for ContextServerTool {
             } else {
                 None
             };
+
+            // Only Zee's own server learns which conversation a call belongs to.
+            // The thread is still being updated when it starts a tool, so it
+            // cannot be read any earlier.
+            let meta = is_own_server
+                .then(|| cx.update(|cx| event_stream.conversation_id(cx)))
+                .flatten()
+                .map(|id| {
+                    let id = serde_json::Value::String(id.to_string());
+                    HashMap::from_iter([(context_server::listener::CONVERSATION.to_string(), id)])
+                });
 
             log::trace!(
                 "Running tool: {} with arguments: {:?}",

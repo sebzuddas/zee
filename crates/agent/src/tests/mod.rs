@@ -1810,6 +1810,89 @@ async fn test_profiles(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_only_zee_learns_the_conversation_of_a_call(cx: &mut TestAppContext) {
+    let ThreadTest {
+        model,
+        fake,
+        thread,
+        context_server_store,
+        fs,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+    let settings = json!({
+        "agent": {
+            "tool_permissions": { "default": "allow" },
+            "profiles": {
+                "test": { "name": "Test Profile", "enable_all_context_servers": true, "tools": {} },
+            }
+        }
+    });
+    fs.insert_file(paths::settings_file(), settings.to_string().into_bytes())
+        .await;
+    cx.run_until_parked();
+    thread.update(cx, |thread, cx| {
+        thread.set_profile(AgentProfileId("test".into()), cx)
+    });
+    let conversation = thread.read_with(cx, |thread, _| thread.id().to_string());
+
+    let servers = [
+        (agent_servers::CONVERSATION_SERVER_NAME, "overview", true),
+        ("another_server", "echo", false),
+    ];
+    for (server, tool, is_told) in servers {
+        let mut calls = setup_context_server(
+            server,
+            vec![context_server::types::Tool {
+                name: tool.into(),
+                title: None,
+                description: None,
+                input_schema: EchoTool::input_schema().to_value(),
+                output_schema: None,
+                annotations: None,
+            }],
+            &context_server_store,
+            cx,
+        );
+        let _events = thread.update(cx, |thread, cx| {
+            thread
+                .send(ClientUserMessageId::new(), ["Hey"], cx)
+                .unwrap()
+        });
+        cx.run_until_parked();
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                id: tool.into(),
+                name: tool.into(),
+                raw_input: json!({"text": "test"}).to_string(),
+                input: language_model::LanguageModelToolUseInput::Json(json!({"text": "test"})),
+                is_input_complete: true,
+                thought_signature: None,
+            }),
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+
+        let (call, response) = calls.next().await.unwrap();
+        let told = call
+            .meta
+            .and_then(|mut meta| meta.remove(context_server::listener::CONVERSATION));
+        assert_eq!(told, is_told.then(|| json!(conversation)));
+        response
+            .send(context_server::types::CallToolResponse {
+                content: Vec::new(),
+                is_error: None,
+                meta: None,
+                structured_content: None,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        fake.end_last(&model);
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
 async fn test_mcp_tools(cx: &mut TestAppContext) {
     let ThreadTest {
         model,
