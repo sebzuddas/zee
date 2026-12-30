@@ -306,20 +306,42 @@ pub(crate) struct CommandReply {
 
 /// Whether a text in the arguments names a file that is not in the project.
 fn leaves_project(value: &Value, folders: &[Arc<Path>]) -> bool {
+    any_text(value, &|text| is_outside(text, folders))
+}
+
+/// Like [`leaves_project`], for commands that hardly ever take a file. Nets of
+/// KiCad have names such as `/GND`, which is no file as long as there is no such
+/// folder at the top of the disk.
+fn uses_outside_file(value: &Value, folders: &[Arc<Path>]) -> bool {
+    any_text(value, &|text| {
+        let path = Path::new(text);
+        let mut parts = path.components();
+        let is_name = path.is_absolute()
+            && !parts.any(|part| part == Component::ParentDir)
+            && match path.ancestors().filter(|it| it.parent().is_some()).last() {
+                Some(top) => !top.exists(),
+                None => true,
+            };
+        !is_name && is_outside(text, folders)
+    })
+}
+
+fn any_text(value: &Value, is_wanted: &impl Fn(&str) -> bool) -> bool {
     match value {
-        Value::String(text) => {
-            let path = Path::new(text);
-            let climbs = path
-                .components()
-                .any(|component| component == Component::ParentDir);
-            let is_elsewhere =
-                path.is_absolute() && !folders.iter().any(|folder| path.starts_with(folder));
-            climbs || is_elsewhere || text.starts_with("~/") || text.contains("://")
-        }
-        Value::Array(values) => values.iter().any(|value| leaves_project(value, folders)),
-        Value::Object(values) => values.values().any(|value| leaves_project(value, folders)),
+        Value::String(text) => is_wanted(text),
+        Value::Array(values) => values.iter().any(|value| any_text(value, is_wanted)),
+        Value::Object(values) => values.values().any(|value| any_text(value, is_wanted)),
         _ => false,
     }
+}
+
+fn is_outside(text: &str, folders: &[Arc<Path>]) -> bool {
+    let path = Path::new(text);
+    let climbs = path
+        .components()
+        .any(|component| component == Component::ParentDir);
+    let is_elsewhere = path.is_absolute() && !folders.iter().any(|folder| path.starts_with(folder));
+    climbs || is_elsewhere || text.starts_with("~/") || text.contains("://")
 }
 
 struct Question {
@@ -363,7 +385,7 @@ fn questions(
                 "Agents cannot run {command}. Use the tools of Zee to save, to undo, and to run \
                  several commands."
             ),
-            Some(Permission::Read | Permission::Edit) if leaves_project(&arguments, folders) => {
+            Some(Permission::Read | Permission::Edit) if uses_outside_file(&arguments, folders) => {
                 "uses a file outside the project"
             }
             Some(Permission::Read | Permission::Edit) => continue,
@@ -402,7 +424,7 @@ pub(crate) fn require_only_reads(
         is_known && tool.permission(command, is_read_only) == Some(Permission::Read)
     })?;
     ensure!(
-        only_reads && !leaves_project(arguments, &[]),
+        only_reads && !uses_outside_file(arguments, &[]),
         "{command} does more than read from the design. Choose another command."
     );
     Ok(())
@@ -907,6 +929,13 @@ mod tests {
         assert!(leaves(json!({ "path": "/etc/hosts" })));
         assert!(leaves(json!({ "files": ["/project/../secret"] })));
         assert!(leaves(json!({ "url": "https://example.com" })));
+
+        let uses = |value: Value| uses_outside_file(&value, &folders);
+        assert!(!uses(json!({ "net": "/GND", "filter": "/" })));
+        assert!(!uses(json!({ "net": "/power/VIN" })));
+        assert!(uses(json!({ "path": "/etc/hosts" })));
+        assert!(uses(json!({ "path": "/none/../etc/hosts" })));
+        assert!(uses(json!({ "path": "~/notes.txt" })));
     }
 
     #[test]
