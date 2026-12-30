@@ -77,6 +77,17 @@ impl EngineSession {
         session
     }
 
+    /// The sessions of all projects that are open, in the order of their paths.
+    pub fn all_open(cx: &App) -> Vec<Entity<Self>> {
+        let sessions = cx.try_global::<OpenSessions>();
+        let sessions = sessions.into_iter().flat_map(|sessions| &sessions.0);
+        let mut sessions: Vec<_> = sessions
+            .filter_map(|(path, session)| Some((path, session.upgrade()?)))
+            .collect();
+        sessions.sort_by_key(|(path, _)| *path);
+        sessions.into_iter().map(|(_, session)| session).collect()
+    }
+
     pub fn new(
         adapter: Arc<dyn EngineAdapter>,
         project: Arc<Path>,

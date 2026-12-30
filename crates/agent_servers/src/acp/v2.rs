@@ -7,6 +7,7 @@ use super::{
     is_disconnect_error, is_resource_not_found, map_acp_error, mcp_configurations_for_project,
     runtime, transport, with_v2_client_ingress, work_dirs_from_session_info,
 };
+use crate::conversation_server::{ConversationOpened, conversation_server, when_opened};
 use acp_thread::{
     AcpThread, AgentConnection, AgentSessionConfigOptions, AgentSessionInfo, AgentSessionList,
     AgentSessionListRequest, AgentSessionListResponse, ElicitationStore, ExistingSession,
@@ -663,56 +664,85 @@ impl AcpV2Connection {
             additional_directories.iter().all(|path| is_absolute(path)),
             "Additional directories must be absolute"
         );
-        let mut servers = Vec::new();
-        for (name, configuration) in configurations {
-            match &*configuration {
-                ContextServerConfiguration::Custom { command, .. }
-                | ContextServerConfiguration::Extension { command, .. }
-                    if capabilities
-                        .mcp
-                        .as_ref()
-                        .is_some_and(|mcp| mcp.stdio.is_some()) =>
-                {
-                    anyhow::ensure!(
-                        is_absolute(&command.path),
-                        "MCP stdio command must be absolute"
-                    );
-                    servers.push(acp::McpServer::Stdio(
-                        acp::McpServerStdio::new(name, command.path.clone())
-                            .args(command.args.clone())
-                            .env(
-                                command
-                                    .env
-                                    .iter()
-                                    .flat_map(|environment| environment.iter())
-                                    .map(|(name, value)| acp::EnvVariable::new(name, value))
-                                    .collect(),
-                            ),
-                    ));
-                }
-                ContextServerConfiguration::Http { url, headers, .. }
-                    if capabilities
-                        .mcp
-                        .as_ref()
-                        .is_some_and(|mcp| mcp.http.is_some()) =>
-                {
-                    servers.push(acp::McpServer::Http(
-                        acp::McpServerHttp::new(name, url.to_string()).headers(
-                            headers
-                                .iter()
-                                .map(|(name, value)| acp::HttpHeader::new(name, value))
-                                .collect(),
-                        ),
-                    ));
-                }
-                _ => {}
-            }
-        }
+        let servers = configurations
+            .into_iter()
+            .filter_map(|(name, configuration)| {
+                Self::mcp_server(
+                    name,
+                    &configuration,
+                    capabilities.mcp.as_ref(),
+                    &is_absolute,
+                )
+                .transpose()
+            });
+        let servers = servers.collect::<Result<Vec<_>>>()?;
         Ok(SessionContext {
             cwd: cwd.into(),
             additional_directories: additional_directories.into_iter().map(Into::into).collect(),
             mcp_servers: servers,
         })
+    }
+
+    fn mcp_server(
+        name: String,
+        configuration: &ContextServerConfiguration,
+        capabilities: Option<&acp::McpCapabilities>,
+        is_absolute: &impl Fn(&std::path::Path) -> bool,
+    ) -> Result<Option<acp::McpServer>> {
+        Ok(match configuration {
+            ContextServerConfiguration::Custom { command, .. }
+            | ContextServerConfiguration::Extension { command, .. }
+                if capabilities.is_some_and(|mcp| mcp.stdio.is_some()) =>
+            {
+                anyhow::ensure!(
+                    is_absolute(&command.path),
+                    "MCP stdio command must be absolute"
+                );
+                let environment = command.env.iter().flatten();
+                let environment =
+                    environment.map(|(name, value)| acp::EnvVariable::new(name, value));
+                Some(acp::McpServer::Stdio(
+                    acp::McpServerStdio::new(name, command.path.clone())
+                        .args(command.args.clone())
+                        .env(environment.collect()),
+                ))
+            }
+            ContextServerConfiguration::Http { url, headers, .. }
+                if capabilities.is_some_and(|mcp| mcp.http.is_some()) =>
+            {
+                let headers = headers.iter();
+                let headers = headers.map(|(name, value)| acp::HttpHeader::new(name, value));
+                Some(acp::McpServer::Http(
+                    acp::McpServerHttp::new(name, url.to_string()).headers(headers.collect()),
+                ))
+            }
+            _ => None,
+        })
+    }
+
+    /// Adds the server for one conversation to those of its context. It is not
+    /// a part of the context, which has to be equal when a session is opened
+    /// again.
+    fn with_conversation_server(
+        &self,
+        mut servers: Vec<acp::McpServer>,
+        project: &Entity<Project>,
+        cx: &mut App,
+    ) -> (Vec<acp::McpServer>, Option<ConversationOpened>) {
+        let path_style = project.read(cx).path_style(cx);
+        let own = conversation_server(project, cx);
+        let opened = own.and_then(|own| {
+            let session = self.initialize_response.capabilities.session.as_ref()?;
+            let server = Self::mcp_server(
+                own.name,
+                &own.configuration,
+                session.mcp.as_ref(),
+                &|path| path_style.is_absolute(path),
+            );
+            servers.push(server.log_err()??);
+            Some(own.opened)
+        });
+        (servers, opened)
     }
 
     fn remove_session(&self, session_id: &acp::SessionId, thread_id: gpui::EntityId) {
@@ -1094,9 +1124,11 @@ impl AcpV2Connection {
             }
             self.remove_session(&session_id, thread.entity_id());
         }
+        let (mcp_servers, opened) =
+            self.with_conversation_server(context.mcp_servers.clone(), &project, cx);
         let mut request = acp::ResumeSessionRequest::new(session_id.clone(), context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
-            .mcp_servers(context.mcp_servers.clone());
+            .mcp_servers(mcp_servers);
         if replay_history {
             request = request.replay_from(acp::ReplayFrom::Start(acp::ReplayFromStart::new()));
         }
@@ -1105,6 +1137,9 @@ impl AcpV2Connection {
                 Ok(thread) => thread,
                 Err(error) => return Task::ready(Err(error)),
             };
+        if let Some(opened) = opened {
+            opened(&thread, cx);
+        }
         thread.update(cx, |thread, cx| thread.mark_activity_unconfirmed(cx));
         let replay = if replay_history {
             let replay = Rc::new(RefCell::new(super::SessionReplay::default()));
@@ -1436,9 +1471,11 @@ impl AgentConnection for AcpV2Connection {
             Ok(context) => context,
             Err(error) => return Task::ready(Err(error)),
         };
+        let (mcp_servers, opened) =
+            self.with_conversation_server(context.mcp_servers.clone(), &project, cx);
         let mut request = acp::NewSessionRequest::new(context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
-            .mcp_servers(context.mcp_servers.clone());
+            .mcp_servers(mcp_servers);
         if self
             .initialize_response
             .capabilities
@@ -1551,7 +1588,7 @@ impl AgentConnection for AcpV2Connection {
             let dispatch_tx = self.dispatch_tx.clone();
             move || enqueue_notification(&dispatch_tx, request_id, finish_session_creation)
         });
-        cx.spawn(async move |cx| {
+        let conversation = cx.spawn(async move |cx| {
             let thread = {
                 let _cleanup = cleanup;
                 response.await?
@@ -1574,7 +1611,8 @@ impl AgentConnection for AcpV2Connection {
             self.apply_new_session_defaults(&thread, cx).await?;
             abandoned.abort();
             Ok(thread)
-        })
+        });
+        when_opened(opened, conversation, cx)
     }
 
     fn supports_load_session(&self) -> bool {

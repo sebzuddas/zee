@@ -31,6 +31,26 @@ use crate::{
     },
 };
 
+/// The notification with which a connection can say what it belongs to, as
+/// `{ "token": "…" }`, before any request.
+pub const INTRODUCTION: &str = "zee/introduction";
+
+/// The entry of a call's `_meta` that names the conversation. Zed's own agent
+/// shares one connection between all of its conversations.
+pub const CONVERSATION: &str = "zee/conversation";
+
+/// Who calls a tool.
+#[derive(Clone, Debug, Default)]
+pub struct Caller {
+    pub token: Option<String>,
+    pub conversation: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Introduction {
+    token: String,
+}
+
 pub struct McpServer {
     socket_path: PathBuf,
     tools: Rc<RefCell<HashMap<&'static str, RegisteredTool>>>,
@@ -46,6 +66,7 @@ struct RegisteredTool {
 type ToolHandler = Box<
     dyn Fn(
         Option<serde_json::Value>,
+        Caller,
         &mut AsyncApp,
     ) -> Task<Result<ToolResponse<serde_json::Value>>>,
 >;
@@ -114,7 +135,7 @@ impl McpServer {
                 annotations: Some(tool.annotations()),
             },
             handler: Box::new({
-                move |input_value, cx| {
+                move |input_value, caller, cx| {
                     let input = match input_value {
                         Some(input) => serde_json::from_value(input),
                         None => serde_json::from_value(serde_json::Value::Null),
@@ -123,7 +144,7 @@ impl McpServer {
                     let tool = tool.clone();
                     match input {
                         Ok(input) => cx.spawn(async move |cx| {
-                            let output = tool.run(input, cx).await?;
+                            let output = tool.run(input, caller, cx).await?;
 
                             Ok(ToolResponse {
                                 content: output.content,
@@ -211,14 +232,29 @@ impl McpServer {
             .detach();
 
         cx.spawn(async move |cx| {
+            let mut caller = Caller::default();
             while let Some(request) = incoming_rx.next().await {
                 let Some(request_id) = request.id.clone() else {
+                    if request.method == INTRODUCTION
+                        && let Some(params) = &request.params
+                        && let Some(introduction) =
+                            serde_json::from_str::<Introduction>(params.get()).log_err()
+                    {
+                        caller.token = Some(introduction.token);
+                    }
                     continue;
                 };
 
                 if request.method == CallTool::METHOD {
-                    Self::handle_call_tool(request_id, request.params, &tools, &outgoing_tx, cx)
-                        .await;
+                    Self::handle_call_tool(
+                        request_id,
+                        request.params,
+                        caller.clone(),
+                        &tools,
+                        &outgoing_tx,
+                        cx,
+                    )
+                    .await;
                 } else if request.method == ListTools::METHOD {
                     Self::handle_list_tools(request_id, &tools, &outgoing_tx);
                 } else if let Some(handler) = handlers.borrow().get(&request.method.as_ref()) {
@@ -268,6 +304,7 @@ impl McpServer {
     async fn handle_call_tool(
         request_id: RequestId,
         params: Option<Box<RawValue>>,
+        mut caller: Caller,
         tools: &Rc<RefCell<HashMap<&'static str, RegisteredTool>>>,
         outgoing_tx: &UnboundedSender<String>,
         cx: &mut AsyncApp,
@@ -279,10 +316,14 @@ impl McpServer {
 
         match result {
             Ok(params) => {
+                let conversation = params.meta.as_ref().and_then(|meta| meta.get(CONVERSATION));
+                caller.conversation = conversation
+                    .and_then(|conversation| conversation.as_str())
+                    .map(str::to_owned);
                 if let Some(tool) = tools.borrow().get(&params.name.as_ref()) {
                     let outgoing_tx = outgoing_tx.clone();
 
-                    let task = (tool.handler)(params.arguments, cx);
+                    let task = (tool.handler)(params.arguments, caller, cx);
                     cx.spawn(async move |_| {
                         let response = match task.await {
                             Ok(result) => CallToolResponse {
@@ -418,6 +459,7 @@ pub trait McpServerTool {
     fn run(
         &self,
         input: Self::Input,
+        caller: Caller,
         cx: &mut AsyncApp,
     ) -> impl Future<Output = Result<ToolResponse<Self::Output>>>;
 }

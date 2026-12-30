@@ -67,6 +67,7 @@ members = [
     "crates/editor_benchmarks",
     "crates/electrical_workbench",
     "crates/encoding_selector",
+    "crates/engineering_agent",
     "crates/engineering_engine",
     "crates/engineering_heat",
     "crates/engineering_materials",
@@ -344,6 +345,7 @@ edit_prediction_ui = { path = "crates/edit_prediction_ui" }
 editor = { path = "crates/editor" }
 electrical_workbench = { path = "crates/electrical_workbench" }
 encoding_selector = { path = "crates/encoding_selector" }
+engineering_agent = { path = "crates/engineering_agent" }
 engineering_engine = { path = "crates/engineering_engine" }
 engineering_heat = { path = "crates/engineering_heat" }
 engineering_materials = { path = "crates/engineering_materials" }

@@ -331,6 +331,14 @@ impl AnyAgentTool for ContextServerTool {
         let Some(server) = self.store.read(cx).get_running_server(&self.server_id) else {
             return Task::ready(Err(anyhow::anyhow!("Context server not found").into()));
         };
+        // Only Zee's own server learns which conversation a call belongs to.
+        let meta = (self.server_id.0.as_ref() == agent_servers::CONVERSATION_SERVER_NAME)
+            .then(|| event_stream.conversation_id(cx))
+            .flatten()
+            .map(|id| {
+                let id = serde_json::Value::String(id.to_string());
+                HashMap::from_iter([(context_server::listener::CONVERSATION.to_string(), id)])
+            });
         let tool_name = self.tool.name.clone();
         let tool_id = mcp_tool_id(&self.server_id.0, &self.tool.name);
         let display_name = self.tool.name.clone();
@@ -368,7 +376,7 @@ impl AnyAgentTool for ContextServerTool {
                 context_server::types::CallToolParams {
                     name: tool_name,
                     arguments,
-                    meta: None,
+                    meta,
                 },
             );
 

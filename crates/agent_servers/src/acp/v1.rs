@@ -9,6 +9,7 @@ use super::{
     mcp_configurations_for_project, respond_err, respond_result, runtime, session_thread,
     terminal_auth_task_id, transport, with_v2_client_ingress, work_dirs_from_session_info,
 };
+use crate::conversation_server::{ConversationOpened, conversation_server, when_opened};
 use acp_thread::{
     AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
     AgentSessionListResponse, ElicitationStore, ExistingSession,
@@ -865,6 +866,22 @@ impl AcpConnection {
             .collect()
     }
 
+    /// The servers for one conversation, and who has to learn of it.
+    fn mcp_servers_for_conversation(
+        &self,
+        project: &Entity<Project>,
+        cx: &mut App,
+    ) -> (Vec<acp::McpServer>, Option<ConversationOpened>) {
+        let mut servers = self.mcp_servers_for_project(project, cx);
+        let own = conversation_server(project, cx);
+        let opened = own.and_then(|own| {
+            let capabilities = &self.agent_capabilities.mcp_capabilities;
+            servers.push(mcp_server(own.name, &own.configuration, capabilities)?);
+            Some(own.opened)
+        });
+        (servers, opened)
+    }
+
     fn create_session_thread(
         self: &Rc<Self>,
         session_id: acp_v2::SessionId,
@@ -1429,9 +1446,9 @@ impl AgentConnection for AcpConnection {
             Err(error) => return Task::ready(Err(error)),
         };
         let name = self.id.0.clone();
-        let mcp_servers = self.mcp_servers_for_project(&project, cx);
+        let (mcp_servers, opened) = self.mcp_servers_for_conversation(&project, cx);
 
-        cx.spawn(async move |cx| {
+        let conversation = cx.spawn(async move |cx| {
             let (response_sender, response_received) = futures::channel::oneshot::channel();
             let (registered, registration_finished) = futures::channel::oneshot::channel();
             let mut request = directories.into_new_session_request(mcp_servers);
@@ -1564,7 +1581,8 @@ impl AgentConnection for AcpConnection {
                 .send(())
                 .map_err(|_| anyhow!("ACP new-session ordering callback ended before registration"))?;
             Ok(thread)
-        })
+        });
+        when_opened(opened, conversation, cx)
     }
 
     fn supports_load_session(&self) -> bool {
@@ -1603,8 +1621,8 @@ impl AgentConnection for AcpConnection {
             ))));
         }
 
-        let mcp_servers = self.mcp_servers_for_project(&project, cx);
-        self.open_or_create_session(
+        let (mcp_servers, opened) = self.mcp_servers_for_conversation(&project, cx);
+        let conversation = self.open_or_create_session(
             session_id,
             project,
             work_dirs,
@@ -1625,7 +1643,8 @@ impl AgentConnection for AcpConnection {
                 })
             },
             cx,
-        )
+        );
+        when_opened(opened, conversation, cx)
     }
 
     fn resume_session(
@@ -1642,8 +1661,8 @@ impl AgentConnection for AcpConnection {
             ))));
         }
 
-        let mcp_servers = self.mcp_servers_for_project(&project, cx);
-        self.open_or_create_session(
+        let (mcp_servers, opened) = self.mcp_servers_for_conversation(&project, cx);
+        let conversation = self.open_or_create_session(
             session_id,
             project,
             work_dirs,
@@ -1664,7 +1683,8 @@ impl AgentConnection for AcpConnection {
                 })
             },
             cx,
-        )
+        );
+        when_opened(opened, conversation, cx)
     }
 
     fn supports_fork_session(&self) -> bool {
@@ -1685,13 +1705,12 @@ impl AgentConnection for AcpConnection {
         let source = source.read(cx);
         let project = source.project().clone();
         let title = source.title();
-        let request = acp::ForkSessionRequest::new(
-            acp::SessionId::new(source.session_id().0.clone()),
-            directories.cwd,
-        )
-        .cursor_id(cursor_id.map(|cursor_id| acp::CursorId::new(cursor_id.0)))
-        .additional_directories(directories.additional_directories)
-        .mcp_servers(self.mcp_servers_for_project(&project, cx));
+        let source_id = source.session_id().0.clone();
+        let (mcp_servers, opened) = self.mcp_servers_for_conversation(&project, cx);
+        let request = acp::ForkSessionRequest::new(acp::SessionId::new(source_id), directories.cwd)
+            .cursor_id(cursor_id.map(|cursor_id| acp::CursorId::new(cursor_id.0)))
+            .additional_directories(directories.additional_directories)
+            .mcp_servers(mcp_servers);
         cx.spawn(async move |cx| {
             // Without replay the first update after the response is our only copy.
             let (_response_applied, applied) = futures::channel::oneshot::channel();
@@ -1713,6 +1732,9 @@ impl AgentConnection for AcpConnection {
             let thread = cx.update(|cx| {
                 let thread = self.create_session_thread(fork_id, project, work_dirs, title, cx);
                 self.register_session(&thread, None, modes, config_options, None, cx);
+                if let Some(opened) = opened {
+                    opened(&thread, cx);
+                }
                 thread
             });
             Ok(ExistingSession::Active(thread))

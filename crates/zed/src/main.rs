@@ -225,6 +225,16 @@ fn main() {
 
     let args = Args::parse();
 
+    // `zed --agent-server` Connects an agent to the server in the running app
+    #[cfg(not(target_os = "windows"))]
+    if let Some(socket) = &args.agent_server {
+        if let Err(error) = engineering_agent::run_bridge(socket) {
+            eprintln!("{error:#}");
+            process::exit(1);
+        }
+        return;
+    }
+
     // `zed --askpass` Makes zed operate in nc/netcat mode for use with askpass
     #[cfg(not(target_os = "windows"))]
     if let Some(socket) = &args.askpass {
@@ -724,6 +734,7 @@ fn main() {
         mechanism_workbench::init(cx);
         study_workbench::init(cx);
         circuit_workbench::init(cx);
+        engineering_agent::init(cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);
 
@@ -2224,6 +2235,13 @@ struct Args {
     #[cfg(not(target_os = "windows"))]
     #[arg(hide = true)]
     askpass: Option<String>,
+
+    /// Connects an agent, which starts its servers as programs, to the server of
+    /// the engineering tools in the running app.
+    #[arg(long)]
+    #[cfg(not(target_os = "windows"))]
+    #[arg(hide = true)]
+    agent_server: Option<PathBuf>,
 
     #[arg(long, hide = true)]
     dump_all_actions: bool,

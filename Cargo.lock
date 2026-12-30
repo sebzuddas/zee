@@ -5775,6 +5775,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a3d8a32ae18130a3c84dd492d4215c3d913c3b07c6b63c2eb3eb7ff1101ab7bf"
 
 [[package]]
+name = "engineering_agent"
+version = "0.1.0"
+dependencies = [
+ "acp_thread",
+ "agent-client-protocol",
+ "agent_servers",
+ "anyhow",
+ "collections",
+ "context_server",
+ "engineering_engine",
+ "extension",
+ "gpui",
+ "log",
+ "net",
+ "project",
+ "schemars 1.0.4",
+ "serde",
+ "serde_json",
+ "settings",
+ "smol",
+ "util",
+ "uuid",
+]
+
+[[package]]
 name = "engineering_engine"
 version = "0.1.0"
 dependencies = [
@@ -23508,6 +23533,7 @@ dependencies = [
  "editor",
  "electrical_workbench",
  "encoding_selector",
+ "engineering_agent",
  "engineering_workbench",
  "env_logger 0.11.8",
  "etw_tracing",

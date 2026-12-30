@@ -6268,6 +6268,12 @@ impl ToolCallEventStream {
             .ok();
     }
 
+    /// Names the conversation that the tool call belongs to.
+    pub(crate) fn conversation_id(&self, cx: &App) -> Option<acp_v2::SessionId> {
+        let thread = self.thread.as_ref()?.upgrade()?;
+        Some(thread.read(cx).id().clone())
+    }
+
     /// Authorize a third-party tool (e.g., MCP tool from a context server).
     ///
     /// Unlike built-in tools, third-party tools don't support pattern-based permissions.
