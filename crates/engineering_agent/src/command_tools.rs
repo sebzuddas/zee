@@ -1,0 +1,635 @@
+use std::path::{Component, Path};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use context_server::listener::{Caller, McpServerTool, ToolResponse};
+use context_server::types::{ToolAnnotations, ToolResponseContent};
+use engineering_engine::{Author, CommandDefinition, EngineSession};
+use gpui::{App, AsyncApp, Entity, WeakEntity};
+use project::Project;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    AgentServer, Conversation,
+    tool_folder::{Permission, ToolFolder},
+    tools::{conversation, find_design},
+};
+
+const FOUND_COMMANDS: usize = 10;
+const SHORT_DESCRIPTION: usize = 400;
+const LONGEST_REPLY: usize = 24_000;
+
+fn text_response(text: String) -> ToolResponse<()> {
+    ToolResponse {
+        content: vec![ToolResponseContent::Text { text }],
+        structured_content: (),
+    }
+}
+
+fn json_response(value: &impl Serialize) -> Result<ToolResponse<()>> {
+    Ok(text_response(serde_json::to_string(value)?))
+}
+
+fn annotations(title: &str, is_read_only: bool) -> ToolAnnotations {
+    ToolAnnotations {
+        title: Some(title.into()),
+        read_only_hint: Some(is_read_only),
+        destructive_hint: Some(false),
+        idempotent_hint: Some(is_read_only),
+        open_world_hint: Some(false),
+    }
+}
+
+fn shorten(text: &str, length: usize) -> String {
+    match text.char_indices().nth(length) {
+        Some((end, _)) => format!("{}…", text.get(..end).unwrap_or(text)),
+        None => text.to_owned(),
+    }
+}
+
+/// How the tool of a session works with agents.
+fn with_tool<T>(
+    server: &WeakEntity<AgentServer>,
+    session: &Entity<EngineSession>,
+    cx: &mut AsyncApp,
+    read: impl FnOnce(&ToolFolder, &EngineSession) -> T,
+) -> Result<T> {
+    server.read_with(cx, |server, cx| {
+        let session = session.read(cx);
+        let engine = session.engine_name();
+        let mut tools = server.tools.iter();
+        let tool = tools.find(|tool| tool.engine == *engine);
+        let tool = tool.with_context(|| format!("Agents cannot work with {engine} yet."))?;
+        Ok(read(tool, session))
+    })?
+}
+
+#[derive(Clone)]
+pub(crate) struct ReadSkill(pub WeakEntity<AgentServer>);
+
+/// Reads how to work with a workbench: the order of work, units, traps, and
+/// checks. Read it before the first change to a design of that workbench.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct ReadSkillInput {
+    /// The workbench, as `overview` names it.
+    workbench: String,
+}
+
+impl McpServerTool for ReadSkill {
+    type Input = ReadSkillInput;
+    type Output = ();
+
+    const NAME: &'static str = "read_skill";
+
+    fn annotations(&self) -> ToolAnnotations {
+        annotations("Read Skill", true)
+    }
+
+    async fn run(
+        &self,
+        ReadSkillInput { workbench }: ReadSkillInput,
+        _: Caller,
+        cx: &mut AsyncApp,
+    ) -> Result<ToolResponse<()>> {
+        self.0.read_with(cx, |server, _| {
+            let mut tools = server.tools.iter();
+            let tool = tools.find(|tool| tool.title.eq_ignore_ascii_case(&workbench));
+            let tool = tool.with_context(|| format!("There is no skill for {workbench}."))?;
+            Ok(text_response(tool.skill.clone()))
+        })?
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FindCommands(pub WeakEntity<AgentServer>);
+
+/// Finds commands for a design, with their arguments. Descriptions are cut
+/// short unless `search` is the exact name of a command.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct FindCommandsInput {
+    /// The design, as `overview` names it.
+    design: String,
+    /// A few words, such as "hole" or "move symbol", or the name of a command.
+    search: String,
+}
+
+#[derive(Serialize)]
+struct FoundCommand {
+    command: String,
+    title: String,
+    description: String,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    arguments: Value,
+    /// Whether Zee asks the person before it runs.
+    asks: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unavailable: Option<String>,
+}
+
+/// The commands that match best come first.
+fn search_commands<'a>(
+    commands: impl Iterator<Item = &'a CommandDefinition>,
+    search: &str,
+    is_available: impl Fn(&CommandDefinition) -> bool,
+) -> Vec<&'a CommandDefinition> {
+    let search = search.to_lowercase();
+    let words: Vec<_> = search
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut found: Vec<_> = commands
+        .filter_map(|command| {
+            let name = command.name.to_lowercase();
+            let title = command.title.to_lowercase();
+            let description = command.description.to_lowercase();
+            let mut score = match () {
+                () if name == search => 1000,
+                () if title == search => 15,
+                () => 0,
+            };
+            for word in &words {
+                score += match () {
+                    () if name.split(['.', '_']).any(|part| part == *word) => 20,
+                    () if name.contains(word) || title.contains(word) => 10,
+                    () if description.contains(word) => 1,
+                    () => 0,
+                };
+            }
+            if score == 0 {
+                return None;
+            }
+            if is_available(command) {
+                score += 5;
+            }
+            Some((score, command))
+        })
+        .collect();
+    found.sort_by_key(|(score, command)| (std::cmp::Reverse(*score), command.name.len()));
+    found.into_iter().map(|(_, command)| command).collect()
+}
+
+impl McpServerTool for FindCommands {
+    type Input = FindCommandsInput;
+    type Output = ();
+
+    const NAME: &'static str = "find_commands";
+
+    fn annotations(&self) -> ToolAnnotations {
+        annotations("Find Commands", true)
+    }
+
+    async fn run(
+        &self,
+        FindCommandsInput { design, search }: FindCommandsInput,
+        caller: Caller,
+        cx: &mut AsyncApp,
+    ) -> Result<ToolResponse<()>> {
+        let project = conversation(&self.0, &caller, cx)?.project()?;
+        let session = cx.update(|cx| find_design(&project, &design, cx))?;
+        let found = with_tool(&self.0, &session, cx, |tool, session| {
+            let permission =
+                |command: &CommandDefinition| tool.permission(&command.name, command.read_only);
+            let commands = session.commands().iter();
+            let commands =
+                commands.filter(|command| permission(command) != Some(Permission::Refused));
+            let unavailable = &session.state().unavailable;
+            let found = search_commands(commands, &search, |command| {
+                !unavailable.contains_key(&command.name)
+            });
+            let is_exact = |command: &CommandDefinition| *command.name == *search;
+            let count = match found.first() {
+                Some(first) if is_exact(first) => 1,
+                _ => FOUND_COMMANDS,
+            };
+            let found = found.into_iter().take(count);
+            found
+                .map(|command| FoundCommand {
+                    command: command.name.to_string(),
+                    title: command.title.to_string(),
+                    description: match is_exact(command) {
+                        true => command.description.to_string(),
+                        false => shorten(&command.description, SHORT_DESCRIPTION),
+                    },
+                    arguments: match is_exact(command) {
+                        true => command.arguments.clone(),
+                        false => argument_names(&command.arguments),
+                    },
+                    asks: !matches!(
+                        permission(command),
+                        Some(Permission::Read | Permission::Edit)
+                    ),
+                    unavailable: unavailable.get(&command.name).map(|reason| {
+                        if reason.is_empty() {
+                            "not now".into()
+                        } else {
+                            reason.to_string()
+                        }
+                    }),
+                })
+                .collect::<Vec<_>>()
+        })?;
+        ensure!(
+            !found.is_empty(),
+            "No command matches {search}. Try other words."
+        );
+        json_response(&json!({ "commands": found }))
+    }
+}
+
+fn argument_names(schema: &Value) -> Value {
+    match schema["properties"].as_object() {
+        Some(properties) => properties.keys().cloned().collect(),
+        None => Value::Null,
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RunCommands(pub WeakEntity<AgentServer>);
+
+/// Runs commands on an open design, one after the other. The first one that
+/// fails stops the rest, and what ran before it stays. Changes appear in Zee at
+/// once and are not saved. Zee asks the person before commands that write files,
+/// run programs, or go online.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct RunCommandsInput {
+    /// The design, as `overview` names it.
+    design: String,
+    commands: Vec<CommandInput>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CommandInput {
+    /// The name, as `find_commands` gives it.
+    command: String,
+    #[serde(default)]
+    arguments: Map<String, Value>,
+}
+
+#[derive(Serialize)]
+struct CommandReply {
+    command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Whether a text in the arguments names a file that is not in the project.
+fn leaves_project(value: &Value, folders: &[std::sync::Arc<Path>]) -> bool {
+    match value {
+        Value::String(text) => {
+            let path = Path::new(text);
+            let climbs = path
+                .components()
+                .any(|component| component == Component::ParentDir);
+            let is_elsewhere =
+                path.is_absolute() && !folders.iter().any(|folder| path.starts_with(folder));
+            climbs || is_elsewhere || text.starts_with("~/") || text.contains("://")
+        }
+        Value::Array(values) => values.iter().any(|value| leaves_project(value, folders)),
+        Value::Object(values) => values.values().any(|value| leaves_project(value, folders)),
+        _ => false,
+    }
+}
+
+/// What the person has to allow, or why agents cannot do this at all.
+fn questions(
+    commands: &[CommandInput],
+    tool: &ToolFolder,
+    session: &EngineSession,
+    folders: &[std::sync::Arc<Path>],
+) -> Result<Vec<String>> {
+    let mut questions = Vec::new();
+    for CommandInput { command, arguments } in commands {
+        let mut definitions = session.commands().iter();
+        let definition = definitions.find(|definition| *definition.name == **command);
+        if definition.is_none() && !tool.names(command) {
+            bail!("There is no command {command}. Look for it with `find_commands`.");
+        }
+        let is_read_only = definition.is_some_and(|definition| definition.read_only);
+        let arguments = Value::Object(arguments.clone());
+        let reason = match tool.permission(command, is_read_only) {
+            Some(Permission::Refused) => bail!(
+                "Agents cannot run {command}. Use the tools of Zee to save, to undo, and to run \
+                 several commands."
+            ),
+            Some(Permission::Read | Permission::Edit) if leaves_project(&arguments, folders) => {
+                "uses a file outside the project"
+            }
+            Some(Permission::Read | Permission::Edit) => continue,
+            Some(Permission::Write) => "writes files",
+            Some(Permission::Outside) => "can go online or run a program",
+            None => "is not known to be safe",
+        };
+        questions.push(format!("{command} ({reason})"));
+    }
+    Ok(questions)
+}
+
+/// Text with unsaved changes would be lost, and a person has to decide about
+/// recovered work.
+fn require_editable(session: &EngineSession, project: &Project, cx: &App) -> Result<()> {
+    ensure!(
+        session.state().recoverable.is_empty(),
+        "The design has recovered work. The person has to restore or discard it first."
+    );
+    if !session.has_unsaved_changes()
+        && let Some(path) = project.project_path_for_absolute_path(session.project(), cx)
+    {
+        // The view of the design keeps its own reservation from the change on.
+        drop(project.reserve_local_edit(&path, cx)?);
+    }
+    Ok(())
+}
+
+impl McpServerTool for RunCommands {
+    type Input = RunCommandsInput;
+    type Output = ();
+
+    const NAME: &'static str = "run_commands";
+
+    fn annotations(&self) -> ToolAnnotations {
+        annotations("Run Commands", false)
+    }
+
+    async fn run(
+        &self,
+        RunCommandsInput { design, commands }: RunCommandsInput,
+        caller: Caller,
+        cx: &mut AsyncApp,
+    ) -> Result<ToolResponse<()>> {
+        ensure!(!commands.is_empty(), "There are no commands to run.");
+        let conversation = conversation(&self.0, &caller, cx)?;
+        let project = conversation.project()?;
+        let session = cx.update(|cx| {
+            let session = find_design(&project, &design, cx)?;
+            require_editable(session.read(cx), project.read(cx), cx)?;
+            anyhow::Ok(session)
+        })?;
+        let folders: Vec<_> = project.read_with(cx, |project, cx| {
+            let worktrees = project.visible_worktrees(cx);
+            worktrees
+                .map(|worktree| worktree.read(cx).abs_path())
+                .collect()
+        });
+        let questions = with_tool(&self.0, &session, cx, |tool, session| {
+            questions(&commands, tool, session, &folders)
+        })??;
+        if !questions.is_empty() {
+            let details = commands.iter().map(|CommandInput { command, arguments }| {
+                json!({ "command": command, "arguments": arguments })
+            });
+            let question = format!("Run {} on {design}", questions.join(", "));
+            conversation
+                .ask(question, Some(details.collect()), cx)
+                .await?;
+        }
+
+        let author = Author::Agent(conversation.request(cx)?);
+        let mut replies = Vec::new();
+        for CommandInput { command, arguments } in commands {
+            let ran = session.update(cx, |session, cx| {
+                session.run_as(author.clone(), &command, Value::Object(arguments), cx)
+            });
+            let ran = ran.await;
+            let has_failed = ran.is_err();
+            let (reply, error) = match ran {
+                Ok(reply) => (Some(limit_reply(reply)), None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            };
+            replies.push(CommandReply {
+                command,
+                reply,
+                error,
+            });
+            if has_failed {
+                break;
+            }
+        }
+        let output = session.read_with(cx, |session, _| {
+            json!({
+                "replies": replies,
+                "version": session.design_version(),
+                "has_unsaved_changes": session.has_unsaved_changes(),
+                "failing_steps": failing_steps(session),
+            })
+        });
+        json_response(&output)
+    }
+}
+
+fn limit_reply(reply: Value) -> Value {
+    let text = reply.to_string();
+    if text.len() <= LONGEST_REPLY {
+        return reply;
+    }
+    json!({
+        "cut_short": shorten(&text, LONGEST_REPLY),
+        "hint": "Ask for less, for example with a limit or a filter.",
+    })
+}
+
+fn failing_steps(session: &EngineSession) -> Vec<String> {
+    let history = session.state().history.iter();
+    let steps = history.flat_map(|history| &history.steps);
+    steps
+        .filter_map(|step| Some(format!("{}: {}", step.name, step.problem.as_ref()?)))
+        .collect()
+}
+
+#[derive(Clone)]
+pub(crate) struct Check(pub WeakEntity<AgentServer>);
+
+/// Looks for mistakes in an open design: steps of the history that fail, and
+/// the rule checks of the engine if it has some.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct CheckInput {
+    /// The design, as `overview` names it.
+    design: String,
+}
+
+impl McpServerTool for Check {
+    type Input = CheckInput;
+    type Output = ();
+
+    const NAME: &'static str = "check";
+
+    fn annotations(&self) -> ToolAnnotations {
+        annotations("Check", true)
+    }
+
+    async fn run(
+        &self,
+        CheckInput { design }: CheckInput,
+        caller: Caller,
+        cx: &mut AsyncApp,
+    ) -> Result<ToolResponse<()>> {
+        let project = conversation(&self.0, &caller, cx)?.project()?;
+        let session = cx.update(|cx| find_design(&project, &design, cx))?;
+        let (documents, failing_steps, version) = session.read_with(cx, |session, _| {
+            let documents = session.state().documents.iter();
+            let documents: Vec<_> = documents
+                .filter(|_| session.can_check())
+                .map(|document| document.path.clone())
+                .collect();
+            (documents, failing_steps(session), session.design_version())
+        });
+        let has_rule_checks = !documents.is_empty();
+        let mut problems = Vec::new();
+        for document in documents {
+            let found = session.update(cx, |session, cx| session.check(document.clone(), cx));
+            for problem in found.await? {
+                let items = problem.items.iter();
+                let found = json!({
+                    "document": problem.document.as_ref().unwrap_or(&document).as_ref(),
+                    "is_error": problem.is_error,
+                    "problem": problem.text.as_ref(),
+                    "items": items
+                        .map(|item| json!({ "id": item.id.as_ref(), "text": item.text.as_ref() }))
+                        .collect::<Vec<_>>(),
+                });
+                // Every file can report what belongs to all of them.
+                if !problems.contains(&found) {
+                    problems.push(found);
+                }
+            }
+        }
+        json_response(&json!({
+            "version": version,
+            "failing_steps": failing_steps,
+            "has_rule_checks": has_rule_checks,
+            "problems": limit_reply(problems.into()),
+        }))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Undo(pub WeakEntity<AgentServer>);
+
+/// Undoes everything that you did in a design for one message of the person,
+/// starting with the last one. If that would also undo later changes of others,
+/// Zee asks the person first.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct UndoInput {
+    /// The design, as `overview` names it.
+    design: String,
+}
+
+fn names_of(others: &[Author]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for author in others {
+        let name = match author {
+            Author::Person => "you".to_owned(),
+            Author::Agent(request) => format!("{} for another message", request.agent),
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.join(" and ")
+}
+
+impl McpServerTool for Undo {
+    type Input = UndoInput;
+    type Output = ();
+
+    const NAME: &'static str = "undo";
+
+    fn annotations(&self) -> ToolAnnotations {
+        annotations("Undo", false)
+    }
+
+    async fn run(
+        &self,
+        UndoInput { design }: UndoInput,
+        caller: Caller,
+        cx: &mut AsyncApp,
+    ) -> Result<ToolResponse<()>> {
+        let conversation = conversation(&self.0, &caller, cx)?;
+        let project = conversation.project()?;
+        let session = cx.update(|cx| find_design(&project, &design, cx))?;
+        let current = conversation.request(cx)?;
+        let request = session.read_with(cx, |session, _| {
+            session.last_request_of(&current.conversation).cloned()
+        });
+        let request = request.context("You have changed nothing here that can be undone.")?;
+        let mut allowed = Vec::new();
+        loop {
+            let undone = session.update(cx, |session, cx| {
+                session.undo_request(request.clone(), allowed.clone(), cx)
+            });
+            let undone = undone.await?;
+            if undone.others == allowed {
+                let steps = undone.steps;
+                return Ok(text_response(format!("Undid {steps} steps in {design}.")));
+            }
+            // Someone can make another change while the person decides, so what
+            // was allowed is compared again.
+            let question = format!(
+                "Undo {} steps in {design}, with later changes by {}",
+                undone.steps,
+                names_of(&undone.others)
+            );
+            conversation.ask(question, None, cx).await?;
+            allowed = undone.others;
+        }
+    }
+}
+
+impl Conversation {
+    /// What the agent does now belongs to the last message of the person.
+    fn request(&self, cx: &mut AsyncApp) -> Result<engineering_engine::AgentRequest> {
+        let thread = self.thread.as_ref().and_then(|thread| thread.upgrade());
+        let thread = thread.context("The conversation is closed.")?;
+        Ok(thread.read_with(cx, |thread, _| {
+            let messages = thread
+                .entries()
+                .iter()
+                .filter(|entry| matches!(entry, acp_thread::AgentThreadEntry::UserMessage(_)));
+            engineering_engine::AgentRequest {
+                agent: thread.connection().agent_id().0,
+                conversation: thread.session_id().to_string().into(),
+                number: messages.count() as u64,
+            }
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn test_notices_files_outside_the_project() {
+        let folders = [Arc::from(Path::new("/project"))];
+        let leaves = |value: Value| leaves_project(&value, &folders);
+        assert!(!leaves(json!({ "path": "/project/a.step", "at": [1, 2] })));
+        assert!(!leaves(json!({ "text": "1/2 in" })));
+        assert!(leaves(json!({ "path": "/etc/hosts" })));
+        assert!(leaves(json!({ "files": ["/project/../secret"] })));
+        assert!(leaves(json!({ "url": "https://example.com" })));
+    }
+
+    #[test]
+    fn test_finds_commands_by_name_first() {
+        let command = |name: &str, description: &str| CommandDefinition {
+            name: name.to_owned().into(),
+            title: "".into(),
+            description: description.to_owned().into(),
+            group: "".into(),
+            arguments: Value::Null,
+            read_only: false,
+        };
+        let commands = [
+            command("solid.extrude", "makes a hole or a boss"),
+            command("solid.hole", ""),
+            command("sketch.line", ""),
+        ];
+        let found = search_commands(commands.iter(), "hole", |_| true);
+        let names: Vec<_> = found.iter().map(|command| command.name.as_ref()).collect();
+        assert_eq!(names, ["solid.hole", "solid.extrude"]);
+    }
+}

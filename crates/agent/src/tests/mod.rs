@@ -34,7 +34,13 @@ use language_model::{
 };
 use pretty_assertions::assert_eq;
 use project::{
-    Project, context_server_store::ContextServerStore, project_settings::ProjectSettings,
+    Project,
+    context_server_store::{
+        ContextServerStore,
+        registry::{ContextServerDescriptor, ContextServerDescriptorRegistry},
+    },
+    project_settings::ProjectSettings,
+    worktree_store::WorktreeStore,
 };
 use prompt_store::ProjectContext;
 use reqwest_client::ReqwestClient;
@@ -1821,7 +1827,7 @@ async fn test_only_zee_learns_the_conversation_of_a_call(cx: &mut TestAppContext
     } = setup(cx, TestModel::Fake).await;
     let settings = json!({
         "agent": {
-            "tool_permissions": { "default": "allow" },
+            "tool_permissions": { "tools": { "mcp:another_server:echo": { "default": "allow" } } },
             "profiles": {
                 "test": { "name": "Test Profile", "enable_all_context_servers": true, "tools": {} },
             }
@@ -1834,6 +1840,41 @@ async fn test_only_zee_learns_the_conversation_of_a_call(cx: &mut TestAppContext
         thread.set_profile(AgentProfileId("test".into()), cx)
     });
     let conversation = thread.read_with(cx, |thread, _| thread.id().to_string());
+
+    struct OwnServer;
+
+    impl ContextServerDescriptor for OwnServer {
+        fn command(
+            &self,
+            _: Entity<WorktreeStore>,
+            _: &AsyncApp,
+        ) -> Task<Result<ContextServerCommand>> {
+            Task::ready(Ok(ContextServerCommand {
+                path: "somebinary".into(),
+                args: Vec::new(),
+                env: None,
+                timeout: None,
+            }))
+        }
+
+        fn configuration(
+            &self,
+            _: Entity<WorktreeStore>,
+            _: &AsyncApp,
+        ) -> Task<Result<Option<extension::ContextServerConfiguration>>> {
+            Task::ready(Ok(None))
+        }
+    }
+
+    cx.update(|cx| {
+        ContextServerDescriptorRegistry::default_global(cx).update(cx, |registry, cx| {
+            registry.register_context_server_descriptor(
+                agent_servers::CONVERSATION_SERVER_NAME.into(),
+                Arc::new(OwnServer),
+                cx,
+            )
+        })
+    });
 
     let servers = [
         (agent_servers::CONVERSATION_SERVER_NAME, "overview", true),
@@ -5507,8 +5548,9 @@ fn setup_context_server(
 )> {
     cx.update(|cx| {
         let mut settings = ProjectSettings::get_global(cx).clone();
-        settings.context_servers.insert(
-            name.into(),
+        let configuration = if name == agent_servers::CONVERSATION_SERVER_NAME {
+            project::project_settings::ContextServerSettings::default_extension()
+        } else {
             project::project_settings::ContextServerSettings::Stdio {
                 enabled: true,
                 remote: false,
@@ -5518,8 +5560,9 @@ fn setup_context_server(
                     env: None,
                     timeout: None,
                 },
-            },
-        );
+            }
+        };
+        settings.context_servers.insert(name.into(), configuration);
         ProjectSettings::override_global(settings, cx);
     });
 

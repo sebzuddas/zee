@@ -1,0 +1,33 @@
+# How agents work with this tool. A command follows the entry with its exact
+# name. Otherwise it follows the first of refused, outside, write, read, and
+# edit with a pattern that matches. A command without any entry asks.
+title = "Electrical CAD"
+engine = "Kelvin"
+extensions = ["kicad_sch", "kicad_pcb", "kicad_pro"]
+purpose = "KiCad schematics and circuit boards."
+
+[commands]
+read = [
+  "library_list", "library_items", "library_item", "library_search", "vcs_repository",
+  "vcs_status", "vcs_log", "vcs_diff", "vcs_branches", "vcs_changes", "calc_*", "summary",
+  "items", "item", "nets", "components", "layers",
+]
+edit = [
+  "board_*", "route_*", "schematic_*", "sch_*", "item_*", "sheet_*", "zone_*", "wire_*",
+  "bus_*", "label_*", "junction_*", "no_*", "net_*", "netclass_*", "constraints_*", "table_*",
+  "text_*", "pin_*", "pad_*", "shape_*", "line_*", "symbol_*", "footprint_*", "annotation_*",
+  "variant_*", "tuning_*", "design_*", "ds_*", "graphics_*", "image_*", "field_*", "grid_*",
+  "rule_*", "reference_*", "circuit_*", "custom_*", "clipboard_*", "erc_*", "drc_*",
+  "predefined_*", "teardrops_*", "mask_*", "component_classes_*", "layer_presets_*",
+]
+write = [
+  "*_export*", "*_save*", "*_plot*", "*library*", "*_create*", "lib_*", "project_*", "fab_*",
+  "plot_*", "bom_*", "library_*", "viewports_*", "footprint_import", "footprint_new", "footprint_delete",
+  "footprint_rename", "footprint_wizard", "drc_rules_set", "custom_rules_set",
+]
+outside = ["part_*", "partreel_*", "lceda_*", "pcm_*", "vcs_*", "sim_*", "terminal"]
+# Zee does these itself, or they run other commands, which would not be asked about.
+refused = [
+  "open", "save", "undo", "redo", "apply_batch", "preview_batch", "execute", "plugin", "render",
+  "save_unfinished", "recovery_*", "scene",
+]

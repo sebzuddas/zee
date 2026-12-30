@@ -277,6 +277,10 @@ impl EngineSession {
         })
     }
 
+    pub fn last_request_of(&self, conversation: &str) -> Option<&AgentRequest> {
+        self.authors.last_request_of(conversation)
+    }
+
     /// Undoes everything that an agent did for a request. Steps of others that
     /// came later go with it, so without `allowed` for exactly those steps this
     /// changes nothing and returns them.

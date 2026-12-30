@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AgentServer, Conversation, path_in_project};
 
-fn conversation(
+pub(crate) fn conversation(
     server: &WeakEntity<AgentServer>,
     caller: &Caller,
     cx: &mut AsyncApp,
@@ -39,17 +39,41 @@ fn open_designs(project: &Entity<Project>, cx: &App) -> Vec<(Arc<str>, Entity<En
         .collect()
 }
 
+pub(crate) fn find_design(
+    project: &Entity<Project>,
+    design: &str,
+    cx: &App,
+) -> Result<Entity<EngineSession>> {
+    let mut designs = open_designs(project, cx).into_iter();
+    let found = designs.find(|(path, _)| **path == *design);
+    let (_, session) = found.with_context(|| {
+        format!("{design} is not open. The tool `overview` lists the open designs.")
+    })?;
+    Ok(session)
+}
+
 #[derive(Clone)]
 pub(crate) struct Overview(pub WeakEntity<AgentServer>);
 
 /// Lists the engineering designs that are open in Zee, such as parts, boards,
-/// and simulations. Start here.
+/// and simulations, and the workbenches. Start here. Then read the skill of the
+/// workbench with `read_skill`.
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct OverviewInput {}
 
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct OverviewOutput {
     designs: Vec<OpenDesign>,
+    workbenches: Vec<Workbench>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Workbench {
+    workbench: String,
+    purpose: String,
+    engine: String,
+    /// The files that it opens.
+    extensions: Vec<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -106,7 +130,21 @@ impl McpServerTool for Overview {
                 })
                 .collect()
         });
-        let output = OverviewOutput { designs };
+        let workbenches = self.0.read_with(cx, |server, _| {
+            let tools = server.tools.iter();
+            tools
+                .map(|tool| Workbench {
+                    workbench: tool.title.clone(),
+                    purpose: tool.purpose.clone(),
+                    engine: tool.engine.clone(),
+                    extensions: tool.extensions.clone(),
+                })
+                .collect()
+        })?;
+        let output = OverviewOutput {
+            designs,
+            workbenches,
+        };
         Ok(ToolResponse {
             content: vec![ToolResponseContent::Text {
                 text: serde_json::to_string(&output)?,
@@ -150,14 +188,8 @@ impl McpServerTool for Save {
     ) -> Result<ToolResponse<()>> {
         let conversation = conversation(&self.0, &caller, cx)?;
         let project = conversation.project()?;
-        let session = cx.update(|cx| {
-            let mut designs = open_designs(&project, cx).into_iter();
-            designs.find(|(path, _)| **path == *design)
-        });
-        let (_, session) = session.with_context(|| {
-            format!("{design} is not open. The tool `overview` lists the open designs.")
-        })?;
-        conversation.ask(format!("Save {design}"), cx).await?;
+        let session = cx.update(|cx| find_design(&project, &design, cx))?;
+        conversation.ask(format!("Save {design}"), None, cx).await?;
         let saved = session.update(cx, |session, cx| session.save(SaveMode::Checked, cx));
         let saved = saved.await?;
         let mut text = format!("Saved {design}.");

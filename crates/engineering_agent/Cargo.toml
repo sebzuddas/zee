@@ -17,6 +17,7 @@ acp_thread.workspace = true
 agent-client-protocol.workspace = true
 agent_servers.workspace = true
 anyhow.workspace = true
+assets.workspace = true
 collections.workspace = true
 context_server.workspace = true
 engineering_engine.workspace = true
@@ -28,6 +29,7 @@ project.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 util.workspace = true
 uuid.workspace = true
 
@@ -38,3 +40,4 @@ gpui = { workspace = true, features = ["test-support"] }
 project = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
 smol.workspace = true
+tempfile.workspace = true

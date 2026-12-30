@@ -216,6 +216,13 @@ impl Design {
     ) {
         if !self.is_dirty(cx) {
             self.reservation = None;
+        } else if self.reservation.is_none() {
+            // An agent or another view made the change.
+            let project = self.project.read(cx);
+            match project.reserve_local_edit(&self.project_path, cx) {
+                Ok(reservation) => self.reservation = Some(reservation),
+                Err(error) => log::debug!("the file is not kept from text editors: {error:#}"),
+            }
         }
         cx.emit(match event {
             SessionEvent::DesignChanged => DesignEvent::Changed,

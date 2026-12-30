@@ -1,6 +1,8 @@
 //! The MCP server through which agents work with the engineering tools of Zee.
 
 mod bridge;
+mod command_tools;
+mod tool_folder;
 mod tools;
 
 use std::{path::PathBuf, sync::Arc};
@@ -31,6 +33,8 @@ use project::{
 };
 use util::ResultExt as _;
 use uuid::Uuid;
+
+use tool_folder::ToolFolder;
 
 pub use bridge::run_bridge;
 
@@ -78,6 +82,7 @@ impl ContextServerDescriptor for SharedConnection {
 
 struct AgentServer {
     server: Option<McpServer>,
+    tools: Vec<ToolFolder>,
     /// By the token that a conversation gives with its connection.
     conversations: HashMap<String, Conversation>,
     /// The token of the connection that the conversations of Zed's own agent
@@ -98,6 +103,7 @@ impl AgentServer {
     fn new(cx: &mut Context<Self>) -> Self {
         Self {
             server: None,
+            tools: ToolFolder::built_in().log_err().unwrap_or_default(),
             conversations: HashMap::default(),
             shared_token: Uuid::new_v4().to_string(),
             threads: HashMap::default(),
@@ -136,6 +142,11 @@ impl AgentServer {
                 });
                 server.add_tool(tools::Overview(this.clone()));
                 server.add_tool(tools::Save(this.clone()));
+                server.add_tool(command_tools::ReadSkill(this.clone()));
+                server.add_tool(command_tools::FindCommands(this.clone()));
+                server.add_tool(command_tools::RunCommands(this.clone()));
+                server.add_tool(command_tools::Check(this.clone()));
+                server.add_tool(command_tools::Undo(this.clone()));
                 let started = this.update(cx, |this, cx| {
                     let socket = server.socket_path().to_owned();
                     this.server = Some(server);
@@ -238,7 +249,12 @@ impl Conversation {
 
     /// Asks the person in the conversation. Harnesses differ in what they ask
     /// about, so Zee does not rely on them.
-    async fn ask(&self, question: String, cx: &mut AsyncApp) -> Result<()> {
+    async fn ask(
+        &self,
+        question: String,
+        details: Option<serde_json::Value>,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
         let thread = self.thread.as_ref().and_then(|thread| thread.upgrade());
         let thread = thread.context("The conversation is closed, so nobody can allow this.")?;
         let id = acp::ToolCallId::new(format!("zee-{}", Uuid::new_v4()));
@@ -256,7 +272,9 @@ impl Conversation {
         ]);
         let answer = thread.update(cx, |thread, cx| {
             thread.request_tool_call_update_authorization(
-                acp::ToolCallUpdate::new(id.clone()).title(question),
+                acp::ToolCallUpdate::new(id.clone())
+                    .title(question)
+                    .raw_input(details),
                 options,
                 AuthorizationKind::PermissionGrant,
                 cx,
@@ -298,7 +316,10 @@ mod tests {
     use std::{path::Path, rc::Rc, time::Duration};
 
     use acp_thread::{AgentConnection as _, SelectedPermissionOutcome, StubAgentConnection};
-    use engineering_engine::{EngineSession, fake::FakeEngine};
+    use engineering_engine::{
+        EngineAdapter, EngineSession, EngineStatus, fake::FakeEngine, kelvin::Kelvin,
+        solidcraft::SolidCraft,
+    };
     use gpui::TestAppContext;
     use net::async_net::UnixStream;
     use project::FakeFs;
@@ -374,42 +395,60 @@ mod tests {
         panic!("nobody was asked");
     }
 
+    struct Setup {
+        server: Entity<AgentServer>,
+        thread: Entity<AcpThread>,
+        socket: PathBuf,
+        token: String,
+    }
+
+    impl Setup {
+        async fn new(folder: &Path, cx: &mut TestAppContext) -> Self {
+            cx.executor().allow_parking();
+            cx.update(|cx| {
+                let settings = SettingsStore::test(cx);
+                cx.set_global(settings);
+            });
+            let files = FakeFs::new(cx.executor());
+            files.insert_tree(folder, json!({ "plate.sc": "" })).await;
+            let project = Project::test(files, [folder], cx).await;
+            let server = cx.new(AgentServer::new);
+            for _ in 0..200 {
+                cx.run_until_parked();
+                if server.read_with(cx, |server, _| server.server.is_some()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let own = server.update(cx, |server, cx| server.connect(&project, cx).unwrap());
+            let command = own.configuration.command().unwrap().clone();
+            let stub = Rc::new(StubAgentConnection::new());
+            let thread =
+                cx.update(|cx| stub.new_session(project.clone(), PathList::new(&[folder]), cx));
+            let thread = thread.await.unwrap();
+            cx.update(|cx| (own.opened)(&thread, cx));
+            Self {
+                server,
+                thread,
+                socket: PathBuf::from(&command.args[1]),
+                token: command.env.unwrap()[bridge::TOKEN_VARIABLE].clone(),
+            }
+        }
+    }
+
     #[gpui::test]
     async fn test_an_agent_sees_designs_and_asks_before_it_saves(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        cx.update(|cx| {
-            let settings = SettingsStore::test(cx);
-            cx.set_global(settings);
-        });
-        let files = FakeFs::new(cx.executor());
-        files
-            .insert_tree("/project", json!({ "plate.sc": "" }))
-            .await;
-        let project = Project::test(files, [Path::new("/project")], cx).await;
+        let Setup {
+            server,
+            thread,
+            socket,
+            token,
+        } = Setup::new(Path::new("/project"), cx).await;
         let open = |file: &str, cx: &mut App| {
             EngineSession::for_project(Arc::new(FakeEngine::default()), Path::new(file).into(), cx)
         };
         let (plate, _elsewhere) =
             cx.update(|cx| (open("/project/plate.sc", cx), open("/other/secret.sc", cx)));
-
-        let server = cx.new(AgentServer::new);
-        for _ in 0..200 {
-            cx.run_until_parked();
-            if server.read_with(cx, |server, _| server.server.is_some()) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let own = server.update(cx, |server, cx| server.connect(&project, cx).unwrap());
-        let command = own.configuration.command().unwrap().clone();
-        let socket = PathBuf::from(&command.args[1]);
-        let token = command.env.unwrap()[bridge::TOKEN_VARIABLE].clone();
-        let stub = Rc::new(StubAgentConnection::new());
-        let thread = cx.update(|cx| {
-            stub.new_session(project.clone(), PathList::new(&[Path::new("/project")]), cx)
-        });
-        let thread = thread.await.unwrap();
-        cx.update(|cx| (own.opened)(&thread, cx));
 
         let mut client = Client::new(&socket, &token).await;
         let hello = json!({
@@ -420,7 +459,7 @@ mod tests {
         client.ask("initialize", hello).await;
         assert_eq!(client.reply().await["serverInfo"]["name"], "zee");
         client.ask("tools/list", json!({})).await;
-        assert_eq!(client.reply().await["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(client.reply().await["tools"].as_array().unwrap().len(), 7);
 
         client.call("overview", json!({})).await;
         let overview = client.reply().await["structuredContent"].take();
@@ -453,5 +492,153 @@ mod tests {
         stranger.call("overview", json!({})).await;
         assert_eq!(stranger.reply().await["isError"], true);
         drop(plate);
+    }
+
+    /// `script/zee test` passes the paths of the engines. Without them, tests
+    /// with real engines are skipped.
+    fn executable(variable: &str) -> Option<PathBuf> {
+        let executable = std::env::var_os(variable).map(PathBuf::from);
+        if executable.is_none() {
+            eprintln!("skipped: {variable} is not set");
+        }
+        executable
+    }
+
+    async fn wait_until_ready(session: &Entity<EngineSession>, cx: &mut TestAppContext) {
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            match session.read_with(cx, |session, _| session.status().clone()) {
+                EngineStatus::Ready => return,
+                EngineStatus::Failed(problem) => panic!("{problem}"),
+                EngineStatus::Starting => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        panic!("the engine did not start");
+    }
+
+    fn text(reply: &Value) -> &str {
+        reply["content"][0]["text"].as_str().unwrap()
+    }
+
+    fn read(reply: &Value) -> Value {
+        assert_eq!(reply["isError"], false, "{reply}");
+        serde_json::from_str(text(reply)).unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_an_agent_changes_a_part(cx: &mut TestAppContext) {
+        let Some(executable) = executable("ZEE_SOLIDCRAFT") else {
+            return;
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let file = folder.join("plate.sc");
+        let setup = Setup::new(&folder, cx).await;
+        let engine = SolidCraft::new(executable, file.clone());
+        engine
+            .create_design(&cx.background_executor.clone())
+            .await
+            .unwrap();
+        let session =
+            cx.update(|cx| EngineSession::for_project(Arc::new(engine), file.clone().into(), cx));
+        wait_until_ready(&session, cx).await;
+        let mut agent = Client::new(&setup.socket, &setup.token).await;
+        let run = |commands: Value| json!({ "design": "plate.sc", "commands": commands });
+
+        let search = json!({ "design": "plate.sc", "search": "extrude" });
+        agent.call("find_commands", search).await;
+        let found = read(&agent.reply().await);
+        assert_eq!(found["commands"][0]["command"], "solid.extrude");
+        assert_eq!(found["commands"][0]["asks"], false);
+
+        let height = async |agent: &mut Client| {
+            let commands = json!([{ "command": "inspect_design" }]);
+            agent.call("run_commands", run(commands)).await;
+            let reply = read(&agent.reply().await);
+            let bodies = &reply["replies"][0]["reply"];
+            let bodies = bodies.get("result").unwrap_or(bodies);
+            bodies["bodies"].to_string()
+        };
+        let build = json!([
+            { "command": "solid.box", "arguments": { "length": 60, "width": 40, "height": 8 } },
+            { "command": "timeline.edit", "arguments": { "feature": "Box1", "set": { "height": "12" } } },
+        ]);
+        agent.call("run_commands", run(build)).await;
+        let reply = read(&agent.reply().await);
+        assert_eq!(reply["has_unsaved_changes"], true, "{reply}");
+        assert_eq!(reply["replies"][1]["error"], Value::Null, "{reply}");
+        let bodies = height(&mut agent).await;
+        assert!(bodies.contains("12.0"), "{bodies}");
+
+        let refused = json!([{ "command": "batch" }]);
+        agent.call("run_commands", run(refused)).await;
+        assert_eq!(agent.reply().await["isError"], true);
+
+        let exported = folder.join("plate.step");
+        let export = json!([{ "command": "file.export", "arguments": { "path": exported } }]);
+        for is_allowed in [false, true] {
+            agent.call("run_commands", run(export.clone())).await;
+            answer(&setup.thread, is_allowed, cx).await;
+            assert_eq!(agent.reply().await["isError"], !is_allowed);
+            assert_eq!(exported.exists(), is_allowed);
+        }
+
+        agent.call("check", json!({ "design": "plate.sc" })).await;
+        assert_eq!(read(&agent.reply().await)["failing_steps"], json!([]));
+
+        // A later change of the person is not undone without asking.
+        let arguments = json!({ "length": 5, "width": 5, "height": 5, "corner": [100, 0, 0] });
+        let changed = session.update(cx, |session, cx| session.run("solid.box", arguments, cx));
+        changed.await.unwrap();
+        agent.call("undo", json!({ "design": "plate.sc" })).await;
+        answer(&setup.thread, false, cx).await;
+        assert_eq!(agent.reply().await["isError"], true);
+        let steps = |cx: &mut TestAppContext| {
+            session.read_with(cx, |session, _| {
+                session.state().history.as_ref().unwrap().steps.len()
+            })
+        };
+        assert_eq!(steps(cx), 2);
+        agent.call("undo", json!({ "design": "plate.sc" })).await;
+        answer(&setup.thread, true, cx).await;
+        assert_eq!(text(&agent.reply().await), "Undid 3 steps in plate.sc.");
+        assert_eq!(steps(cx), 0);
+    }
+
+    /// A new version of an engine can bring commands that Zee does not know.
+    #[gpui::test]
+    async fn test_every_command_has_a_permission(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (Some(solidcraft), Some(kelvin)) =
+            (executable("ZEE_SOLIDCRAFT"), executable("ZEE_KELVIN"))
+        else {
+            return;
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let part = folder.join("a.sc");
+        let solidcraft = SolidCraft::new(solidcraft, part.clone());
+        let executor = cx.background_executor.clone();
+        solidcraft.create_design(&executor).await.unwrap();
+        let board = folder.join("b.kicad_pro");
+        let kelvin = Kelvin::new(kelvin);
+        let board = kelvin.create_project(&board, &executor).await.unwrap();
+        let tools = ToolFolder::built_in().unwrap();
+        let engines: [(Arc<dyn EngineAdapter>, _); 2] =
+            [(Arc::new(solidcraft), part), (Arc::new(kelvin), board)];
+        for (engine, file) in engines {
+            let name = engine.name();
+            let session = cx.new(|cx| EngineSession::new(engine, file.into(), cx));
+            wait_until_ready(&session, cx).await;
+            let tool = tools.iter().find(|tool| tool.engine == *name).unwrap();
+            let commands = session.read_with(cx, |session, _| session.commands().clone());
+            assert!(commands.len() > 100, "{name}");
+            let unknown: Vec<_> = commands
+                .iter()
+                .filter(|command| tool.permission(&command.name, command.read_only).is_none())
+                .map(|command| command.name.as_ref())
+                .collect();
+            assert!(unknown.is_empty(), "{name}: {unknown:?}");
+        }
     }
 }

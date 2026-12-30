@@ -66,6 +66,19 @@ impl Authors {
         self.undo_depth = undo_depth;
     }
 
+    /// The last request of a conversation that has something left to undo.
+    pub fn last_request_of(&self, conversation: &str) -> Option<&AgentRequest> {
+        let undoable = self.steps.get(..self.undo_depth).unwrap_or(&self.steps);
+        undoable
+            .iter()
+            .rev()
+            .flatten()
+            .find_map(|author| match author {
+                Author::Agent(request) if request.conversation == *conversation => Some(request),
+                Author::Agent(_) | Author::Person => None,
+            })
+    }
+
     pub fn undo_of(&self, request: &AgentRequest) -> RequestUndo {
         let is_own = |author: &Author| matches!(author, Author::Agent(own) if own == request);
         let undoable = self.steps.get(..self.undo_depth).unwrap_or(&self.steps);
