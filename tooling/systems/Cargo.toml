@@ -1,0 +1,27 @@
+[package]
+name = "zee-systems"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "Keeps the system model of a project and its documents in step for Zee, without a window"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+simulator_kit = { path = "../simulator_kit" }
+# The standard library of SysML is under the EPL-2.0 and must stay out of this
+# program: `sysmlv2-stdlib` and what depends on it cannot be used here. The build
+# script installs the library as files beside the program.
+sysmlv2-model = "=0.2.0"
+sysmlv2-semantics = "=0.2.0"
+sysmlv2-syntax = "=0.2.0"
+toml = "0.9"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+opt-level = 2
+
+[workspace]

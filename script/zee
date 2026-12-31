@@ -43,6 +43,9 @@ use_engines() {
     tooling/studies/build
     ZEE_STUDIES="${ZEE_STUDIES:-$(tooling/studies/build --path)}"
     export ZEE_STUDIES
+    tooling/systems/build
+    ZEE_SYSTEMS="${ZEE_SYSTEMS:-$(tooling/systems/build --path)}"
+    export ZEE_SYSTEMS
 }
 
 command="${1:-}"

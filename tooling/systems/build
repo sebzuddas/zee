@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+
+# Builds the program behind systems engineering, outside Zee's own target folder so
+# that Zee builds never compile it. Does nothing when the result is current.
+#
+# The standard library of SysML is under the EPL-2.0, which cannot be part of a
+# program under the GPL. It is installed as it was published, as files beside the
+# program, with its license.
+
+set -euo pipefail
+
+library_version="0.1.1"
+library_checksum="8db93c94da67d55a79a1dc0c88d48eac4703d4340eb99f6354b483ab23ce8bde"
+
+here="$(cd "$(dirname "$0")" && pwd)"
+root="${ZEE_TOOLING_DIR:-$HOME/Library/Caches/zee-tooling}"
+sources="$(cd "$here" && cat build Cargo.toml Cargo.lock src/*.rs ../simulator_kit/Cargo.toml ../simulator_kit/src/* | shasum -a 256 | cut -c1-12)"
+folder="$root/bin/zee-systems-$sources"
+output="$folder/zee-systems"
+
+if [[ "${1:-}" == "--path" ]]; then
+    echo "$output"
+    exit 0
+fi
+
+if [[ -x "$output" ]]; then
+    echo "The systems program is current: $output"
+    exit 0
+fi
+
+mkdir -p "$root/bin"
+partial="$(mktemp -d "$root/bin/systems.XXXXXX")"
+trap 'rm -rf "${partial:?}"' EXIT
+
+archive="$partial/library.crate"
+curl --fail --silent --show-error --location --output "$archive" \
+    "https://static.crates.io/crates/sysmlv2-stdlib/$library_version/download"
+echo "$library_checksum  $archive" | shasum -a 256 --check --quiet
+mkdir "$partial/unpacked" "$partial/program"
+tar -xzf "$archive" -C "$partial/unpacked" --strip-components 1
+mv "$partial/unpacked/library" "$partial/program/sysml-library"
+cp "$partial/unpacked/"{LICENSE*,NOTICE*} "$partial/program/sysml-library/"
+
+export CARGO_TARGET_DIR="$root/zee-systems"
+export ZEE_SYSML_LIBRARY="$partial/program/sysml-library"
+cd "$here"
+cargo test --locked --release
+cargo build --locked --release
+
+cp "$CARGO_TARGET_DIR/release/zee-systems" "$partial/program/"
+mv "$partial/program" "$folder"
+echo "Built $output"

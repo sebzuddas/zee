@@ -92,6 +92,17 @@ pub const HEAT_ESTIMATES: Program = Program {
     empty_design: "{\n  \"version\": 1\n}\n",
 };
 
+pub const SYSTEMS: Program = Program {
+    name: "Zee Systems",
+    variable: "ZEE_SYSTEMS",
+    executable: "zee-systems",
+    source: "systems",
+    recovery_folder: "systems_recovery",
+    document_kind: "system",
+    // The first change writes the package that everything goes into.
+    empty_design: "",
+};
+
 impl Program {
     /// Writes an empty design to a file, which must not exist.
     pub fn create_design(&self, file: &Path) -> Result<()> {
