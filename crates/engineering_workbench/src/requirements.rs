@@ -1,14 +1,18 @@
 //! What connects designs to the requirements of a project, wherever those are
 //! kept: linking something in a design to one, and measuring designs for them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use engineering_engine::EngineSession;
-use gpui::{App, AsyncApp, Entity, FocusHandle, Global, SharedString, Task, Window, actions};
+use gpui::{
+    App, AsyncApp, Entity, FocusHandle, Global, SharedString, Task, WeakEntity, Window, actions,
+};
 use project::{Project, ProjectPath};
 use serde_json::Value;
 use settings::Measure;
+use ui::ContextMenu;
+use util::ResultExt as _;
 use workspace::Workspace;
 
 use crate::MenuChoice;
@@ -28,15 +32,14 @@ pub struct Reading {
     pub arguments: Value,
 }
 
-/// Something in a design that a person wants to link to a requirement.
+/// A file, or something in a design, that a person wants to link to a requirement.
 #[derive(Clone)]
 pub struct LinkTarget {
-    pub session: Entity<EngineSession>,
     pub abs_path: PathBuf,
     pub name: SharedString,
-    /// Lets the workbench find it again.
-    pub reference: Value,
-    pub reading: Option<Reading>,
+    /// Lets the workbench find it again. A whole file has none.
+    pub reference: Option<Value>,
+    pub reading: Option<(Entity<EngineSession>, Reading)>,
 }
 
 /// The workbench that keeps the requirements of a project.
@@ -72,6 +75,42 @@ pub fn link_to_requirement(focus_handle: &FocusHandle) -> MenuChoice {
     MenuChoice::new("Link to Requirement…", move |window, cx| {
         window.focus(&focus_handle, cx);
         focus_handle.dispatch_action(&LinkToRequirement, window, cx);
+    })
+}
+
+/// Whether a person can link a whole file: the project has requirements, and the
+/// file is not where they are kept.
+pub fn can_link_file(abs_path: &Path, project: &Project, cx: &App) -> bool {
+    let Some(keeper) = RequirementKeeper::get(cx) else {
+        return false;
+    };
+    let systems = (keeper.files)(project, cx).into_iter();
+    let mut systems = systems
+        .filter_map(|it| project.absolute_path(&it, cx))
+        .peekable();
+    systems.peek().is_some() && systems.all(|it| it != abs_path)
+}
+
+pub fn add_file_link(
+    menu: ContextMenu,
+    abs_path: PathBuf,
+    workspace: WeakEntity<Workspace>,
+) -> ContextMenu {
+    menu.entry("Link to Requirement…", None, move |window, cx| {
+        let Some(keeper) = RequirementKeeper::get(cx) else {
+            return;
+        };
+        let name = abs_path.file_name().unwrap_or_default().to_string_lossy();
+        let target = LinkTarget {
+            name: name.into_owned().into(),
+            abs_path: abs_path.clone(),
+            reference: None,
+            reading: None,
+        };
+        let linked = workspace.update(cx, |workspace, cx| {
+            (keeper.link)(target, workspace, window, cx)
+        });
+        linked.log_err();
     })
 }
 

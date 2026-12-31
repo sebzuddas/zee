@@ -1314,6 +1314,9 @@ impl ProjectPanel {
                 self.combinations(&project_path, cx)
             };
             let design_file = worktree.absolutize(&entry.path);
+            let linked_file = design_file.clone();
+            let can_link = !is_dir
+                && engineering_workbench::can_link_file(&linked_file, self.project.read(cx), cx);
             let project = self.project.clone();
             let design_path = project_path.clone();
             let this = cx.weak_entity();
@@ -1342,7 +1345,13 @@ impl ProjectPanel {
                 } else {
                     menu
                 };
-                let menu = if has_own_entries || has_designs || is_design {
+                let menu = if can_link {
+                    let workspace = self.workspace.clone();
+                    engineering_workbench::add_file_link(menu, linked_file, workspace)
+                } else {
+                    menu
+                };
+                let menu = if has_own_entries || has_designs || is_design || can_link {
                     menu.separator()
                 } else {
                     menu

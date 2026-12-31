@@ -426,11 +426,10 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
                     return workspace.show_design_notice(message.into(), cx);
                 };
                 let target = LinkTarget {
-                    session,
                     abs_path,
                     name: item.name,
-                    reference: item.reference,
-                    reading: item.reading,
+                    reference: Some(item.reference),
+                    reading: item.reading.map(|reading| (session, reading)),
                 };
                 (keeper.link)(target, workspace, window, cx);
             })

@@ -195,8 +195,8 @@ async fn link_to_chosen(
     let system = system.context("The system closed.")?;
 
     let mut measure = None;
-    if let Some(reading) = target.reading.filter(|_| kind == ItemKind::Requirement) {
-        let numbers = target.session.update(cx, |session, cx| {
+    if let Some((session, reading)) = target.reading.filter(|_| kind == ItemKind::Requirement) {
+        let numbers = session.update(cx, |session, cx| {
             session.query(reading.command, reading.arguments.clone(), cx)
         });
         let numbers = numbers_in(&numbers.await?);
@@ -234,7 +234,7 @@ async fn link_to_chosen(
         "item": key,
         "file": target.abs_path,
         "name": target.name,
-        "reference": target.reference.to_string(),
+        "reference": target.reference.map(|it| it.to_string()),
         "measure": measure,
     });
     add_link(project, &system, link, cx).await?;
@@ -246,7 +246,7 @@ async fn link_to_chosen(
         }
         workspace.show_design_notice(
             match is_measured {
-                true => "Type its limits under In Designs, and then click Check.".into(),
+                true => "Type its limits under Designs and Files, and then click Check.".into(),
                 false => format!("{} is linked.", target.name),
             },
             cx,

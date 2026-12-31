@@ -229,7 +229,7 @@ impl SystemsCanvas {
             small("Right-click something in a design and choose Link to Requirement.")
                 .color(Color::Placeholder)
         });
-        section("In Designs")
+        section("Designs and Files")
             .children(rows)
             .children(hint)
             .into_any_element()
@@ -239,11 +239,17 @@ impl SystemsCanvas {
         let shown = link.clone();
         let go = Button::new(
             SharedString::from(format!("design-{index}")),
-            format!("{} in {}", link.name, link.file),
+            match link.reference {
+                Some(_) => format!("{} in {}", link.name, link.file),
+                None => link.file.to_string(),
+            },
         )
         .label_size(LabelSize::Small)
         .color(Color::Accent)
-        .tooltip(Tooltip::text("Go to It in Its Design"))
+        .tooltip(Tooltip::text(match link.reference {
+            Some(_) => "Go to It in Its Design",
+            None => "Open This File",
+        }))
         .on_click(cx.listener(move |_, _, window, cx| {
             let Some(workspace) = Workspace::for_window(window, cx) else {
                 return;

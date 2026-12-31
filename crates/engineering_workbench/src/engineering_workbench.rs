@@ -73,8 +73,8 @@ pub use project_bill::{BillSource, BuiltDesign, ProjectBill, open_project_bill};
 #[cfg(target_os = "macos")]
 pub use quit::ask_before_quitting;
 pub use requirements::{
-    LinkTarget, LinkToRequirement, Reading, RequirementKeeper, beyond_limits, link_to_requirement,
-    numbers_in, read_measure, shown_number,
+    LinkTarget, LinkToRequirement, Reading, RequirementKeeper, add_file_link, beyond_limits,
+    can_link_file, link_to_requirement, numbers_in, read_measure, shown_number,
 };
 pub use scope::{Plot, Scope, render_scopes};
 pub use search_picker::{SearchChoice, SearchPicker, search_picker};

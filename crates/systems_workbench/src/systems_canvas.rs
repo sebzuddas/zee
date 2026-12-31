@@ -1676,14 +1676,16 @@ mod tests {
             .cx
             .update(|window, cx| workspace::Workspace::for_window(window, cx).unwrap());
         let target = engineering_workbench::LinkTarget {
-            session: session.clone(),
             abs_path: arm.clone(),
             name: "Arm".into(),
-            reference: read.clone(),
-            reading: Some(engineering_workbench::Reading {
-                command: "read_mechanism",
-                arguments: read,
-            }),
+            reference: Some(read.clone()),
+            reading: Some((
+                session.clone(),
+                engineering_workbench::Reading {
+                    command: "read_mechanism",
+                    arguments: read,
+                },
+            )),
         };
         workspace.update_in(system.cx, |workspace, window, cx| {
             (crate::link::KEEPER.link)(target, workspace, window, cx);
@@ -1735,6 +1737,58 @@ mod tests {
         system.wait_until("it fails", |it| {
             let result = it.result_of("R-1").unwrap();
             status(it, "R-1") == Status::Failed && result.note.contains("not at least 40")
+        });
+    }
+
+    #[gpui::test]
+    async fn test_a_whole_file_is_linked(cx: &mut TestAppContext) {
+        let Some(mut system) = open_system(cx).await else {
+            return;
+        };
+        let requirement = json!({ "kind": "requirement", "statement": "It shall start." });
+        system.change("add_item", requirement);
+        system.wait_until("the requirement is there", |it| it.item("R-1").is_some());
+        let code = system.file.with_file_name("start.rs");
+        std::fs::write(&code, "fn start() {}").unwrap();
+        let project = system.project.clone();
+        let can_link = |file: &std::path::Path, cx: &mut VisualTestContext| {
+            project.read_with(cx, |project, cx| {
+                engineering_workbench::can_link_file(file, project, cx)
+            })
+        };
+        system.cx.update(|_, cx| crate::link::KEEPER.register(cx));
+        assert!(can_link(&code, system.cx));
+        assert!(!can_link(&system.file.clone(), system.cx));
+
+        let workspace = system
+            .cx
+            .update(|window, cx| workspace::Workspace::for_window(window, cx).unwrap());
+        let target = engineering_workbench::LinkTarget {
+            abs_path: code.clone(),
+            name: "start.rs".into(),
+            reference: None,
+            reading: None,
+        };
+        system.cx.update(|_, cx| {
+            engineering_workbench::register_discipline(DISCIPLINE, None, cx);
+        });
+        workspace.update_in(system.cx, |workspace, window, cx| {
+            (crate::link::KEEPER.link)(target, workspace, window, cx);
+        });
+        assert!(modal_is_open(&mut system));
+        system.enter();
+        system.wait_until("the file is linked", |it| {
+            it.designs_of("R-1").any(|it| it.reference.is_none())
+        });
+        let status = |it: &SystemView| it.status(it.item("R-1").unwrap());
+        let passed = json!({
+            "item": "R-1", "passed": true, "note": "Read it.", "by": "A", "at": "today",
+        });
+        system.change("record_result", passed);
+        system.wait_until("it passes", |it| status(it) == Status::Passed);
+        std::fs::write(&code, "fn start() { stop() }").unwrap();
+        system.wait_until("the change is noticed", |it| {
+            status(it) == Status::OutOfDate
         });
     }
 

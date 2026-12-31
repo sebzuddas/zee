@@ -14227,6 +14227,43 @@ async fn test_clicking_an_incompatible_file_offers_workbenches(cx: &mut gpui::Te
 }
 
 #[gpui::test]
+async fn test_files_are_linked_to_requirements(cx: &mut gpui::TestAppContext) {
+    init_test_with_editor(cx);
+    let tree = json!({ "system.sysml": "", "notes.txt": "" });
+    let window_size = size(px(800.), px(600.));
+    let (panel, mut cx) = open_panel_with_tree(tree, window_size, cx).await;
+    let cx = &mut cx;
+    let offers = |file: &str, cx: &mut VisualTestContext| {
+        select_path(&panel, &format!("root/{file}"), cx);
+        panel.update_in(cx, |panel, window, cx| {
+            let entry = panel.selection.unwrap().entry_id;
+            let place = ContextMenuPlacement::AtMouse(gpui::point(px(10.), px(10.)));
+            panel.deploy_context_menu(place, entry, window, cx);
+        });
+        cx.run_until_parked();
+        cx.debug_bounds("MENU_ITEM-Link to Requirement…").is_some()
+    };
+    assert!(!offers("notes.txt", cx), "nothing keeps requirements yet");
+    cx.update(|_, cx| {
+        engineering_workbench::RequirementKeeper {
+            files: |project, cx| {
+                let worktree = project.visible_worktrees(cx).next().unwrap().read(cx);
+                let path = util::rel_path::rel_path("system.sysml").into();
+                vec![ProjectPath {
+                    worktree_id: worktree.id(),
+                    path,
+                }]
+            },
+            link: |_, _, _, _| {},
+            show: |_, _, _, _| gpui::Task::ready(Ok(false)),
+        }
+        .register(cx)
+    });
+    assert!(offers("notes.txt", cx));
+    assert!(!offers("system.sysml", cx));
+}
+
+#[gpui::test]
 async fn test_open_with_lists_the_other_workbenches(cx: &mut gpui::TestAppContext) {
     init_test_with_editor(cx);
     let window_size = size(px(800.), px(600.));
