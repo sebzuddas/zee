@@ -556,7 +556,7 @@
     <paragraph>Version 1 opens, views, edits, checks, and saves schematics and boards through Kelvin. An agent working on the same open design was planned as its last step; the release AGENTS below replaces that step. The <reference href="v1-plan.md">version 1 plan</reference> lists the milestones and what each must demonstrate.</paragraph>
     <paragraph>Not in version 1, though some of it was added since: interactive track routing, 3D views, library editors, adding libraries and importing parts, fabrication viewing, simulation, the Plugin and Content Manager, and Mechanical CAD. Their requirements above stand for later releases.</paragraph>
   </release>
-  <release id="AGENTS" title="Agents use every workbench" platform="macOS" progress="in-progress" remaining="The first complete test: a bracket for an existing board, designed by an agent. The limits that AG-06, AG-07, and AG-17 name.">
+  <release id="AGENTS" title="Agents use every workbench" platform="macOS" progress="in-progress" remaining="The limits that AG-06, AG-07, and AG-17 name. The first complete test is done: Codex designed a bracket for an existing board, and separate measurements confirmed it.">
     <paragraph>An agent of the person's choice measures, edits, checks, and simulates designs in every engineering workbench through the agent server. It covers AG-01 to AG-07 and AG-10 to AG-17. The <reference href="agent-plan.md">plan for the agent interface</reference> lists the milestones and what each must demonstrate.</paragraph>
     <paragraph>Not in this release: building tools with an agent (AG-08 and AG-09), previews to accept first (AG-18), and undoing certain steps of a request (AG-19).</paragraph>
   </release>
