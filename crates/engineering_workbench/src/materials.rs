@@ -139,7 +139,7 @@ pub fn open_material_library(
     materials.update(cx, |materials, cx| materials.read_again(cx));
     let open = workspace.items_of_type::<MaterialLibrary>(cx).next();
     if let Some(open) = open {
-        workspace.activate_item(&open, true, true, window, cx);
+        workspace.reveal_item(&open, window, cx);
         return open;
     }
     let library = cx.new(|cx| MaterialLibrary::new(materials, window, cx));

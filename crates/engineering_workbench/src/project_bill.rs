@@ -560,7 +560,7 @@ pub fn open_project_bill(
         .items_of_type::<ProjectBill>(cx)
         .find(|bill| bill.read(cx).source.worktree == source.worktree);
     if let Some(bill) = open {
-        workspace.activate_item(&bill, true, true, window, cx);
+        workspace.reveal_item(&bill, window, cx);
         bill.update(cx, |bill, cx| bill.read_again(cx));
         return bill;
     }

@@ -47,7 +47,7 @@ fn open(
 ) {
     let opened = workspace.items_of_type::<Timeline>(cx).next();
     if let Some(timeline) = opened {
-        workspace.activate_item(&timeline, true, true, window, cx);
+        workspace.reveal_item(&timeline, window, cx);
         return;
     }
     let project = workspace.project().clone();

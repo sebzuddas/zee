@@ -1451,6 +1451,56 @@ mod tests {
         assert!(bodies.contains("40.0,30.0,1.6"), "{bodies}");
     }
 
+    #[gpui::test]
+    async fn test_the_timeline_opens_from_every_tab(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let files = FakeFs::new(cx.executor());
+        files.insert_tree(util::path!("/project"), json!({})).await;
+        let records = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            <dyn fs::Fs>::set_global(files.clone(), cx);
+            activity::init(records.path().into(), cx);
+            timeline::init(cx);
+        });
+        let project = Project::test(files, [util::path!("/project").as_ref()], cx).await;
+        let (windows, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(800.)));
+        let workspace = windows.read_with(cx, |windows, _| windows.workspace().clone());
+        let new_tab = |kind: Option<WorkbenchKind>, cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let pane = workspace.active_pane().clone();
+                workspace.open_workbench_tab(&pane, window, cx);
+                if let Some(kind) = kind {
+                    let pane = workspace.active_pane().clone();
+                    workspace.choose_workbench(&pane, kind, window, cx);
+                }
+            });
+            cx.run_until_parked();
+        };
+        let is_shown = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.debug_bounds("only-decisions").is_some()
+        };
+        for kind in [Some(WorkbenchKind::MechanicalCad), None] {
+            new_tab(kind, cx);
+            assert!(!is_shown(cx));
+            cx.dispatch_action(engineering_workbench::OpenAgentTimeline);
+            assert!(is_shown(cx), "{kind:?}");
+
+            // It is still open, behind another workbench.
+            new_tab(Some(WorkbenchKind::ElectricalCad), cx);
+            assert!(!is_shown(cx), "{kind:?}");
+            cx.dispatch_action(engineering_workbench::OpenAgentTimeline);
+            assert!(is_shown(cx), "{kind:?}, from behind");
+            cx.dispatch_action(workspace::CloseActiveItem::default());
+        }
+    }
+
     const HEIGHT: &str = "/bodies/0/bbox/max/2";
 
     /// What a person says in the timeline and in the questions, with a real
