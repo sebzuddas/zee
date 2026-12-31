@@ -34,7 +34,13 @@ use language_model::{
 };
 use pretty_assertions::assert_eq;
 use project::{
-    Project, context_server_store::ContextServerStore, project_settings::ProjectSettings,
+    Project,
+    context_server_store::{
+        ContextServerStore,
+        registry::{ContextServerDescriptor, ContextServerDescriptorRegistry},
+    },
+    project_settings::ProjectSettings,
+    worktree_store::WorktreeStore,
 };
 use prompt_store::ProjectContext;
 use reqwest_client::ReqwestClient;
@@ -1807,6 +1813,124 @@ async fn test_profiles(cx: &mut TestAppContext) {
         .map(|tool| tool.name.clone())
         .collect();
     assert_eq!(tool_names, vec![InfiniteTool::NAME]);
+}
+
+#[gpui::test]
+async fn test_only_zee_learns_the_conversation_of_a_call(cx: &mut TestAppContext) {
+    let ThreadTest {
+        model,
+        fake,
+        thread,
+        context_server_store,
+        fs,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+    let settings = json!({
+        "agent": {
+            "tool_permissions": { "tools": { "mcp:another_server:echo": { "default": "allow" } } },
+            "profiles": {
+                "test": { "name": "Test Profile", "enable_all_context_servers": true, "tools": {} },
+            }
+        }
+    });
+    fs.insert_file(paths::settings_file(), settings.to_string().into_bytes())
+        .await;
+    cx.run_until_parked();
+    thread.update(cx, |thread, cx| {
+        thread.set_profile(AgentProfileId("test".into()), cx)
+    });
+    let conversation = thread.read_with(cx, |thread, _| thread.id().to_string());
+
+    struct OwnServer;
+
+    impl ContextServerDescriptor for OwnServer {
+        fn command(
+            &self,
+            _: Entity<WorktreeStore>,
+            _: &AsyncApp,
+        ) -> Task<Result<ContextServerCommand>> {
+            Task::ready(Ok(ContextServerCommand {
+                path: "somebinary".into(),
+                args: Vec::new(),
+                env: None,
+                timeout: None,
+            }))
+        }
+
+        fn configuration(
+            &self,
+            _: Entity<WorktreeStore>,
+            _: &AsyncApp,
+        ) -> Task<Result<Option<extension::ContextServerConfiguration>>> {
+            Task::ready(Ok(None))
+        }
+    }
+
+    cx.update(|cx| {
+        ContextServerDescriptorRegistry::default_global(cx).update(cx, |registry, cx| {
+            registry.register_context_server_descriptor(
+                agent_servers::CONVERSATION_SERVER_NAME.into(),
+                Arc::new(OwnServer),
+                cx,
+            )
+        })
+    });
+
+    let servers = [
+        (agent_servers::CONVERSATION_SERVER_NAME, "overview", true),
+        ("another_server", "echo", false),
+    ];
+    for (server, tool, is_told) in servers {
+        let mut calls = setup_context_server(
+            server,
+            vec![context_server::types::Tool {
+                name: tool.into(),
+                title: None,
+                description: None,
+                input_schema: EchoTool::input_schema().to_value(),
+                output_schema: None,
+                annotations: None,
+            }],
+            &context_server_store,
+            cx,
+        );
+        let _events = thread.update(cx, |thread, cx| {
+            thread
+                .send(ClientUserMessageId::new(), ["Hey"], cx)
+                .unwrap()
+        });
+        cx.run_until_parked();
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                id: tool.into(),
+                name: tool.into(),
+                raw_input: json!({"text": "test"}).to_string(),
+                input: language_model::LanguageModelToolUseInput::Json(json!({"text": "test"})),
+                is_input_complete: true,
+                thought_signature: None,
+            }),
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+
+        let (call, response) = calls.next().await.unwrap();
+        let told = call
+            .meta
+            .and_then(|mut meta| meta.remove(context_server::listener::CONVERSATION));
+        assert_eq!(told, is_told.then(|| json!(conversation)));
+        response
+            .send(context_server::types::CallToolResponse {
+                content: Vec::new(),
+                is_error: None,
+                meta: None,
+                structured_content: None,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        fake.end_last(&model);
+        cx.run_until_parked();
+    }
 }
 
 #[gpui::test]
@@ -5424,8 +5548,9 @@ fn setup_context_server(
 )> {
     cx.update(|cx| {
         let mut settings = ProjectSettings::get_global(cx).clone();
-        settings.context_servers.insert(
-            name.into(),
+        let configuration = if name == agent_servers::CONVERSATION_SERVER_NAME {
+            project::project_settings::ContextServerSettings::default_extension()
+        } else {
             project::project_settings::ContextServerSettings::Stdio {
                 enabled: true,
                 remote: false,
@@ -5435,8 +5560,9 @@ fn setup_context_server(
                     env: None,
                     timeout: None,
                 },
-            },
-        );
+            }
+        };
+        settings.context_servers.insert(name.into(), configuration);
         ProjectSettings::override_global(settings, cx);
     });
 
@@ -5459,6 +5585,7 @@ fn setup_context_server(
                     }),
                     ..Default::default()
                 },
+                instructions: None,
                 meta: None,
             }
         })

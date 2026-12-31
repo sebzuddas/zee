@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+
+# Cargo rebuilds dependencies whenever these settings change, so every Zee
+# build, test and run goes through this script to keep them identical.
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+unset DOCS_RS CARGO_INCREMENTAL CARGO_TARGET_DIR
+export CARGO_PROFILE_DEV_DEBUG=0
+export CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG=0
+
+# Only full Xcode ships the Metal compiler that precompiled shaders need.
+features=(--features gpui_platform/runtime_shaders)
+
+usage() {
+    cat >&2 <<EOF
+usage: script/zee build
+       script/zee run [zed arguments]
+       script/zee test [cargo test arguments]
+EOF
+    exit 2
+}
+
+build() {
+    cargo build --locked -p zed --bin zed "${features[@]}"
+}
+
+use_engines() {
+    tooling/kelvin/build
+    ZEE_KELVIN="${ZEE_KELVIN:-$(tooling/kelvin/build --path)}"
+    export ZEE_KELVIN
+    tooling/solidcraft/fetch
+    ZEE_SOLIDCRAFT="${ZEE_SOLIDCRAFT:-$(tooling/solidcraft/fetch --path)}"
+    export ZEE_SOLIDCRAFT
+    tooling/circuitjs/build
+    ZEE_CIRCUITJS="${ZEE_CIRCUITJS:-$(tooling/circuitjs/build --path)}"
+    export ZEE_CIRCUITJS
+    tooling/mechanism/build
+    ZEE_MECHANISM="${ZEE_MECHANISM:-$(tooling/mechanism/build --path)}"
+    export ZEE_MECHANISM
+    tooling/studies/build
+    ZEE_STUDIES="${ZEE_STUDIES:-$(tooling/studies/build --path)}"
+    export ZEE_STUDIES
+}
+
+command="${1:-}"
+[[ $# -gt 0 ]] && shift
+
+case "$command" in
+    build)
+        [[ $# -eq 0 ]] || usage
+        build
+        ;;
+    run)
+        build
+        use_engines
+        exec ./target/debug/zed --user-data-dir target/zee-profile "$@"
+        ;;
+    test)
+        use_engines
+        # The shader feature only applies when a selected package depends on
+        # gpui_platform. This one is small and has no tests of its own.
+        cargo test --locked -p fs_benchmarks "${features[@]}" "$@"
+        ;;
+    *)
+        usage
+        ;;
+esac

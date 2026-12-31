@@ -28,6 +28,7 @@ members = [
     "crates/call_hierarchy",
     "crates/channel",
     "crates/cli",
+    "crates/circuit_workbench",
     "crates/client",
     "crates/clock",
     "crates/cloud_api_client",
@@ -64,7 +65,13 @@ members = [
     "crates/edit_prediction_ui",
     "crates/editor",
     "crates/editor_benchmarks",
+    "crates/electrical_workbench",
     "crates/encoding_selector",
+    "crates/engineering_agent",
+    "crates/engineering_engine",
+    "crates/engineering_heat",
+    "crates/engineering_materials",
+    "crates/engineering_workbench",
     "crates/env_var",
     "crates/etw_tracing",
     "crates/eval_cli",
@@ -131,6 +138,8 @@ members = [
     "crates/managed_resources",
     "crates/markdown",
     "crates/markdown_preview",
+    "crates/mechanical_workbench",
+    "crates/mechanism_workbench",
     "crates/menu",
     "crates/mermaid_render",
     "crates/migrator",
@@ -194,6 +203,7 @@ members = [
     "crates/sqlez",
     "crates/sqlez_macros",
     "crates/streaming_diff",
+    "crates/study_workbench",
     "crates/svg_preview",
     "crates/syntax_theme",
     "crates/system_specs",
@@ -296,6 +306,7 @@ call = { path = "crates/call" }
 call_hierarchy = { path = "crates/call_hierarchy" }
 channel = { path = "crates/channel" }
 cli = { path = "crates/cli", default-features = false }
+circuit_workbench = { path = "crates/circuit_workbench" }
 client = { path = "crates/client" }
 clock = { path = "crates/clock" }
 cloud_api_client = { path = "crates/cloud_api_client" }
@@ -332,7 +343,13 @@ edit_prediction_metrics = { path = "crates/edit_prediction_metrics", features = 
 edit_prediction_types = { path = "crates/edit_prediction_types" }
 edit_prediction_ui = { path = "crates/edit_prediction_ui" }
 editor = { path = "crates/editor" }
+electrical_workbench = { path = "crates/electrical_workbench" }
 encoding_selector = { path = "crates/encoding_selector" }
+engineering_agent = { path = "crates/engineering_agent" }
+engineering_engine = { path = "crates/engineering_engine" }
+engineering_heat = { path = "crates/engineering_heat" }
+engineering_materials = { path = "crates/engineering_materials" }
+engineering_workbench = { path = "crates/engineering_workbench" }
 env_var = { path = "crates/env_var" }
 etw_tracing = { path = "crates/etw_tracing" }
 eval_utils = { path = "crates/eval_utils" }
@@ -394,6 +411,8 @@ lsp_locations = { path = "crates/lsp_locations" }
 managed_resources = { path = "crates/managed_resources" }
 markdown = { path = "crates/markdown" }
 markdown_preview = { path = "crates/markdown_preview" }
+mechanical_workbench = { path = "crates/mechanical_workbench" }
+mechanism_workbench = { path = "crates/mechanism_workbench" }
 menu = { path = "crates/menu" }
 mermaid_render = { path = "crates/mermaid_render" }
 migrator = { path = "crates/migrator" }
@@ -456,6 +475,7 @@ snippets_ui = { path = "crates/snippets_ui" }
 sqlez = { path = "crates/sqlez" }
 sqlez_macros = { path = "crates/sqlez_macros" }
 streaming_diff = { path = "crates/streaming_diff" }
+study_workbench = { path = "crates/study_workbench" }
 svg_preview = { path = "crates/svg_preview" }
 syntax_theme = { path = "crates/syntax_theme" }
 system_specs = { path = "crates/system_specs" }
@@ -604,6 +624,7 @@ dirs = "6.0"
 documented = "0.10"
 dotenvy = "0.15.0"
 dunce = "1.0"
+earcutr = "0.4.3"
 ec4rs = { version = "1.2", features = ["allow-empty-values"] }
 emojis = "0.9"
 encoding_rs = "0.8"
@@ -707,6 +728,8 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "objc2-core-foundation",
     "std",
 ] }
+objc2-metal = { version = "=0.3.2", default-features = false }
+objc2-quartz-core = { version = "=0.3.2", default-features = false }
 objc2-screen-capture-kit = { version = "=0.3.2", default-features = false }
 octocrab = { version = "0.49", default-features = false }
 ordered-float = "5"
@@ -957,6 +980,13 @@ wasmtime-environ = { opt-level = 3 }
 wasmtime-internal-cranelift = { opt-level = 3 }
 minidumper = { opt-level = 3 }
 serde_json = { opt-level = 3 }
+# Drawings of large boards hold millions of shapes
+electrical_workbench = { opt-level = 3 }
+engineering_heat = { opt-level = 3 }
+circuit_workbench = { opt-level = 3 }
+mechanical_workbench = { opt-level = 3 }
+mechanism_workbench = { opt-level = 3 }
+study_workbench = { opt-level = 3 }
 # Build single-source-file crates with cg=1 as it helps make `cargo build` of a whole workspace a bit faster
 activity_indicator = { codegen-units = 1 }
 assets = { codegen-units = 1 }

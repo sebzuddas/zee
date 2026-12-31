@@ -1,0 +1,52 @@
+# How agents work with this tool. A command follows the entry with its exact
+# name. Otherwise it follows the first of refused, outside, export, write, read, and
+# edit with a pattern that matches. A command without any entry asks.
+title = "Mechanical CAD"
+engine = "SolidCraft"
+extensions = ["sc", "step", "stp"]
+purpose = "Parts, assemblies, sheet metal, frames, and their 2D drawings."
+
+# What a person can do here and an agent cannot. Check it whenever the engine or its
+# commands change (ENG-10). An empty list says that nothing is missing.
+gaps = [
+  "Pictures of 2D drawing sheets. `picture` shows only the part.",
+  "Stopping a command that has begun.",
+  "Turning the person's view or changing what it shows.",
+]
+
+[commands]
+read = [
+  "inspect_design", "measure", "describe_command", "engine.describe", "view.pick",
+  "inspect.*", "*.list", "*.inspect", "parts.library", "parts.seats", "parts.hole_size",
+  "document.revision", "document.metadata", "doc.info", "file.verify", "file.gerber_files",
+  "assembly.bom", "assembly.mass_properties", "body.mass", "model.faces", "component.links",
+  "generator.list", "expr.evaluate", "drawing.check", "drawing.status",
+]
+edit = [
+  "sketch.*", "solid.*", "surface.*", "sheet.*", "form.*", "frame.*", "weld.*", "plastic.*",
+  "construct.*", "component.*", "occurrence.*", "joint.*", "assembly.*", "assemble.*",
+  "motion.*", "contact.*", "explode.*", "route.*", "body.*", "face.*", "mesh.*", "model.*",
+  "gear.*", "parts.*", "material.*", "appearance.*", "parameters.*", "config.*", "timeline.*",
+  "annotation.*", "note.*", "bend_note.*", "design_notes.*", "named_selection.*", "drawing.*",
+  "canvas.*", "pointcloud.*", "scan.*", "select.*", "selection.*", "browser.*",
+  "document.units", "document.certify_geometry", "document.metadata.set",
+  "document.metadata.remove", "file.insert_step", "file.insert_mesh", "file.insert_gerber", "pulley.*",
+  "shaft_spline.*",
+]
+export = ["*.export*"]
+write = [
+  "*.save*", "file.*", "drawing.print", "drawing.open_file", "library.*",
+  "markup.*", "component.extract", "component.split_all", "component.replace_with_link",
+  "assembly.propagate", "drawing.template.import",
+]
+outside = [
+  "plugin.*", "generator.*", "render.*", "diagnostics.*", "file.send_to_*",
+  "file.open_in_easyprint", "file.import",
+]
+# Zee does these itself, or they only move the window of the engine.
+refused = [
+  "undo", "redo", "batch", "edit.*", "doc.*", "document.*", "file.new", "file.save",
+  "file.save_as", "file.save_all", "file.package", "file.revert_saved",
+  "diagnostics.crash_test", "tab.*", "ui.*", "panel.*", "view.*", "window.*", "layout.*",
+  "settings.*", "storage.*", "engine.*",
+]

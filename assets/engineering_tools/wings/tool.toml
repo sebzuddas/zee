@@ -1,0 +1,18 @@
+# How agents work with this tool. The engine lists only what agents can use, and a
+# command without an entry asks.
+title = "Wing Design"
+engine = "Zee Wing"
+extensions = ["wing"]
+purpose = "Calculates lift, drag, stall, and moments of wings and hydrofoils in air, water, or another fluid."
+
+# What a person can do here and an agent cannot. Check it whenever the engine or its
+# commands change (ENG-10). An empty list says that nothing is missing.
+gaps = [
+  "Pictures.",
+  "Running or measuring the moving wind tunnels.",
+  "Making the solid part or turning the wing into a propeller. The person has to choose it.",
+]
+
+[commands]
+read = ["read_study", "read_plot"]
+edit = ["set_values", "show_plot", "compare", "stop_comparing", "import_aerofoil"]

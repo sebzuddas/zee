@@ -76,7 +76,7 @@ Non-negative `float` values
 
 - Description: Control the layout of the bottom dock, relative to the left and right docks.
 - Setting: `bottom_dock_layout`
-- Default: `"contained"`
+- Default: `"full"`
 
 **Options**
 

@@ -13,9 +13,9 @@ use crate::{
     ActionLink, DynamicItem, PROJECT, SettingField, SettingItem, SettingsFieldMetadata,
     SettingsPage, SettingsPageItem, SubPageLink, USER, active_language, all_language_names,
     pages::{
-        open_audio_test_window, render_edit_prediction_setup_page, render_external_agents_page,
-        render_llm_providers_page, render_mcp_servers_page, render_sandbox_settings_page,
-        render_skills_setup_page, render_tool_permissions_setup_page,
+        open_audio_test_window, render_agent_rules_page, render_edit_prediction_setup_page,
+        render_external_agents_page, render_llm_providers_page, render_mcp_servers_page,
+        render_sandbox_settings_page, render_skills_setup_page, render_tool_permissions_setup_page,
     },
 };
 
@@ -72,6 +72,7 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
         search_and_files_page(),
         window_and_layout_page(),
         panels_page(),
+        engineering_page(),
         debugger_page(),
         terminal_page(),
         version_control_page(),
@@ -7243,6 +7244,103 @@ fn panels_page() -> SettingsPage {
             collaboration_panel_section(),
             agent_panel_section(),
         ],
+    }
+}
+
+fn engineering_page() -> SettingsPage {
+    fn agents_section() -> [SettingsPageItem; 3] {
+        [
+            SettingsPageItem::SectionHeader("Agents"),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "What Agents May Do".into(),
+                r#type: Default::default(),
+                json_path: Some("engineering_agents"),
+                description: Some(
+                    "See and take back what agents save without asking, and the undo labels of files."
+                        .into(),
+                ),
+                search_aliases: &["always allow", "never undo", "ask before undoing", "permissions"],
+                in_json: true,
+                files: USER,
+                render: render_agent_rules_page,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Background Jobs at Once",
+                description: "How many jobs of agents run at the same time. The others wait. Warning: more than 2 can slow down your computer and use up its memory.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("engineering_agents.parallel_jobs"),
+                    pick: |settings_content| {
+                        settings_content
+                            .engineering_agents
+                            .as_ref()?
+                            .parallel_jobs
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .engineering_agents
+                            .get_or_insert_default()
+                            .parallel_jobs = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
+    fn mechanical_cad_section() -> [SettingsPageItem; 3] {
+        [
+            SettingsPageItem::SectionHeader("Mechanical CAD"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "ISO Metric Holes (SI)",
+                description: "Offer screw clearance holes and tapped holes in the metric sizes of the ISO standards.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("mechanical_cad.iso_holes"),
+                    pick: |settings_content| {
+                        settings_content.mechanical_cad.as_ref()?.iso_holes.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .mechanical_cad
+                            .get_or_insert_default()
+                            .iso_holes = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "ISO Metric Threads (SI)",
+                description: "Offer only ISO metric threads, with their tolerance classes. When off, you can also type others, such as 1/4-20 UNC.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("mechanical_cad.iso_threads"),
+                    pick: |settings_content| {
+                        settings_content
+                            .mechanical_cad
+                            .as_ref()?
+                            .iso_threads
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .mechanical_cad
+                            .get_or_insert_default()
+                            .iso_threads = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
+    SettingsPage {
+        title: "Engineering",
+        items: concat_sections![agents_section(), mechanical_cad_section()],
     }
 }
 

@@ -43,7 +43,7 @@ use theme_settings::ThemeSettings;
 use ui::{ContextMenu, prelude::*};
 use util::paths::PathStyle;
 use util::{ResultExt, debug_panic};
-use workspace::{CollaboratorId, Workspace};
+use workspace::{CollaboratorId, Workspace, item::DesignItem};
 use zed_actions::agent::{Chat, PasteRaw};
 
 #[derive(Default)]
@@ -325,6 +325,69 @@ fn completion_text_for_editor_selections(
                     window,
                     cx,
                 );
+            });
+        }
+    });
+
+    (new_text, callback)
+}
+
+fn completion_text_for_design_items(
+    source_range: Range<text::Anchor>,
+    message_editor: WeakEntity<MessageEditor>,
+    items: Vec<DesignItem>,
+) -> (String, ConfirmCallback) {
+    let mut new_text = String::new();
+    let mentions: Vec<_> = items
+        .into_iter()
+        .map(|item| {
+            let uri = MentionUri::DesignItem {
+                abs_path: item.abs_path,
+                name: item.name.to_string(),
+                reference: item.reference,
+            };
+            let start = new_text.len();
+            new_text.push_str(&uri.as_link().to_string());
+            let range = start..new_text.len();
+            new_text.push(' ');
+            (uri, item.details, range)
+        })
+        .collect();
+
+    let callback = on_mention_confirmed(message_editor, move |this, window, cx| {
+        let editor = &this.editor;
+        for (uri, details, range) in mentions {
+            let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
+            let Some(start) = snapshot.anchor_in_excerpt(source_range.start) else {
+                return;
+            };
+            let offset = start.to_offset(&snapshot);
+            let range = snapshot.anchor_after(offset + range.start)
+                ..snapshot.anchor_after(offset + range.end);
+            let crease = crate::mention_set::crease_for_mention(
+                uri.name().into(),
+                uri.icon_path(cx),
+                uri.tooltip_text(),
+                Some(uri.clone()),
+                Some(this.workspace.clone()),
+                range,
+                editor.downgrade(),
+            );
+            let Some(crease_id) = editor.update(cx, |editor, cx| {
+                let crease_ids = editor.insert_creases(vec![crease.clone()], cx);
+                editor.fold_creases(vec![crease], false, window, cx);
+                crease_ids.first().copied()
+            }) else {
+                log::error!("insert_creases returned no ids for a design item");
+                continue;
+            };
+            this.mention_set.update(cx, |mention_set, cx| {
+                let mention = Mention::Text {
+                    content: details,
+                    tracked_buffers: vec![],
+                };
+                let mention = Task::ready(Ok(mention)).shared();
+                mention_set.insert_mention(crease_id, uri, mention, None, cx);
             });
         }
     });
@@ -1727,6 +1790,9 @@ impl MessageEditor {
                 message_editor,
                 selections,
             ),
+            AgentContextSelection::Design(items) => {
+                completion_text_for_design_items(source_range.clone(), message_editor, items)
+            }
         };
         Completion {
             replace_range: source_range,

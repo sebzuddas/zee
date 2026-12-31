@@ -1,7 +1,7 @@
 use crate::{
     CloseWindow, NewCenterTerminal, NewFile, NewTerminal, OpenInTerminal, OpenOptions,
     OpenTerminal, OpenVisible, SplitDirection, ToggleFileFinder, ToggleProjectSymbols, ToggleZoom,
-    Workspace, WorkspaceItemBuilder, ZoomIn, ZoomOut,
+    WorkbenchKind, Workspace, WorkspaceItemBuilder, ZoomIn, ZoomOut,
     focus_follows_mouse::FocusFollowsMouse as _,
     invalid_item_view::InvalidItemView,
     item::{
@@ -12,6 +12,7 @@ use crate::{
     move_item,
     notifications::NotifyResultExt,
     toolbar::Toolbar,
+    workbench_tab,
     workspace_settings::{AutosaveSetting, FocusFollowsMouse, TabBarSettings, WorkspaceSettings},
 };
 use anyhow::Result;
@@ -297,6 +298,8 @@ actions!(
         JoinIntoNext,
         /// Joins all panes into one.
         JoinAll,
+        /// Opens a new tab with the engineering workbench picker.
+        NewWorkbenchTab,
         /// Reopens the most recently closed item.
         ReopenClosedItem,
         /// Splits the pane to the left, moving the current item.
@@ -421,6 +424,7 @@ pub struct Pane {
     can_toggle_zoom: bool,
     should_display_tab_bar: Rc<dyn Fn(&Window, &mut Context<Pane>) -> bool>,
     should_display_welcome_page: bool,
+    workbench: Option<WorkbenchKind>,
     render_tab_bar_buttons: Rc<
         dyn Fn(
             &mut Pane,
@@ -603,6 +607,7 @@ impl Pane {
             can_toggle_zoom: true,
             should_display_tab_bar: Rc::new(|_, cx| TabBarSettings::get_global(cx).show),
             should_display_welcome_page: false,
+            workbench: None,
             render_tab_bar_buttons: Rc::new(default_render_tab_bar_buttons),
             render_tab_bar: Rc::new(Self::render_tab_bar),
             show_tab_bar_buttons: TabBarSettings::get_global(cx).show_tab_bar_buttons,
@@ -832,6 +837,14 @@ impl Pane {
 
     pub fn set_should_display_welcome_page(&mut self, should_display_welcome_page: bool) {
         self.should_display_welcome_page = should_display_welcome_page;
+    }
+
+    pub(crate) fn set_workbench_kind(&mut self, kind: WorkbenchKind) {
+        self.workbench = Some(kind);
+    }
+
+    pub(crate) fn workbench_kind(&self) -> WorkbenchKind {
+        self.workbench.unwrap_or_default()
     }
 
     pub fn set_can_split(
@@ -1076,9 +1089,13 @@ impl Pane {
             }
         } else {
             for (index, item) in self.items.iter().enumerate() {
-                if item.buffer_kind(cx) == ItemBufferKind::Singleton
-                    && item.project_path(cx).as_ref() == Some(&project_path)
-                {
+                let matches = if self.workbench.is_some_and(WorkbenchKind::is_engineering) {
+                    item.project_path(cx).as_ref() == Some(&project_path)
+                } else {
+                    item.buffer_kind(cx) == ItemBufferKind::Singleton
+                        && item.project_path(cx).as_ref() == Some(&project_path)
+                };
+                if matches {
                     let item = item.boxed_clone();
                     existing_item = Some((index, item));
                     break;
@@ -2549,6 +2566,23 @@ impl Pane {
         } else {
             Task::ready(Ok(()))
         }
+    }
+
+    fn new_workbench_tab(
+        &mut self,
+        _: &NewWorkbenchTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace.clone();
+        let pane = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            if let (Some(workspace), Some(pane)) = (workspace.upgrade(), pane.upgrade()) {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_workbench_tab(&pane, window, cx)
+                });
+            }
+        });
     }
 
     pub fn focus_active_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4071,7 +4105,9 @@ impl Pane {
                         if is_directory {
                             return;
                         }
-                        let load_path_task = workspace.load_path(project_path.clone(), window, cx);
+                        let kind = to_pane.read(cx).workbench_kind();
+                        let load_path_task =
+                            workspace.load_workbench_path(kind, project_path.clone(), window, cx);
                         cx.spawn_in(window, async move |workspace, mut cx| {
                             if let Some((project_entry_id, build_item)) = load_path_task
                                 .await
@@ -4331,6 +4367,16 @@ fn default_render_tab_bar_buttons(
     if !pane.has_focus(window, cx) && !pane.context_menu_focused(window, cx) {
         return (None, None);
     }
+    let workbench = pane.workbench;
+    let new_document = workbench
+        .and_then(|kind| crate::registered_workbench(kind, cx))
+        .and_then(|workbench| workbench.new_document)
+        .map(|(label, action)| (label, action()));
+    let (new_menu_icon, new_menu_tooltip) = if workbench.is_some() {
+        (IconName::ChevronDown, "New or Open…")
+    } else {
+        (IconName::Plus, "New…")
+    };
     let (can_clone, can_split_move) = match pane.active_item() {
         Some(active_item) if active_item.can_split(cx) => (true, false),
         Some(_) => (false, pane.items_len() > 1),
@@ -4344,13 +4390,24 @@ fn default_render_tab_bar_buttons(
         .child(
             PopoverMenu::new("pane-tab-bar-popover-menu")
                 .trigger_with_tooltip(
-                    IconButton::new("plus", IconName::Plus).icon_size(IconSize::Small),
-                    Tooltip::text("New…"),
+                    IconButton::new("new-item-menu", new_menu_icon).icon_size(IconSize::Small),
+                    Tooltip::text(new_menu_tooltip),
                 )
                 .anchor(Anchor::TopRight)
                 .with_handle(pane.new_item_context_menu_handle.clone())
                 .menu(move |window, cx| {
                     Some(ContextMenu::build(window, cx, |menu, _, _| {
+                        if let Some(kind) = workbench.filter(|kind| kind.is_engineering()) {
+                            let open_file = format!("Open {} File", kind.document());
+                            let new_document = new_document
+                                .as_ref()
+                                .map(|(label, action)| (*label, action.boxed_clone()));
+                            return menu
+                                .when_some(new_document, |menu, (label, action)| {
+                                    menu.action(label, action)
+                                })
+                                .action(open_file, ToggleFileFinder::default().boxed_clone());
+                        }
                         menu.action("New File", NewFile.boxed_clone())
                             .action("Open File", ToggleFileFinder::default().boxed_clone())
                             .separator()
@@ -4370,15 +4427,21 @@ fn default_render_tab_bar_buttons(
                 .trigger_with_tooltip(
                     IconButton::new("split", IconName::Split)
                         .icon_size(IconSize::Small)
-                        .disabled(!can_clone && !can_split_move),
+                        .disabled(workbench.is_none() && !can_clone && !can_split_move),
                     Tooltip::text("Split Pane"),
                 )
                 .anchor(Anchor::TopRight)
                 .with_handle(pane.split_item_context_menu_handle.clone())
                 .menu(move |window, cx| {
                     ContextMenu::build(window, cx, |menu, _, _| {
-                        let mode = SplitMode::MovePane;
-                        if can_split_move {
+                        let mode = SplitMode::EmptyPane;
+                        if workbench.is_some() {
+                            menu.action("Split Right", SplitRight { mode }.boxed_clone())
+                                .action("Split Left", SplitLeft { mode }.boxed_clone())
+                                .action("Split Up", SplitUp { mode }.boxed_clone())
+                                .action("Split Down", SplitDown { mode }.boxed_clone())
+                        } else if can_split_move {
+                            let mode = SplitMode::MovePane;
                             menu.action("Split Right", SplitRight { mode }.boxed_clone())
                                 .action("Split Left", SplitLeft { mode }.boxed_clone())
                                 .action("Split Up", SplitUp { mode }.boxed_clone())
@@ -4450,6 +4513,17 @@ impl Render for Pane {
             .size_full()
             .flex_none()
             .overflow_hidden()
+            .when_some(self.workbench, |this, kind| {
+                this.on_action(cx.listener(Self::new_workbench_tab))
+                    .children(self.workspace.upgrade().map(|workspace| {
+                        workbench_tab::render_strip(&workspace, &cx.entity(), kind, cx)
+                    }))
+            })
+            .when(
+                self.workbench
+                    .is_some_and(|kind| kind != WorkbenchKind::Programming),
+                |this| this.on_action(|_: &NewFile, _, _| {}),
+            )
             .on_action(cx.listener(|pane, split: &SplitLeft, window, cx| {
                 pane.split(SplitDirection::Left, split.mode, window, cx)
             }))
@@ -4606,9 +4680,13 @@ impl Render for Pane {
                     cx.propagate();
                 }
             }))
-            .when(self.active_item().is_some() && display_tab_bar, |pane| {
-                pane.child((self.render_tab_bar.clone())(self, window, cx))
-            })
+            .when(
+                display_tab_bar
+                    && self.workbench != Some(WorkbenchKind::Picker)
+                    && (self.active_item().is_some()
+                        || (self.show_tab_bar_buttons && self.workbench.is_some())),
+                |pane| pane.child((self.render_tab_bar.clone())(self, window, cx)),
+            )
             .child({
                 let has_worktrees = project.read(cx).visible_worktrees(cx).next().is_some();
                 // main content
@@ -4646,7 +4724,18 @@ impl Render for Pane {
                                         }
                                     },
                                 ));
-                            if has_worktrees || !self.should_display_welcome_page {
+                            if let Some(kind) = self.workbench
+                                && (kind != WorkbenchKind::Programming
+                                    || has_worktrees
+                                    || !self.should_display_welcome_page)
+                            {
+                                placeholder.child(workbench_tab::render_empty(
+                                    kind,
+                                    self.workspace.clone(),
+                                    cx.entity().downgrade(),
+                                    cx,
+                                ))
+                            } else if has_worktrees || !self.should_display_welcome_page {
                                 placeholder
                             } else {
                                 if self.welcome_page.is_none() {
@@ -4663,54 +4752,63 @@ impl Render for Pane {
                         .focus_follows_mouse(self.focus_follows_mouse, cx)
                     })
                     .child(
-                        // drag target
-                        div()
-                            .invisible()
-                            .absolute()
-                            .bg(cx.theme().colors().drop_target_background)
-                            .group_drag_over::<DraggedTab>("", |style| style.visible())
-                            .group_drag_over::<DraggedSelection>("", |style| style.visible())
-                            .when(accepts_external_paths, |div| {
-                                div.group_drag_over::<ExternalPaths>("", |style| style.visible())
-                            })
-                            .when_some(self.can_drop_predicate.clone(), |this, p| {
-                                this.can_drop(move |a, window, cx| p(a, window, cx))
-                            })
-                            .on_drop(cx.listener(move |this, dragged_tab, window, cx| {
-                                this.handle_tab_drop(
-                                    dragged_tab,
-                                    this.active_item_index(),
-                                    true,
-                                    window,
-                                    cx,
-                                )
-                            }))
-                            .on_drop(cx.listener(
-                                move |this, selection: &DraggedSelection, window, cx| {
-                                    this.handle_dragged_selection_drop(selection, None, window, cx)
-                                },
-                            ))
-                            .on_drop(cx.listener(move |this, paths, window, cx| {
-                                this.handle_external_paths_drop(paths, window, cx)
-                            }))
-                            .map(|div| {
-                                let size = DefiniteLength::Fraction(0.5);
-                                match self.drag_split_direction {
-                                    None => div.top_0().right_0().bottom_0().left_0(),
-                                    Some(SplitDirection::Up) => {
-                                        div.top_0().left_0().right_0().h(size)
+                        // An item can show a native view, which keeps the mouse from
+                        // everything behind it, so the group that the drag target
+                        // listens to has to be in front of the item.
+                        div().absolute().inset_0().group("").child(
+                            // drag target
+                            div()
+                                .invisible()
+                                .absolute()
+                                .bg(cx.theme().colors().drop_target_background)
+                                .group_drag_over::<DraggedTab>("", |style| style.visible())
+                                .group_drag_over::<DraggedSelection>("", |style| style.visible())
+                                .when(accepts_external_paths, |div| {
+                                    div.group_drag_over::<ExternalPaths>("", |style| {
+                                        style.visible()
+                                    })
+                                })
+                                .when_some(self.can_drop_predicate.clone(), |this, p| {
+                                    this.can_drop(move |a, window, cx| p(a, window, cx))
+                                })
+                                .on_drop(cx.listener(move |this, dragged_tab, window, cx| {
+                                    this.handle_tab_drop(
+                                        dragged_tab,
+                                        this.active_item_index(),
+                                        true,
+                                        window,
+                                        cx,
+                                    )
+                                }))
+                                .on_drop(cx.listener(
+                                    move |this, selection: &DraggedSelection, window, cx| {
+                                        this.handle_dragged_selection_drop(
+                                            selection, None, window, cx,
+                                        )
+                                    },
+                                ))
+                                .on_drop(cx.listener(move |this, paths, window, cx| {
+                                    this.handle_external_paths_drop(paths, window, cx)
+                                }))
+                                .map(|div| {
+                                    let size = DefiniteLength::Fraction(0.5);
+                                    match self.drag_split_direction {
+                                        None => div.top_0().right_0().bottom_0().left_0(),
+                                        Some(SplitDirection::Up) => {
+                                            div.top_0().left_0().right_0().h(size)
+                                        }
+                                        Some(SplitDirection::Down) => {
+                                            div.left_0().bottom_0().right_0().h(size)
+                                        }
+                                        Some(SplitDirection::Left) => {
+                                            div.top_0().left_0().bottom_0().w(size)
+                                        }
+                                        Some(SplitDirection::Right) => {
+                                            div.top_0().bottom_0().right_0().w(size)
+                                        }
                                     }
-                                    Some(SplitDirection::Down) => {
-                                        div.left_0().bottom_0().right_0().h(size)
-                                    }
-                                    Some(SplitDirection::Left) => {
-                                        div.top_0().left_0().bottom_0().w(size)
-                                    }
-                                    Some(SplitDirection::Right) => {
-                                        div.top_0().bottom_0().right_0().w(size)
-                                    }
-                                }
-                            }),
+                                }),
+                        ),
                     )
             })
             .on_mouse_down(
@@ -4786,12 +4884,7 @@ impl ItemNavHistory {
         self.history.pop(NavigationMode::GoingBack, cx)
     }
 
-    pub(crate) fn push_path(
-        &mut self,
-        project_path: ProjectPath,
-        absolute_path: PathBuf,
-        cx: &mut App,
-    ) {
+    pub fn push_path(&mut self, project_path: ProjectPath, absolute_path: PathBuf, cx: &mut App) {
         self.history
             .0
             .lock()
@@ -5814,6 +5907,77 @@ mod tests {
 
         // Order has not changed
         assert_item_labels(&pane, ["A", "B*", "C"], cx);
+    }
+
+    #[gpui::test]
+    async fn test_workbench_picker_uses_the_active_split_and_preserves_source_tab(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let left = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let source = add_labeled_item(&left, "firmware.c", false, cx);
+        let right = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.split_pane(left.clone(), SplitDirection::Right, window, cx)
+        });
+
+        cx.run_until_parked();
+        right.update_in(cx, |pane, window, cx| {
+            window.focus(&pane.focus_handle(cx), cx);
+            window.dispatch_action(Box::new(NewWorkbenchTab), cx);
+        });
+        cx.run_until_parked();
+        let picker = workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.active_workbench(cx), WorkbenchKind::Picker);
+            assert_eq!(workspace.center.panes().len(), 2);
+            workspace.active_pane().clone()
+        });
+        assert_ne!(picker, right);
+
+        let group = cx
+            .debug_bounds("workbench-group-software")
+            .expect("the groups should be visible in the picker");
+        for is_open in [false, true] {
+            cx.simulate_click(group.center(), Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("open-programming").is_some(), is_open);
+        }
+        let programming = cx
+            .debug_bounds("open-programming")
+            .expect("native Programming control should be visible in the picker");
+        cx.simulate_click(programming.center(), Modifiers::none());
+        cx.run_until_parked();
+
+        let document = add_labeled_item(&picker, "status_led.c", true, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert_eq!(
+                workspace.active_pane(),
+                &picker,
+                "choosing keeps the outer tab"
+            );
+            assert_eq!(workspace.active_workbench(cx), WorkbenchKind::Programming);
+            workspace.activate_workbench_tab(&picker, right.entity_id(), window, cx);
+        });
+        right.read_with(cx, |pane, _| assert_eq!(pane.items_len(), 0));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_workbench_tab(&right, picker.entity_id(), window, cx);
+        });
+        picker.read_with(cx, |pane, cx| {
+            let item = pane.active_item().unwrap();
+            assert_eq!(item.item_id(), document.item_id());
+            assert!(item.is_dirty(cx));
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_workbench_tab(&picker, right.entity_id(), window, cx);
+            assert!(workspace.reveal_item(document.as_ref(), window, cx));
+            assert!(workspace.center.contains(&picker));
+            assert_eq!(workspace.active_pane(), &picker);
+        });
+        left.read_with(cx, |pane, _| {
+            assert_eq!(pane.active_item().unwrap().item_id(), source.item_id());
+        });
     }
 
     #[gpui::test]

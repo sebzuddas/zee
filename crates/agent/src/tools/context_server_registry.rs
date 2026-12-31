@@ -6,7 +6,9 @@ use context_server::{ContextServerId, client::NotificationSubscription};
 use futures::FutureExt as _;
 use gpui::{App, AppContext, AsyncApp, Context, Entity, EventEmitter, SharedString, Task};
 use language_model::{LanguageModelImage, LanguageModelImageExt, LanguageModelToolResultContent};
-use project::context_server_store::{ContextServerStatus, ContextServerStore};
+use project::context_server_store::{
+    ContextServerConfiguration, ContextServerStatus, ContextServerStore,
+};
 use std::sync::Arc;
 use util::{ResultExt, markdown::MarkdownEscaped};
 
@@ -335,8 +337,20 @@ impl AnyAgentTool for ContextServerTool {
         let tool_id = mcp_tool_id(&self.server_id.0, &self.tool.name);
         let display_name = self.tool.name.clone();
         let initial_title = self.initial_title(serde_json::Value::Null, cx);
-        let authorize =
-            event_stream.authorize_third_party_tool(initial_title, tool_id, display_name, cx);
+        // A server of the same name in the settings is not Zee's own.
+        let configuration = self
+            .store
+            .read(cx)
+            .configuration_for_server(&self.server_id);
+        let is_own_server = self.server_id.0.as_ref() == agent_servers::CONVERSATION_SERVER_NAME
+            && configuration.is_some_and(|configuration| {
+                matches!(*configuration, ContextServerConfiguration::Extension { .. })
+            });
+        let authorize = if is_own_server {
+            Task::ready(event_stream.authorize_own_tool(&tool_id, cx))
+        } else {
+            event_stream.authorize_third_party_tool(initial_title, tool_id, display_name, cx)
+        };
 
         cx.spawn(async move |cx| {
             let input = input
@@ -358,6 +372,17 @@ impl AnyAgentTool for ContextServerTool {
                 None
             };
 
+            // Only Zee's own server learns which conversation a call belongs to.
+            // The thread is still being updated when it starts a tool, so it
+            // cannot be read any earlier.
+            let meta = is_own_server
+                .then(|| cx.update(|cx| event_stream.conversation_id(cx)))
+                .flatten()
+                .map(|id| {
+                    let id = serde_json::Value::String(id.to_string());
+                    HashMap::from_iter([(context_server::listener::CONVERSATION.to_string(), id)])
+                });
+
             log::trace!(
                 "Running tool: {} with arguments: {:?}",
                 tool_name,
@@ -368,7 +393,7 @@ impl AnyAgentTool for ContextServerTool {
                 context_server::types::CallToolParams {
                     name: tool_name,
                     arguments,
-                    meta: None,
+                    meta,
                 },
             );
 

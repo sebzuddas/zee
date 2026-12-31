@@ -1,4 +1,5 @@
 mod acp;
+mod conversation_server;
 mod custom;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -6,6 +7,9 @@ pub mod e2e_tests;
 
 use client::ProxySettings;
 use collections::{HashMap, HashSet};
+pub use conversation_server::{
+    CONVERSATION_SERVER_NAME, ConversationOpened, ConversationServer, provide_conversation_server,
+};
 pub use custom::*;
 use fs::Fs;
 use http_client::read_no_proxy_from_env;

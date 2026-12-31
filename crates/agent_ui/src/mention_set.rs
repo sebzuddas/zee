@@ -136,7 +136,9 @@ impl MentionSet {
     ) -> Task<Result<Mention>> {
         match mention_uri {
             MentionUri::Fetch { url } => self.confirm_mention_for_fetch(url, http_client, cx),
-            MentionUri::Directory { .. } => Task::ready(Ok(Mention::Link)),
+            MentionUri::Directory { .. } | MentionUri::DesignItem { .. } => {
+                Task::ready(Ok(Mention::Link))
+            }
             MentionUri::Thread { id, .. } => self.confirm_mention_for_thread(id, cx),
             MentionUri::File { abs_path } => {
                 self.confirm_mention_for_file(abs_path, supports_images, cx)
@@ -331,6 +333,7 @@ impl MentionSet {
                     "pasted imaged URI should not be included in completions"
                 )))
             }
+            MentionUri::DesignItem { .. } => Task::ready(Ok(Mention::Link)),
             MentionUri::Selection { .. } => {
                 debug_panic!("unexpected selection URI");
                 Task::ready(Err(anyhow!("unexpected selection URI")))

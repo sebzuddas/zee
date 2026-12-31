@@ -225,6 +225,19 @@ fn main() {
 
     let args = Args::parse();
 
+    // `zed --agent-server` Connects an agent to the server in the running app
+    #[cfg(not(target_os = "windows"))]
+    if let Some(socket) = &args.agent_server {
+        if let Some(directory) = args.user_data_dir.as_deref() {
+            paths::set_custom_data_dir(directory);
+        }
+        if let Err(error) = engineering_agent::run_bridge(socket.as_deref()) {
+            eprintln!("{error:#}");
+            process::exit(1);
+        }
+        return;
+    }
+
     // `zed --askpass` Makes zed operate in nc/netcat mode for use with askpass
     #[cfg(not(target_os = "windows"))]
     if let Some(socket) = &args.askpass {
@@ -718,6 +731,15 @@ fn main() {
 
         editor::init(cx);
         image_viewer::init(cx);
+        engineering_workbench::init(cx);
+        electrical_workbench::init(cx);
+        mechanical_workbench::init(cx);
+        mechanism_workbench::init(cx);
+        study_workbench::init(cx);
+        circuit_workbench::init(cx);
+        engineering_agent::init(cx);
+        #[cfg(target_os = "macos")]
+        engineering_workbench::ask_before_quitting(|cx| cx.dispatch_action(&zed_actions::Quit), cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);
 
@@ -2218,6 +2240,14 @@ struct Args {
     #[cfg(not(target_os = "windows"))]
     #[arg(hide = true)]
     askpass: Option<String>,
+
+    /// Connects an agent, which starts its servers as programs, to the server of
+    /// the engineering tools in the running app. Agents outside the app give no
+    /// socket, and get the project that their folder is in.
+    #[arg(long)]
+    #[cfg(not(target_os = "windows"))]
+    #[arg(hide = true)]
+    agent_server: Option<Option<PathBuf>>,
 
     #[arg(long, hide = true)]
     dump_all_actions: bool,

@@ -470,6 +470,9 @@ impl UserMessage {
                             )
                             .ok();
                         }
+                        MentionUri::DesignItem { .. } => {
+                            write!(&mut selection_context, "\n{}\n", content).ok();
+                        }
                         MentionUri::GitDiff { base_ref } => {
                             write!(
                                 &mut diffs_context,
@@ -6266,6 +6269,22 @@ impl ToolCallEventStream {
                 .into(),
             )))
             .ok();
+    }
+
+    /// Zee's own server asks the person itself, and only about what matters. So
+    /// this just respects a tool that the settings turn off.
+    pub(crate) fn authorize_own_tool(&self, tool_id: &str, cx: &App) -> Result<()> {
+        let settings = agent_settings::AgentSettings::get_global(cx);
+        match decide_permission_from_settings(tool_id, &[String::new()], settings) {
+            ToolPermissionDecision::Deny(reason) => Err(anyhow!(reason)),
+            ToolPermissionDecision::Allow | ToolPermissionDecision::Confirm => Ok(()),
+        }
+    }
+
+    /// Names the conversation that the tool call belongs to.
+    pub(crate) fn conversation_id(&self, cx: &App) -> Option<acp_v2::SessionId> {
+        let thread = self.thread.as_ref()?.upgrade()?;
+        Some(thread.read(cx).id().clone())
     }
 
     /// Authorize a third-party tool (e.g., MCP tool from a context server).

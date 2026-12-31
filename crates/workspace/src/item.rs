@@ -26,7 +26,7 @@ use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
     cell::RefCell,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -167,6 +167,18 @@ pub enum ItemBufferKind {
     None,
 }
 
+/// Something in a design that a person points out to an agent, such as a face or
+/// a resistor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DesignItem {
+    pub abs_path: PathBuf,
+    pub name: SharedString,
+    /// Lets the workbench find it again. Only the workbench can read it.
+    pub reference: String,
+    /// What it is and measures, for the agent.
+    pub details: String,
+}
+
 pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     type Event;
 
@@ -228,6 +240,24 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     }
 
     fn telemetry_event_text(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// What a person selected, for an agent. `None` if this shows no design.
+    fn selected_design_items(
+        &mut self,
+        _: &mut Context<Self>,
+    ) -> Option<Task<Result<Vec<DesignItem>>>> {
+        None
+    }
+
+    /// Selects what the reference of a [`DesignItem`] stands for, and tells
+    /// whether it still exists. `None` if this shows no design.
+    fn show_design_item(
+        &mut self,
+        _reference: &str,
+        _: &mut Context<Self>,
+    ) -> Option<Task<Result<bool>>> {
         None
     }
 
@@ -490,6 +520,8 @@ pub trait ItemHandle: 'static + Send {
     fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString>;
     fn tab_tooltip_content(&self, cx: &App) -> Option<TabTooltipContent>;
     fn telemetry_event_text(&self, cx: &App) -> Option<&'static str>;
+    fn selected_design_items(&self, cx: &mut App) -> Option<Task<Result<Vec<DesignItem>>>>;
+    fn show_design_item(&self, reference: &str, cx: &mut App) -> Option<Task<Result<bool>>>;
     fn dragged_tab_content(
         &self,
         params: TabContentParams,
@@ -638,6 +670,14 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn telemetry_event_text(&self, cx: &App) -> Option<&'static str> {
         self.read(cx).telemetry_event_text()
+    }
+
+    fn selected_design_items(&self, cx: &mut App) -> Option<Task<Result<Vec<DesignItem>>>> {
+        self.update(cx, |this, cx| this.selected_design_items(cx))
+    }
+
+    fn show_design_item(&self, reference: &str, cx: &mut App) -> Option<Task<Result<bool>>> {
+        self.update(cx, |this, cx| this.show_design_item(reference, cx))
     }
 
     fn tab_content(&self, params: TabContentParams, window: &Window, cx: &App) -> AnyElement {

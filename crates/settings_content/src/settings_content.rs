@@ -408,6 +408,12 @@ pub struct SettingsContent {
     /// The settings for the image viewer.
     pub image_viewer: Option<ImageViewerSettingsContent>,
 
+    /// What agents may do with engineering designs.
+    pub engineering_agents: Option<EngineeringAgentsSettingsContent>,
+
+    /// The settings for Mechanical CAD.
+    pub mechanical_cad: Option<MechanicalCadSettingsContent>,
+
     /// The settings for the markdown preview.
     pub markdown_preview: Option<MarkdownPreviewSettingsContent>,
 
@@ -577,7 +583,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
-        global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
+        global_lsp_settings, image_viewer, markdown_preview, engineering_agents, mechanical_cad, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
         node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
         title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
@@ -1560,6 +1566,120 @@ pub struct ImageViewerSettingsContent {
     ///
     /// Default: "binary"
     pub unit: Option<ImageFileSizeUnit>,
+}
+
+/// What agents may do with engineering designs.
+#[with_fallible_options]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
+pub struct EngineeringAgentsSettingsContent {
+    /// Files that agents save and export without asking. Zee adds to this list
+    /// when you answer Always. Only your own settings count, not those of a
+    /// project.
+    ///
+    /// Default: []
+    pub allowed_saves: Option<Vec<AllowedSaves>>,
+    /// Whether agents can undo in a file, by its path. Without a label, an agent
+    /// undoes its own work, and asks if that would undo later work too.
+    ///
+    /// Default: {}
+    pub undo_labels: Option<BTreeMap<String, UndoLabelContent>>,
+    /// The tools of projects whose program can run, by the folder of the tool,
+    /// each with the content that you allowed. Zee adds to this list when you
+    /// allow a tool, and asks again when the tool changes.
+    ///
+    /// Default: {}
+    pub allowed_tools: Option<BTreeMap<String, String>>,
+    /// How many jobs of agents run at once. The others wait. Each one can keep a
+    /// processor core busy and take much memory, so more of them can slow down
+    /// the computer.
+    ///
+    /// Default: 2
+    pub parallel_jobs: Option<std::num::NonZeroU32>,
+    /// Decisions that agents have to keep to. Zee adds to this list when you
+    /// hold a decision in the timeline of agents. Only your own settings count,
+    /// not those of a project.
+    ///
+    /// Default: []
+    pub held_decisions: Option<Vec<HeldDecision>>,
+}
+
+/// A decision of a project that agents have to keep to.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+pub struct HeldDecision {
+    /// The folder of the project.
+    pub project: String,
+    /// The short name of the decision in the project notes, such as "D-1".
+    pub name: String,
+    pub text: String,
+    /// The path in the project of the design that the decision is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design: Option<String>,
+    /// How Zee checks it after each change of an agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure: Option<Measure>,
+}
+
+/// A number that a command reads from a design, and its limits.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+pub struct Measure {
+    /// A command of the design that only reads.
+    pub command: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+    /// Where the number is in the reply, as a JSON pointer such as
+    /// "/bodies/0/size/2".
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_least: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_most: Option<f64>,
+}
+
+/// The files of a project that agents save and export without asking.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq, Eq)]
+pub struct AllowedSaves {
+    /// The folder of the project.
+    pub project: String,
+    /// The extension of the files, such as "sc". Every type if it is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_type: Option<String>,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UndoLabelContent {
+    /// Agents ask before every undo.
+    AskBeforeUndoing,
+    /// Agents cannot undo.
+    NeverUndo,
+}
+
+/// The settings for Mechanical CAD.
+#[with_fallible_options]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
+pub struct MechanicalCadSettingsContent {
+    /// Whether the Hole tool offers the metric sizes of the ISO standards:
+    /// clearance holes (ISO 273) and tapped holes (ISO 261 and ISO 2306).
+    ///
+    /// Default: true
+    pub iso_holes: Option<bool>,
+    /// Whether the Thread tool offers only ISO metric threads (ISO 261), with
+    /// the tolerance classes of ISO 965.
+    ///
+    /// Default: true
+    pub iso_threads: Option<bool>,
 }
 
 #[with_fallible_options]

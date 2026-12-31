@@ -1,0 +1,17 @@
+# How agents work with this tool. The engine lists only what agents can use, and a
+# command without an entry asks.
+title = "Heat Transfer"
+engine = "Zee Heat"
+extensions = ["heat"]
+purpose = "Quick estimates of temperatures: chips with heat sinks and fans, walls, fins, and blocks that warm up or cool down."
+
+# What a person can do here and an agent cannot. Check it whenever the engine or its
+# commands change (ENG-10). An empty list says that nothing is missing.
+gaps = [
+  "Pictures.",
+  "Heat in a board or in a solid part. This is only for quick estimates.",
+]
+
+[commands]
+read = ["read_study", "read_plot"]
+edit = ["set_values", "show_plot", "tune"]

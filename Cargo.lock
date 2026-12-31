@@ -270,6 +270,7 @@ dependencies = [
  "editor",
  "env_logger 0.11.8",
  "eval_utils",
+ "extension",
  "feature_flags",
  "fs",
  "futures 0.3.34",
@@ -2983,6 +2984,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "circuit_workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "db",
+ "editor",
+ "engineering_engine",
+ "engineering_workbench",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "log",
+ "menu",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "tempfile",
+ "theme",
+ "theme_settings",
+ "ui",
+ "workspace",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5238,6 +5265,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "earcutr"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79127ed59a85d7687c409e9978547cffb7dc79675355ed22da6b66fd5f6ead01"
+dependencies = [
+ "itertools 0.11.0",
+ "num-traits",
+]
+
+[[package]]
 name = "ec4rs"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5603,6 +5640,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "electrical_workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "db",
+ "earcutr",
+ "editor",
+ "engineering_engine",
+ "engineering_heat",
+ "engineering_workbench",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "log",
+ "mechanical_workbench",
+ "menu",
+ "objc2 0.6.3",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "picker",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "smol",
+ "tempfile",
+ "theme",
+ "theme_settings",
+ "ui",
+ "workspace",
+]
+
+[[package]]
 name = "elliptic-curve"
 version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5703,6 +5774,123 @@ name = "endi"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a3d8a32ae18130a3c84dd492d4215c3d913c3b07c6b63c2eb3eb7ff1101ab7bf"
+
+[[package]]
+name = "engineering_agent"
+version = "0.1.0"
+dependencies = [
+ "acp_thread",
+ "agent-client-protocol",
+ "agent_servers",
+ "anyhow",
+ "assets",
+ "collections",
+ "context_server",
+ "editor",
+ "engineering_engine",
+ "engineering_workbench",
+ "extension",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "language",
+ "log",
+ "menu",
+ "net",
+ "paths",
+ "project",
+ "schemars 1.0.4",
+ "serde",
+ "serde_json",
+ "settings",
+ "smol",
+ "tempfile",
+ "theme",
+ "theme_settings",
+ "time",
+ "toml 0.9.8",
+ "ui",
+ "util",
+ "uuid",
+ "workspace",
+]
+
+[[package]]
+name = "engineering_engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel 2.5.0",
+ "async-pipe",
+ "async_zip",
+ "collections",
+ "engineering_materials",
+ "futures 0.3.34",
+ "gpui",
+ "log",
+ "parking_lot",
+ "paths",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "smol",
+ "tempfile",
+ "util",
+]
+
+[[package]]
+name = "engineering_heat"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "engineering_materials"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "engineering_workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "block2 0.6.2",
+ "db",
+ "editor",
+ "engineering_engine",
+ "engineering_materials",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "language",
+ "log",
+ "menu",
+ "objc2 0.6.3",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "paths",
+ "picker",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "tempfile",
+ "ui",
+ "util",
+ "workspace",
+ "zed_actions",
+]
 
 [[package]]
 name = "enumflags2"
@@ -9218,6 +9406,15 @@ dependencies = [
 
 [[package]]
 name = "itertools"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1c173a5686ce8bfa551b3563d0c2170bf24ca44da99c7ca4bfdab5418c3fe57"
+dependencies = [
+ "either",
+]
+
+[[package]]
+name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
@@ -10976,6 +11173,66 @@ dependencies = [
  "tempfile",
  "toml 0.5.11",
  "topological-sort",
+]
+
+[[package]]
+name = "mechanical_workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "collections",
+ "db",
+ "editor",
+ "engineering_engine",
+ "engineering_materials",
+ "engineering_workbench",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "image",
+ "log",
+ "menu",
+ "objc2 0.6.3",
+ "objc2-metal 0.3.2",
+ "project",
+ "project_panel",
+ "schemars 1.0.4",
+ "serde",
+ "serde_json",
+ "settings",
+ "tempfile",
+ "theme",
+ "theme_settings",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
+name = "mechanism_workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "db",
+ "editor",
+ "engineering_engine",
+ "engineering_workbench",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "log",
+ "menu",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "tempfile",
+ "theme",
+ "theme_settings",
+ "ui",
+ "workspace",
 ]
 
 [[package]]
@@ -14727,7 +14984,9 @@ dependencies = [
  "client",
  "collections",
  "criterion",
+ "db",
  "editor",
+ "engineering_workbench",
  "file_icons",
  "fs",
  "futures 0.3.34",
@@ -14755,6 +15014,7 @@ dependencies = [
  "tempfile",
  "theme",
  "theme_settings",
+ "toml_edit 0.22.27",
  "ui",
  "util",
  "workspace",
@@ -18175,6 +18435,34 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "study_workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "db",
+ "editor",
+ "engineering_engine",
+ "engineering_workbench",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "log",
+ "menu",
+ "objc2 0.6.3",
+ "objc2-metal 0.3.2",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "tempfile",
+ "theme",
+ "theme_settings",
+ "ui",
+ "workspace",
 ]
 
 [[package]]
@@ -23239,6 +23527,7 @@ dependencies = [
  "call_hierarchy",
  "channel",
  "chrono",
+ "circuit_workbench",
  "clap",
  "cli",
  "client",
@@ -23262,7 +23551,10 @@ dependencies = [
  "edit_prediction",
  "edit_prediction_ui",
  "editor",
+ "electrical_workbench",
  "encoding_selector",
+ "engineering_agent",
+ "engineering_workbench",
  "env_logger 0.11.8",
  "etw_tracing",
  "extension",
@@ -23307,6 +23599,8 @@ dependencies = [
  "managed_resources",
  "markdown",
  "markdown_preview",
+ "mechanical_workbench",
+ "mechanism_workbench",
  "menu",
  "migrator",
  "mimalloc",
@@ -23349,6 +23643,7 @@ dependencies = [
  "smol",
  "snippet_provider",
  "snippets_ui",
+ "study_workbench",
  "svg_preview",
  "sysinfo 0.39.6",
  "system_specs",

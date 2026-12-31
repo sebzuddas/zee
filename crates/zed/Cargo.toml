@@ -103,7 +103,10 @@ debugger_ui.workspace = true
 dev_container.workspace = true
 diagnostics.workspace = true
 editor.workspace = true
+electrical_workbench.workspace = true
 encoding_selector.workspace = true
+engineering_agent.workspace = true
+engineering_workbench.workspace = true
 env_logger = { workspace = true, optional = true }
 extension.workspace = true
 extension_host.workspace = true
@@ -159,6 +162,10 @@ lsp_locations.workspace = true
 managed_resources.workspace = true
 markdown.workspace = true
 markdown_preview.workspace = true
+circuit_workbench.workspace = true
+mechanical_workbench.workspace = true
+mechanism_workbench.workspace = true
+study_workbench.workspace = true
 menu.workspace = true
 migrator.workspace = true
 mimalloc = { version = "0.1", optional = true }

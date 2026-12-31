@@ -1,0 +1,8 @@
+title = "Counter"
+program = "counter.py"
+extensions = ["count"]
+purpose = "Counts things. It shows how small a tool of a project can be."
+
+[commands]
+read = ["get"]
+edit = ["add"]

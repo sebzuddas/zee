@@ -1,0 +1,27 @@
+# How agents work with this tool. The engine lists only what agents can use, and a
+# command without an entry asks.
+title = "Mechanism Simulation"
+engine = "Rapier"
+extensions = ["mechanism"]
+purpose = "Simulates flat mechanisms: linkages, motors, sliders, springs, gears, racks, and cams. Use it to find out how something moves and with what force, before it is made as solid parts."
+
+# What a person can do here and an agent cannot. Check it whenever the engine or its
+# commands change (ENG-10). An empty list says that nothing is missing.
+gaps = [
+  "Pictures.",
+  "Apply to 3D. The person has to choose it.",
+  "The free curve of a motor and the shape of a drawn cam. Only the ready-made ones can be chosen.",
+  "Removing plots, and adding or moving sliders.",
+]
+
+[commands]
+read = ["read_mechanism", "advance", "reset"]
+edit = [
+  "add_parts",
+  "change_items",
+  "remove_items",
+  "remove_motor",
+  "set_gravity",
+  "choose_motion",
+  "add_plot",
+]

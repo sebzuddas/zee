@@ -14188,6 +14188,207 @@ fn assert_drag_state_cleared(panel: &ProjectPanel) {
     assert_eq!(panel.previous_drag_position, None);
 }
 
+#[gpui::test]
+async fn test_clicking_an_incompatible_file_offers_workbenches(cx: &mut gpui::TestAppContext) {
+    init_test_with_editor(cx);
+    let window_size = size(px(800.), px(600.));
+    let (panel, mut cx) = open_panel_with_tree(json!({"notes.txt": ""}), window_size, cx).await;
+    let cx = &mut cx;
+    let workspace = panel.read_with(cx, |panel, _| panel.workspace.upgrade().unwrap());
+    workspace.update_in(cx, |workspace, window, cx| {
+        let programming = workspace.active_pane().clone();
+        workspace.open_workbench_tab(&programming, window, cx);
+        let cad = workspace.active_pane().clone();
+        workspace.choose_workbench(&cad, WorkbenchKind::MechanicalCad, window, cx);
+    });
+    cx.run_until_parked();
+
+    let row = panel.read_with(cx, |panel, cx| {
+        let worktree = panel.project.read(cx).visible_worktrees(cx).next().unwrap();
+        let entry = worktree.read(cx).entry_for_path(rel_path("notes.txt"));
+        entry_row_bounds(panel, entry.unwrap().id)
+    });
+    cx.simulate_click(row.center(), Modifiers::none());
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.active_workbench(cx), WorkbenchKind::MechanicalCad);
+        assert!(workspace.active_item(cx).is_none());
+    });
+    panel.read_with(cx, |panel, _| assert!(panel.context_menu.is_some()));
+
+    cx.dispatch_action(menu::SelectNext);
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.active_workbench(cx), WorkbenchKind::Programming);
+        assert!(workspace.active_item(cx).is_some());
+    });
+    panel.read_with(cx, |panel, _| assert!(panel.context_menu.is_none()));
+}
+
+#[gpui::test]
+async fn test_open_with_lists_the_other_workbenches(cx: &mut gpui::TestAppContext) {
+    init_test_with_editor(cx);
+    let window_size = size(px(800.), px(600.));
+    let tree = json!({"folder": {}, "notes.txt": ""});
+    let (panel, mut cx) = open_panel_with_tree(tree, window_size, cx).await;
+    let cx = &mut cx;
+    let workspace = panel.read_with(cx, |panel, _| panel.workspace.upgrade().unwrap());
+    let right_click = |name: &str, cx: &mut VisualTestContext| {
+        let row = panel.read_with(cx, |panel, cx| {
+            let worktree = panel.project.read(cx).visible_worktrees(cx).next().unwrap();
+            let entry = worktree.read(cx).entry_for_path(rel_path(name));
+            entry_row_bounds(panel, entry.unwrap().id)
+        });
+        cx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(row.center(), MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| assert!(panel.context_menu.is_some()));
+    };
+
+    // The first line is "New File" where no other workbench opens the file.
+    right_click("notes.txt", cx);
+    cx.dispatch_action(menu::SelectFirst);
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, _| assert!(panel.state.edit_state.is_some()));
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        let programming = workspace.active_pane().clone();
+        workspace.open_workbench_tab(&programming, window, cx);
+        let cad = workspace.active_pane().clone();
+        workspace.choose_workbench(&cad, WorkbenchKind::MechanicalCad, window, cx);
+    });
+    cx.run_until_parked();
+
+    right_click("folder", cx);
+    cx.dispatch_action(menu::SelectFirst);
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, _| assert!(panel.state.edit_state.is_some()));
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+
+    right_click("notes.txt", cx);
+    cx.dispatch_action(menu::SelectFirst);
+    cx.dispatch_action(menu::SelectChild);
+    cx.run_until_parked();
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.active_workbench(cx), WorkbenchKind::Programming);
+        assert!(workspace.active_item(cx).is_some());
+    });
+}
+
+#[gpui::test]
+async fn test_a_project_file_lists_designs(cx: &mut gpui::TestAppContext) {
+    init_test_with_editor(cx);
+    cx.update(|cx| {
+        workspace::register_workbench(
+            WorkbenchKind::MechanicalCad,
+            workspace::Workbench {
+                open: |_, _, _, cx| Box::new(cx.new(workspace::item::test::TestItem::new)),
+                new_document: None,
+                combine: None,
+            },
+            cx,
+        )
+    });
+    let tree = json!({ "arm.sc": "", "arm.stl": "", "hull.sc": "", "notes.txt": "" });
+    let window_size = size(px(800.), px(600.));
+    let (panel, mut cx) = open_panel_with_tree(tree, window_size, cx).await;
+    let cx = &mut cx;
+    let designs = |cx: &mut VisualTestContext| -> Vec<String> {
+        panel.read_with(cx, |panel, cx| {
+            let worktree = panel.project.read(cx).visible_worktrees(cx).next().unwrap();
+            let project = panel.zee_project(worktree.read(cx).id());
+            let designs = project.into_iter().flat_map(|project| project.designs());
+            let designs = designs.map(|design| {
+                let files = design.files.iter().map(|file| file.as_unix_str());
+                format!("{}: {}", design.name, files.collect::<Vec<_>>().join(" "))
+            });
+            designs.collect()
+        })
+    };
+    assert!(designs(cx).is_empty());
+    assert!(cx.debug_bounds("designs").is_none());
+    let shows_files =
+        |cx: &mut VisualTestContext| panel.read_with(cx, |panel, cx| panel.shows_file_list(cx));
+    assert!(shows_files(cx));
+
+    // A person can do without a project, and is not asked again.
+    let refusal = cx.debug_bounds("refuse-offer").unwrap();
+    cx.simulate_click(refusal.center(), Modifiers::none());
+    cx.run_until_parked();
+    panel.update(cx, |panel, cx| panel.update_designs(cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-offer").is_none());
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel.create_zee_project(&NewZeeProject, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(designs(cx), ["arm: arm.sc arm.stl", "hull: hull.sc"]);
+
+    // The designs take the place of the files, which are one click away.
+    assert!(!shows_files(cx));
+    let id = panel.read_with(cx, |panel, _| *panel.zee_projects.keys().next().unwrap());
+    let all_files: &'static str = Box::leak(format!("all-files-{id}").into_boxed_str());
+    for is_shown in [true, false] {
+        let row = cx.debug_bounds(all_files).unwrap();
+        cx.simulate_click(row.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(shows_files(cx), is_shown);
+    }
+
+    // The first line is "Open With", and the second one "Move to Design".
+    let row = cx.debug_bounds("design-file-hull.sc").unwrap();
+    cx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(row.center(), MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    cx.dispatch_action(menu::SelectFirst);
+    cx.dispatch_action(menu::SelectNext);
+    cx.dispatch_action(menu::SelectChild);
+    cx.run_until_parked();
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    assert_eq!(designs(cx), ["arm: arm.sc hull.sc arm.stl"]);
+
+    // The project file follows a new name.
+    let renamed = panel.update(cx, |panel, cx| {
+        panel.project.update(cx, |project, cx| {
+            let worktree = project.visible_worktrees(cx).next().unwrap();
+            let (id, entry) = {
+                let worktree = worktree.read(cx);
+                let entry = worktree.entry_for_path(rel_path("hull.sc")).unwrap();
+                (worktree.id(), entry.id)
+            };
+            project.rename_entry(entry, (id, rel_path("boat.sc")).into(), cx)
+        })
+    });
+    renamed.await.unwrap();
+    cx.run_until_parked();
+    assert_eq!(designs(cx), ["arm: arm.sc boat.sc arm.stl"]);
+
+    let row = cx.debug_bounds("design-file-boat.sc").unwrap();
+    cx.simulate_click(row.center(), Modifiers::none());
+    cx.run_until_parked();
+    let workspace = panel.read_with(cx, |panel, _| panel.workspace.upgrade().unwrap());
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.active_workbench(cx), WorkbenchKind::MechanicalCad);
+        assert!(workspace.active_item(cx).is_some());
+    });
+
+    let button = cx.debug_bounds("project-parts").unwrap();
+    cx.simulate_click(button.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-bill").is_some());
+    assert!(cx.debug_bounds("designs").is_some());
+}
+
 async fn open_panel_with_tree(
     tree: serde_json::Value,
     window_size: Size<Pixels>,

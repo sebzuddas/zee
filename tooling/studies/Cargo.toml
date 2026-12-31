@@ -1,0 +1,41 @@
+[package]
+name = "zee-studies"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "Designs controllers, wings, propellers, and heat sinks for Zee, without a window"
+
+[dependencies]
+engineering_heat = { path = "../../crates/engineering_heat" }
+engineering_materials = { path = "../../crates/engineering_materials" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+simulator_kit = { path = "../simulator_kit" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLResource",
+    "MTLTypes",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+opt-level = 2
+
+[workspace]
