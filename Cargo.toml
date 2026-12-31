@@ -205,6 +205,7 @@ members = [
     "crates/streaming_diff",
     "crates/study_workbench",
     "crates/svg_preview",
+    "crates/systems_workbench",
     "crates/syntax_theme",
     "crates/system_specs",
     "crates/tab_switcher",
@@ -477,6 +478,7 @@ sqlez_macros = { path = "crates/sqlez_macros" }
 streaming_diff = { path = "crates/streaming_diff" }
 study_workbench = { path = "crates/study_workbench" }
 svg_preview = { path = "crates/svg_preview" }
+systems_workbench = { path = "crates/systems_workbench" }
 syntax_theme = { path = "crates/syntax_theme" }
 system_specs = { path = "crates/system_specs" }
 tab_switcher = { path = "crates/tab_switcher" }

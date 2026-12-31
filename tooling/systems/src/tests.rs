@@ -300,6 +300,36 @@ fn test_documents_and_the_model_change_each_other() {
 }
 
 #[test]
+fn test_an_empty_document_starts_with_what_is_known() {
+    let mut session = Session::new("");
+    let need = json!({ "kind": "need", "statement": "It holds.", "block": 0 });
+    session.ask("add_item", need);
+    let blocks = session.blocks("concept_of_operations");
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["item"], "N-1");
+
+    let stage = "system_requirements";
+    for statement in ["It shall be red.", "It shall be light."] {
+        let add = json!({ "kind": "requirement", "statement": statement });
+        session.ask("add_item", add);
+    }
+    let text = json!({ "stage": stage, "index": 0, "kind": "paragraph", "text": "Start." });
+    session.ask("add_block", text);
+    let blocks = session.blocks(stage);
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[0]["text"], "Start.");
+    assert_eq!(blocks[2]["item"], "R-2");
+    session.ask("undo", json!({}));
+
+    let third = json!({ "kind": "requirement", "statement": "It shall be flat.", "block": 0 });
+    session.ask("add_item", third);
+    let blocks = session.blocks(stage);
+    let items: Vec<_> = blocks.iter().map(|it| it["item"].clone()).collect();
+    assert_eq!(items, ["R-3", "R-1", "R-2"]);
+    session.assert_sound();
+}
+
+#[test]
 fn test_names_are_not_used_again() {
     let mut session = Session::new("");
     let add = json!({ "kind": "requirement", "statement": "It shall work." });

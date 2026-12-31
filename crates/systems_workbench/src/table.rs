@@ -1,0 +1,368 @@
+//! The needs and requirements as a table, with what is linked to each.
+
+use std::path::Path;
+
+use anyhow::Context as _;
+use editor::{Editor, EditorEvent};
+use engineering_workbench::choice_menu;
+use gpui::{MouseButton, MouseDownEvent, Window, list, prelude::FluentBuilder as _};
+use serde_json::json;
+use ui::{Tooltip, prelude::*};
+
+use crate::{
+    ExportTable,
+    system_view::{Item, ItemKind, LinkKind, Method, Stage, Status, SystemView},
+    systems_canvas::{Field, Page, Place, SystemsCanvas},
+};
+
+const COLUMNS: [&str; 7] = [
+    "Name",
+    "Statement",
+    "From",
+    "Stage",
+    "Method",
+    "Passes If",
+    "Status",
+];
+
+fn column(index: usize) -> Div {
+    let cell = div().px_2().py_1().min_w_0().overflow_hidden();
+    match index {
+        0 => cell.flex_none().w(rems(4.5)),
+        1 => cell.flex_grow(3.).flex_basis(px(0.)),
+        2 => cell.flex_none().w(rems(5.)),
+        3 => cell.flex_none().w(rems(9.)),
+        4 => cell.flex_none().w(rems(8.)),
+        5 => cell.flex_grow(2.).flex_basis(px(0.)),
+        _ => cell.flex_none().w(rems(7.5)),
+    }
+}
+
+fn status_label(status: Status) -> Label {
+    let color = match status {
+        Status::Linked => Color::Success,
+        _ => Color::Warning,
+    };
+    Label::new(status.title())
+        .size(LabelSize::Small)
+        .color(color)
+}
+
+impl SystemsCanvas {
+    pub(crate) fn table_rows(&self, cx: &App) -> Vec<Item> {
+        let Some(view) = &self.view else {
+            return Vec::new();
+        };
+        let filter = self.filter.as_ref().map(|it| it.read(cx).text(cx));
+        let filter = filter.unwrap_or_default().trim().to_lowercase();
+        let rows = view.requirements().into_iter().filter(|it| {
+            let text = format!(
+                "{} {} {} {}",
+                it.key,
+                it.title.clone().unwrap_or_default(),
+                it.statement,
+                view.status(it).title()
+            );
+            text.to_lowercase().contains(&filter)
+        });
+        rows.cloned().collect()
+    }
+
+    fn filter_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.filter.is_none() {
+            let editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Filter by name, text, or status", window, cx);
+                editor
+            });
+            let events = cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| {
+                if matches!(event, EditorEvent::BufferEdited) && this.page == Page::Table {
+                    this.refresh_rows(cx);
+                }
+            });
+            self.keep(events);
+            self.filter = Some(editor);
+        }
+        div()
+            .debug_selector(|| "filter".into())
+            .w(rems(20.))
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(self.filter.clone())
+            .into_any_element()
+    }
+
+    pub(crate) fn render_table(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let filter = self.filter_editor(window, cx);
+        let add =
+            |id: &'static str, label: &'static str, kind: &'static str, text: &'static str| {
+                let button = Button::new(id, label)
+                    .style(ButtonStyle::Outlined)
+                    .label_size(LabelSize::Small)
+                    .start_icon(Icon::new(IconName::Plus).size(IconSize::XSmall))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.add_row(kind, text, cx);
+                    }));
+                div().debug_selector(move || id.into()).child(button)
+            };
+        let bar = h_flex()
+            .flex_none()
+            .w_full()
+            .p_2()
+            .gap_2()
+            .child(filter)
+            .child(add("add-need", "Need", "need", "New need"))
+            .child(add(
+                "add-requirement",
+                "Requirement",
+                "requirement",
+                "New requirement",
+            ));
+        let border = cx.theme().colors().border;
+        let header = COLUMNS.into_iter().enumerate().map(|(index, name)| {
+            column(index).child(Label::new(name).size(LabelSize::Small).color(Color::Muted))
+        });
+        let header = h_flex()
+            .flex_none()
+            .w_full()
+            .border_b_1()
+            .border_color(border)
+            .children(header);
+        let rows = self.table_rows(cx);
+        let body = if rows.is_empty() {
+            let hint = match self
+                .view
+                .as_ref()
+                .is_some_and(|it| it.requirements().is_empty())
+            {
+                true => "Add a need or a requirement here, or write it in a document.",
+                false => "Nothing matches the filter.",
+            };
+            let hint = Label::new(hint).color(Color::Muted);
+            div().p_4().child(hint).into_any_element()
+        } else {
+            list(
+                self.rows.clone(),
+                cx.processor(|this, index: usize, _, cx| {
+                    let row = this.table_rows(cx).into_iter().nth(index);
+                    match (row, this.view.clone()) {
+                        (Some(item), Some(view)) => this.render_row(&item, &view, cx),
+                        _ => div().into_any_element(),
+                    }
+                }),
+            )
+            .flex_1()
+            .w_full()
+            .into_any_element()
+        };
+        v_flex()
+            .size_full()
+            .child(bar)
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn add_row(&mut self, kind: &'static str, text: &'static str, cx: &mut Context<Self>) {
+        let added = self.change("add_item", json!({ "kind": kind, "statement": text }), cx);
+        cx.spawn(async move |this, cx| {
+            let Some(reply) = added.await else {
+                return Ok(());
+            };
+            let key = SharedString::from(reply["key"].as_str().unwrap_or_default().to_owned());
+            this.update(cx, |this, cx| this.edit_row(key, text, cx))
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn render_row(&self, item: &Item, view: &SystemView, cx: &mut Context<Self>) -> AnyElement {
+        let key = item.key.clone();
+        let is_selected = self.selected.as_ref() == Some(&key);
+        let small = |text: SharedString| Label::new(text).size(LabelSize::Small);
+        let origins = view.sources(LinkKind::Derive, &key).join(", ");
+        let criterion = view.check_of(&key).map(|it| it.statement.clone());
+        let status = view.status(item);
+        let cells = [
+            small(key.clone()).color(Color::Accent).into_any_element(),
+            self.render_field(
+                &key,
+                Field::Statement,
+                Place::Table,
+                item.statement.clone(),
+                "Statement",
+                cx,
+            ),
+            small(origins.into()).into_any_element(),
+            small(item.stage.map_or("", Stage::title).into())
+                .color(Color::Muted)
+                .into_any_element(),
+            // A need is met when its requirements are.
+            match item.kind {
+                ItemKind::Need => div().into_any_element(),
+                _ => self.render_method(&key, Place::Table, view, cx),
+            },
+            match item.kind {
+                ItemKind::Need => div().into_any_element(),
+                _ => self.render_field(
+                    &key,
+                    Field::Criterion,
+                    Place::Table,
+                    criterion.unwrap_or_default(),
+                    "",
+                    cx,
+                ),
+            },
+            div()
+                .id("status")
+                .tooltip(Tooltip::text(status.explanation()))
+                .child(status_label(status))
+                .into_any_element(),
+        ];
+        let colors = cx.theme().colors();
+        let (selected, hover) = (colors.element_selected, colors.element_hover);
+        let (selector, menu_key) = (format!("row-{key}"), key.clone());
+        h_flex()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .w_full()
+            .items_start()
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .hover(|row| row.bg(hover))
+            .when(is_selected, |row| row.bg(selected))
+            .on_click(cx.listener(move |this, _, _, cx| this.select(Some(key.clone()), cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.select(Some(menu_key.clone()), cx);
+                    let groups = vec![this.item_choices(&menu_key, cx)];
+                    this.open_menu(groups, event.position, window, cx);
+                }),
+            )
+            .children(
+                cells
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, cell)| column(index).child(cell)),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn render_method(
+        &self,
+        key: &SharedString,
+        place: Place,
+        view: &SystemView,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let method = view.check_of(key).and_then(|it| it.method);
+        let choices = Method::ALL.map(|it| {
+            let arguments = json!({ "key": key, "method": it });
+            Self::change_choice(it.title(), "set_check", arguments, cx).on(method == Some(it))
+        });
+        let id = format!("{place:?}-{key}-method").to_lowercase();
+        choice_menu(id, method.map_or("Choose", Method::title), choices.into())
+    }
+
+    /// The requirements of one stage inside its document.
+    pub(crate) fn render_stage_table(&self, stage: Stage, cx: &mut Context<Self>) -> AnyElement {
+        let Some(view) = self.view.clone() else {
+            return div().into_any_element();
+        };
+        let border = cx.theme().colors().border;
+        let rows = view.requirements().into_iter();
+        let rows = rows.filter(|it| it.stage == Some(stage)).map(|item| {
+            let key = item.key.clone();
+            let small = |text: SharedString| Label::new(text).size(LabelSize::Small);
+            h_flex()
+                .id(SharedString::from(format!("stage-row-{key}")))
+                .w_full()
+                .items_start()
+                .border_b_1()
+                .border_color(border)
+                .on_click(cx.listener({
+                    let key = key.clone();
+                    move |this, _, _, cx| this.select(Some(key.clone()), cx)
+                }))
+                .child(column(0).child(small(key).color(Color::Accent)))
+                .child(column(1).child(small(item.statement.clone())))
+                .child(column(6).child(status_label(view.status(item))))
+        });
+        let rows: Vec<_> = rows.collect();
+        let is_empty = rows.is_empty();
+        v_flex()
+            .w_full()
+            .border_t_1()
+            .border_color(border)
+            .children(rows)
+            .when(is_empty, |table| {
+                let hint = "This stage has no needs or requirements yet.";
+                table.child(Label::new(hint).size(LabelSize::Small).color(Color::Muted))
+            })
+            .into_any_element()
+    }
+
+    pub(crate) fn export_table(&mut self, _: &ExportTable, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = &self.view else {
+            return;
+        };
+        let table = csv(view);
+        let source = self.design.read(cx).abs_path().clone();
+        let folder = source.parent().unwrap_or(Path::new("/"));
+        let name = source.file_stem().unwrap_or_default().to_string_lossy();
+        let chosen = cx.prompt_for_new_path(folder, Some(&format!("{name}-requirements.csv")));
+        cx.spawn(async move |this, cx| {
+            let saved = async {
+                if let Some(path) = chosen.await?? {
+                    let write = cx.background_spawn(async move {
+                        let written = std::fs::write(&path, table);
+                        written.with_context(|| format!("could not write {}", path.display()))
+                    });
+                    write.await?;
+                }
+                anyhow::Ok(())
+            };
+            if let Err(error) = saved.await {
+                this.update(cx, |this, cx| {
+                    let design = this.design.clone();
+                    design.update(cx, |design, cx| design.show_error(&error, cx));
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+}
+
+pub(crate) fn csv(view: &SystemView) -> String {
+    let quoted = |text: &str| match text.contains([',', '"', '\n']) {
+        true => format!("\"{}\"", text.replace('"', "\"\"")),
+        false => text.to_owned(),
+    };
+    let rows = view.requirements().into_iter().map(|item| {
+        let check = view.check_of(&item.key);
+        let cells = [
+            item.key.to_string(),
+            item.statement.to_string(),
+            view.sources(LinkKind::Derive, &item.key).join(" "),
+            item.stage.map_or("", Stage::title).into(),
+            check
+                .and_then(|it| it.method)
+                .map_or("", Method::title)
+                .into(),
+            check.map(|it| it.statement.to_string()).unwrap_or_default(),
+            view.status(item).title().into(),
+        ];
+        cells.map(|it| quoted(&it)).join(",")
+    });
+    let lines: Vec<_> = std::iter::once(COLUMNS.join(",")).chain(rows).collect();
+    lines.join("\n") + "\n"
+}

@@ -30,7 +30,7 @@ Measured on an M1 with 16 GB of memory:
 ## Test the workbench code
 
 ```sh
-script/zee test -p engineering_materials -p engineering_heat -p engineering_engine -p engineering_workbench -p electrical_workbench -p mechanical_workbench -p circuit_workbench -p mechanism_workbench -p study_workbench
+script/zee test -p engineering_materials -p engineering_heat -p engineering_engine -p engineering_workbench -p electrical_workbench -p mechanical_workbench -p circuit_workbench -p mechanism_workbench -p study_workbench -p systems_workbench
 script/zee test -p workspace -p project -p project_panel -p file_finder --lib --test integration
 ```
 
@@ -150,5 +150,7 @@ A `.sysml` file with the system model opens in `zee-systems`, a program in `tool
 `files.rs` holds the texts of all these files, and one history covers them. `model.rs` reads the SysML with sysml-v2-rs and writes edits as text, because the library cannot add or change items. `draft.rs` makes a change: it reads the model again after each edit and refuses the change if anything else in the model differs, so an edit can never damage what it was not meant for. `page.rs` reads and writes the blocks of the documents. `system.rs` answers the requests; only what `commands()` lists is offered to agents, who can propose needs and requirements but not change them.
 
 The standard library of SysML is under the EPL-2.0 and cannot be built into Zee, so do not add `sysmlv2-stdlib` or a crate that depends on it. The build script installs its files beside the program with their license. For `cargo test` in the folder, `ZEE_SYSML_LIBRARY` names a folder with them; `ZEE_SYSML_EXAMPLES` names a copy of the official SysML v2 release, to edit all of its examples as well.
+
+On the side of Zee, `systems_workbench` shows it all. `systems_canvas.rs` owns the one text that is being typed and turns it into a command. `document.rs` shows a document as blocks, `table.rs` the needs and requirements, and `details.rs` the panel. A view never keeps a change to itself: it sends a command and shows the model that comes back.
 
 Reading the library takes about 0.2 seconds, so a thread has it ready before the next edit. An edit of a small model then takes about 0.03 seconds, and of one with 1,000 requirements about 0.4 seconds.

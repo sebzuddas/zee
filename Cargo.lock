@@ -18839,6 +18839,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "systems_workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "db",
+ "editor",
+ "engineering_engine",
+ "engineering_workbench",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "language",
+ "log",
+ "markdown",
+ "menu",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "tempfile",
+ "theme",
+ "theme_settings",
+ "ui",
+ "workspace",
+ "zed_actions",
+]
+
+[[package]]
 name = "tab_switcher"
 version = "0.1.0"
 dependencies = [
@@ -23647,6 +23676,7 @@ dependencies = [
  "svg_preview",
  "sysinfo 0.39.6",
  "system_specs",
+ "systems_workbench",
  "tab_switcher",
  "tabular_data_preview",
  "tasks_ui",

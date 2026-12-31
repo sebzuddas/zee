@@ -28,6 +28,8 @@ pub struct Program {
     recovery_folder: &'static str,
     document_kind: &'static str,
     empty_design: &'static str,
+    /// The request for everything that a canvas shows, if it does not ask itself.
+    view: Option<&'static str>,
 }
 
 pub const CIRCUITS: Program = Program {
@@ -40,6 +42,7 @@ pub const CIRCUITS: Program = Program {
     // The settings that CircuitJS1 gives a new circuit: the time step, the
     // speed, the speed of the current, and the range of voltages.
     empty_design: "$ 1 0.000005 10.20027730826997 50 5 50 5e-11\n",
+    view: None,
 };
 
 pub const MECHANISMS: Program = Program {
@@ -50,6 +53,7 @@ pub const MECHANISMS: Program = Program {
     recovery_folder: "mechanism_recovery",
     document_kind: "mechanism",
     empty_design: "{\n  \"version\": 1,\n  \"has_gravity\": true\n}\n",
+    view: None,
 };
 
 pub const CONTROLLERS: Program = Program {
@@ -60,6 +64,7 @@ pub const CONTROLLERS: Program = Program {
     recovery_folder: "control_recovery",
     document_kind: "control",
     empty_design: "{\n  \"version\": 1\n}\n",
+    view: None,
 };
 
 pub const WINGS: Program = Program {
@@ -70,6 +75,7 @@ pub const WINGS: Program = Program {
     recovery_folder: "wing_recovery",
     document_kind: "wing",
     empty_design: "{\n  \"version\": 1\n}\n",
+    view: None,
 };
 
 pub const PROPELLERS: Program = Program {
@@ -80,6 +86,7 @@ pub const PROPELLERS: Program = Program {
     recovery_folder: "propeller_recovery",
     document_kind: "propeller",
     empty_design: "{\n  \"version\": 1\n}\n",
+    view: None,
 };
 
 pub const HEAT_ESTIMATES: Program = Program {
@@ -90,6 +97,7 @@ pub const HEAT_ESTIMATES: Program = Program {
     recovery_folder: "heat_recovery",
     document_kind: "heat",
     empty_design: "{\n  \"version\": 1\n}\n",
+    view: None,
 };
 
 pub const SYSTEMS: Program = Program {
@@ -101,6 +109,7 @@ pub const SYSTEMS: Program = Program {
     document_kind: "system",
     // The first change writes the package that everything goes into.
     empty_design: "",
+    view: Some("view"),
 };
 
 impl Program {
@@ -308,13 +317,21 @@ impl EngineAdapter for Simulator {
         .boxed()
     }
 
-    /// A simulation moves all the time, so its canvas asks for each frame itself.
+    /// A simulation moves all the time, so its canvas asks for each frame itself, and
+    /// there is no view.
     fn scene<'a>(
         &'a self,
-        _connection: &'a Connection,
+        connection: &'a Connection,
         _arguments: Value,
     ) -> BoxFuture<'a, Result<Vec<u8>>> {
-        async { Ok(Vec::new()) }.boxed()
+        async move {
+            let Some(view) = self.program.view else {
+                return Ok(Vec::new());
+            };
+            let view = connection.request(view, json!({})).await?;
+            Ok(view.get().as_bytes().to_vec())
+        }
+        .boxed()
     }
 
     fn can_check(&self) -> bool {

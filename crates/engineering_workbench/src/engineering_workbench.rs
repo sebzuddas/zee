@@ -75,7 +75,7 @@ pub use scope::{Plot, Scope, render_scopes};
 pub use search_picker::{SearchChoice, SearchPicker, search_picker};
 pub use side_panel::PanelButton;
 pub use slider::{SliderMove, slider};
-pub use toolbar::{MenuChoice, PlacedMenu, Tool, ToolButton};
+pub use toolbar::{MenuChoice, PlacedMenu, Tool, ToolButton, choice_menu};
 pub use view_cube::{ViewCube, render_view_cube};
 pub use viewport::{Extent, Viewport, grid_step, middle};
 pub use workbench_view::{

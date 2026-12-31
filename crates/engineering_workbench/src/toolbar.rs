@@ -152,26 +152,37 @@ impl Tool {
                         .on_click(move |_, window, cx| choose(window, cx))
                 }))
                 .into_any_element(),
-            Tool::Menu { id, label, choices } => div()
-                .flex_none()
-                .debug_selector(move || id.into())
-                .child(
-                    PopoverMenu::new(id)
-                        .trigger(
-                            Button::new((id, 0usize), label)
-                                .label_size(LabelSize::Small)
-                                .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
-                        )
-                        .menu(move |window, cx| {
-                            let choices = choices.clone();
-                            Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                                choices.into_iter().fold(menu, add_choice)
-                            }))
-                        }),
-                )
-                .into_any_element(),
+            Tool::Menu { id, label, choices } => choice_menu(id, label, choices),
         }
     }
+}
+
+/// A button that opens a list to choose from.
+pub fn choice_menu(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    choices: Vec<MenuChoice>,
+) -> AnyElement {
+    let id = id.into();
+    let selector = id.to_string();
+    div()
+        .flex_none()
+        .debug_selector(move || selector)
+        .child(
+            PopoverMenu::new(id.clone())
+                .trigger(
+                    Button::new((id, 0usize), label.into())
+                        .label_size(LabelSize::Small)
+                        .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
+                )
+                .menu(move |window, cx| {
+                    let choices = choices.clone();
+                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                        choices.into_iter().fold(menu, add_choice)
+                    }))
+                }),
+        )
+        .into_any_element()
 }
 
 fn add_choice(menu: ContextMenu, choice: MenuChoice) -> ContextMenu {

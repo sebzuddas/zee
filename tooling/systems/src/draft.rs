@@ -326,9 +326,11 @@ impl<'a> Draft<'a> {
         let Some(stage) = item.stage else {
             return Ok(());
         };
+        if block.is_some() {
+            self.start_page(stage, Some(key));
+        }
         match (self.files.page(stage).is_some(), block) {
-            (false, Some(_)) => self.change_page(stage, |_| Ok(String::new())),
-            (false, None) => Ok(()),
+            (false, _) => Ok(()),
             (true, Some(index)) => self.change_page(stage, |text| {
                 Ok(page::inserted(text, Some(index), &Block::of_item(&item)))
             }),
@@ -522,10 +524,23 @@ impl<'a> Draft<'a> {
         Ok(block)
     }
 
-    pub fn add_block(&mut self, stage: Stage, index: Option<usize>, block: &Block) -> Result<()> {
-        if self.files.page(stage).is_none() {
-            self.files.set(page_name(stage), String::new());
+    /// Starts a document without a template. What the model has for its stage already is
+    /// in it, except for an item that is about to be added.
+    fn start_page(&mut self, stage: Stage, except: Option<&str>) {
+        if self.files.page(stage).is_some() {
+            return;
         }
+        let items = self.model.items.iter();
+        let items = items.filter(|it| it.stage == Some(stage) && it.kind != Kind::Check);
+        let items = items.filter(|it| Some(it.key.as_str()) != except);
+        let text = items.fold(String::new(), |text, it| {
+            page::inserted(&text, None, &Block::of_item(it))
+        });
+        self.files.set(page_name(stage), text);
+    }
+
+    pub fn add_block(&mut self, stage: Stage, index: Option<usize>, block: &Block) -> Result<()> {
+        self.start_page(stage, None);
         self.change_page(stage, |text| Ok(page::inserted(text, index, block)))
     }
 

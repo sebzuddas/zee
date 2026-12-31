@@ -736,6 +736,7 @@ fn main() {
         mechanical_workbench::init(cx);
         mechanism_workbench::init(cx);
         study_workbench::init(cx);
+        systems_workbench::init(cx);
         circuit_workbench::init(cx);
         engineering_agent::init(cx);
         #[cfg(target_os = "macos")]

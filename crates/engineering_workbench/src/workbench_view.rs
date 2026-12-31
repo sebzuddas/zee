@@ -68,6 +68,8 @@ pub trait WorkbenchCanvas: Render + Sized {
     /// Whether the canvas shows the problems of a design all the time, so that
     /// there is nothing to check.
     const SHOWS_PROBLEMS: bool = false;
+    /// Whether there is something to come closer to.
+    const HAS_ZOOM: bool = true;
 
     fn new(design: Entity<Design>, focus_handle: FocusHandle, cx: &mut Context<Self>) -> Self;
 
@@ -1261,7 +1263,9 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
                             .min_w_0()
                             .h_full()
                             .child(self.canvas.clone())
-                            .child(self.render_zoom_controls(cx)),
+                            .when(C::HAS_ZOOM, |canvas| {
+                                canvas.child(self.render_zoom_controls(cx))
+                            }),
                     )
                     .child(panel),
             )
