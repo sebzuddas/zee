@@ -18,6 +18,7 @@ use ui::{Tooltip, prelude::*};
 use crate::{
     system_view::{Item, ItemKind, LinkKind, Status, SystemView},
     systems_canvas::{Field, Page, Place, SystemsCanvas, Target},
+    table::status_color,
 };
 
 const BOX: [f32; 2] = [210., 78.];
@@ -1267,7 +1268,6 @@ impl SystemsCanvas {
         };
         let (muted, plain, accent) = (colors.text_muted, colors.text, colors.text_accent);
         let status = view.status(item);
-        let warning = cx.theme().status().warning;
         let name = match is_part {
             true => item.title.clone().unwrap_or_else(|| key.clone()),
             false => key.clone(),
@@ -1307,7 +1307,7 @@ impl SystemsCanvas {
                             it.child(
                                 div()
                                     .text_size(scaled(11.))
-                                    .text_color(warning)
+                                    .text_color(status_color(status).color(cx))
                                     .child(status.title()),
                             )
                         }),
@@ -1439,6 +1439,7 @@ mod tests {
         let view = json!({
             "items": items.collect::<Vec<_>>(), "links": links, "documents": [],
             "conflicts": [], "proposals": [], "diagrams": diagrams, "errors": [],
+            "evidence": { "designs": [], "results": [], "validations": [] },
         });
         serde_json::from_value(view).unwrap()
     }

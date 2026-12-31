@@ -1,0 +1,19 @@
+# How agents work with this tool. The engine lists only what agents can use, and a
+# command without an entry asks.
+title = "Systems Engineering"
+engine = "Zee Systems"
+extensions = ["sysml"]
+purpose = "Keeps the needs, requirements, and architecture of a project in one SysML v2 model, with a document for each stage. Use it to start a new system, and to read what a design has to do before you make it."
+
+# What a person can do here and an agent cannot. Check it whenever the engine or its
+# commands change (ENG-10). An empty list says that nothing is missing.
+gaps = [
+  "Accepting or rejecting proposals, validating a stage, and marking results. The person decides about those.",
+  "Running the check of a requirement. The person clicks Check.",
+  "Moving, removing, and importing blocks of a document.",
+  "Diagrams: moving boxes and pictures of them.",
+]
+
+[commands]
+read = ["read_model", "read_document", "trace"]
+edit = ["create_document", "write_block", "propose"]

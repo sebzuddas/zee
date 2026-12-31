@@ -23,6 +23,7 @@ mod persistence;
 mod project_bill;
 #[cfg(target_os = "macos")]
 mod quit;
+mod requirements;
 mod scope;
 mod search_picker;
 mod side_panel;
@@ -71,6 +72,10 @@ pub use materials::{
 pub use project_bill::{BillSource, BuiltDesign, ProjectBill, open_project_bill};
 #[cfg(target_os = "macos")]
 pub use quit::ask_before_quitting;
+pub use requirements::{
+    LinkTarget, LinkToRequirement, Reading, RequirementKeeper, beyond_limits, link_to_requirement,
+    numbers_in, read_measure, shown_number,
+};
 pub use scope::{Plot, Scope, render_scopes};
 pub use search_picker::{SearchChoice, SearchPicker, search_picker};
 pub use side_panel::PanelButton;

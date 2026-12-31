@@ -1,13 +1,14 @@
 //! A change that is being made: new texts of the files, with the model that they
 //! say. Nothing of it counts until the whole change has worked.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use simulator_kit::{Result, read};
 
 use crate::{
+    evidence::{DesignFiles, DesignLink, Evidence, RecordResult, Validate, without_nulls},
     files::{Files, LAYOUT, PROPOSALS, page_name},
     model::{Engine, Item, Kind, LinkKind, Method, Model, NewRequirement, Stage, one_paragraph},
     page::{self, Block, BlockKind},
@@ -153,13 +154,14 @@ pub struct DeleteItem {
 }
 
 /// What can be proposed.
-pub const PROPOSABLE: [&str; 7] = [
+pub const PROPOSABLE: [&str; 8] = [
     "add_item",
     "set_statement",
     "set_title",
     "set_check",
     "link",
     "unlink",
+    "link_design",
     "delete_item",
 ];
 
@@ -169,6 +171,8 @@ pub struct Draft<'a> {
     engine: &'a Engine,
     /// Names the model when it has nothing in it yet.
     name: &'a str,
+    /// The folder that the model is in.
+    folder: &'a Path,
 }
 
 /// An item without where it is in the text.
@@ -187,12 +191,19 @@ fn said(item: &Item) -> impl PartialEq + '_ {
 }
 
 impl<'a> Draft<'a> {
-    pub fn new(files: Files, model: Model, engine: &'a Engine, name: &'a str) -> Self {
+    pub fn new(
+        files: Files,
+        model: Model,
+        engine: &'a Engine,
+        name: &'a str,
+        folder: &'a Path,
+    ) -> Self {
         Self {
             files,
             model,
             engine,
             name,
+            folder,
         }
     }
 
@@ -527,6 +538,10 @@ impl<'a> Draft<'a> {
                 self.change_pages(|text| Ok(page::with_diagrams_of(text, &key, &new)))?;
             }
         }
+        self.change_evidence(|it| {
+            it.rename(renamed);
+            Ok(())
+        })?;
         self.rename_in_diagrams(renamed)?;
         Ok(new)
     }
@@ -586,9 +601,12 @@ impl<'a> Draft<'a> {
     pub fn delete_item(&mut self, DeleteItem { key, with_links }: &DeleteItem) -> Result<()> {
         let gone = self.model.goes_with(key)?;
         let links = self.model.links.iter();
+        let designs = Evidence::read(&self.files)?.designs.into_iter();
+        let designs = designs.filter(|it| gone.contains(&it.item));
         let links: Vec<_> = links
             .filter(|it| gone.contains(&it.from) || gone.contains(&it.to))
             .map(|it| format!("{} and {}", it.from, it.to))
+            .chain(designs.map(|it| format!("{} and {} in {}", it.item, it.name, it.file)))
             .collect();
         let others: Vec<_> = gone.iter().filter(|it| *it != key).cloned().collect();
         if !with_links && !(links.is_empty() && others.is_empty()) {
@@ -604,7 +622,43 @@ impl<'a> Draft<'a> {
         }
         let text = self.model.delete(&self.files.model, &gone)?;
         self.edit(text, &gone)?;
+        self.change_evidence(|it| {
+            it.forget(&gone);
+            Ok(())
+        })?;
         self.change_pages(|text| page::without_items(text, &gone))
+    }
+
+    pub fn change_evidence(
+        &mut self,
+        change: impl FnOnce(&mut Evidence) -> Result<()>,
+    ) -> Result<()> {
+        let mut evidence = Evidence::read(&self.files)?;
+        change(&mut evidence)?;
+        evidence.write(&mut self.files)
+    }
+
+    pub fn link_design(&mut self, link: DesignLink) -> Result<()> {
+        if self.model.item(&link.item)?.kind == Kind::Check {
+            return Err(format!("{} is a check. Link its requirement.", link.item));
+        }
+        let link = link.normalized(self.folder)?;
+        self.change_evidence(|it| {
+            it.link(link);
+            Ok(())
+        })
+    }
+
+    pub fn record_result(&mut self, record: RecordResult, designs: &mut DesignFiles) -> Result<()> {
+        let mut evidence = Evidence::read(&self.files)?;
+        evidence.record(record, &self.model, self.folder, designs)?;
+        evidence.write(&mut self.files)
+    }
+
+    pub fn validate(&mut self, by: Validate) -> Result<()> {
+        let mut evidence = Evidence::read(&self.files)?;
+        evidence.validate(by, &self.files, &self.model)?;
+        evidence.write(&mut self.files)
     }
 
     pub fn create_page(&mut self, stage: Stage) -> Result<()> {
@@ -791,6 +845,11 @@ impl<'a> Draft<'a> {
             }
             "set_title" => is_known(&read::<SetTitle>(arguments.clone())?.key)?,
             "set_check" => is_known(&read::<SetCheck>(arguments.clone())?.key)?,
+            "link_design" => {
+                let link: DesignLink = read(arguments.clone())?;
+                is_known(&link.item)?;
+                link.normalized(self.folder)?;
+            }
             "delete_item" => is_known(&read::<DeleteItem>(arguments.clone())?.key)?,
             _ => {
                 let LinkEnds { from, to, .. } = read(arguments.clone())?;
@@ -799,10 +858,7 @@ impl<'a> Draft<'a> {
             }
         }
         proposal.id = proposals.iter().map(|it| it.id).max().unwrap_or(0) + 1;
-        if let Value::Object(arguments) = &mut proposal.arguments {
-            // TOML has no word for nothing.
-            arguments.retain(|_, it| !it.is_null());
-        }
+        without_nulls(&mut proposal.arguments);
         proposals.push(proposal);
         self.set_proposals(proposals)?;
         Ok(reserved)
@@ -878,6 +934,12 @@ impl<'a> Draft<'a> {
                 let ends: LinkEnds = read(arguments)?;
                 self.unlink(&ends)?;
                 ends.to
+            }
+            "link_design" => {
+                let link: DesignLink = read(arguments)?;
+                let key = link.item.clone();
+                self.link_design(link)?;
+                key
             }
             "delete_item" => {
                 let delete: DeleteItem = read(arguments)?;

@@ -109,7 +109,11 @@ impl SystemsCanvas {
                     .into_any_element()
             }),
         );
-        rows.size_full().into_any_element()
+        v_flex()
+            .size_full()
+            .children(self.render_validation(stage, cx))
+            .child(rows.flex_1().w_full())
+            .into_any_element()
     }
 
     fn render_missing_document(&self, stage: Stage, cx: &mut Context<Self>) -> AnyElement {

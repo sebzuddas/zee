@@ -5,6 +5,7 @@ use engineering_engine::HistoryStep;
 use engineering_workbench::{
     MenuChoice, PlacedMenu, ZoomToFit, add_to_agent,
     camera::{Camera, Plane, dot, subtract},
+    link_to_requirement,
 };
 use gpui::{Pixels, Point, SharedString, Window};
 use serde_json::json;
@@ -102,7 +103,13 @@ impl PartCanvas {
             let mut groups = self.item_choices(cx);
             if !self.tools.selection.is_empty() {
                 let before_view = groups.len().saturating_sub(1);
-                groups.insert(before_view, vec![add_to_agent(&self.focus_handle)]);
+                groups.insert(
+                    before_view,
+                    vec![
+                        add_to_agent(&self.focus_handle),
+                        link_to_requirement(&self.focus_handle),
+                    ],
+                );
             }
             groups
         };

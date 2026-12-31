@@ -16,7 +16,7 @@ use crate::model::Stage;
 
 pub const LAYOUT: &str = "layout.toml";
 pub const PROPOSALS: &str = "proposals.toml";
-const RESULTS: &str = "results.toml";
+pub const RESULTS: &str = "results.toml";
 
 pub fn page_name(stage: Stage) -> &'static str {
     match stage {
@@ -64,13 +64,13 @@ impl Files {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Stamp {
+pub struct Stamp {
     modified: SystemTime,
     size: u64,
 }
 
 impl Stamp {
-    fn of(path: &Path) -> Option<Self> {
+    pub fn of(path: &Path) -> Option<Self> {
         let metadata = fs::metadata(path).ok()?;
         Some(Self {
             modified: metadata.modified().ok()?,
@@ -105,6 +105,11 @@ impl Disk {
         std::iter::once(Stamp::of(&self.model))
             .chain(beside)
             .collect()
+    }
+
+    /// The folder that the model is in.
+    pub fn home(&self) -> &Path {
+        self.model.parent().unwrap_or(Path::new("/"))
     }
 
     pub fn is_changed(&self) -> bool {
@@ -187,8 +192,16 @@ pub fn remove(path: &Path) -> io::Result<()> {
 /// FNV-1a. The hashes of the standard library can differ between versions,
 /// after which unsaved work would not be found.
 pub fn fingerprint(path: &Path) -> u64 {
-    let bytes = path.as_os_str().as_encoded_bytes().iter();
-    bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+    fnv(path.as_os_str().as_encoded_bytes())
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+/// Tells versions of a text or a file apart, also after an update of Zee.
+pub fn hash(bytes: &[u8]) -> String {
+    format!("{:016x}", fnv(bytes))
 }

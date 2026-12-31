@@ -7,7 +7,7 @@ use engineering_engine::{
 };
 use engineering_workbench::{
     Applied as _, Design, DesignEvent, Discipline, Extent, Live, LiveCanvas, LiveFrame as _,
-    SelectedItem, Tool, ToolButton, Viewport, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit,
+    Reading, SelectedItem, Tool, ToolButton, Viewport, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit,
     grid_step, middle, render_scopes,
 };
 use gpui::{
@@ -602,6 +602,10 @@ impl WorkbenchCanvas for MechanismCanvas {
                 selected.push(SelectedItem {
                     name: SharedString::new(name),
                     reference: json!({ "item": details["item"], "name": name }),
+                    reading: Some(Reading {
+                        command: "read_mechanism",
+                        arguments: json!({ "item": details["item"] }),
+                    }),
                     details,
                 });
             }

@@ -8,7 +8,9 @@ use context_server::{
     listener::{Caller, McpServerTool, ToolResponse},
     types::ToolAnnotations,
 };
-use engineering_workbench::{AgentRules, require_trust};
+use engineering_workbench::{
+    AgentRules, RequirementKeeper, beyond_limits, read_measure, require_trust,
+};
 use gpui::{App, AsyncApp, Entity, WeakEntity};
 use language::Buffer;
 use project::{Project, ProjectPath};
@@ -200,6 +202,15 @@ pub(crate) fn notes_folder(project: &Entity<Project>, cx: &App) -> Option<Arc<Pa
     Some(worktree.read(cx).abs_path())
 }
 
+/// The files that keep the requirements of a project, once it has a system.
+fn requirement_files(project: &Entity<Project>, cx: &App) -> Vec<String> {
+    let Some(keeper) = RequirementKeeper::get(cx) else {
+        return Vec::new();
+    };
+    let files = (keeper.files)(project.read(cx), cx).into_iter();
+    files.map(|it| it.path.as_unix_str().to_owned()).collect()
+}
+
 /// What the notes require of a design, with what they require of all of them.
 pub(crate) async fn requirements_of(
     project: &Entity<Project>,
@@ -211,15 +222,19 @@ pub(crate) async fn requirements_of(
         return Vec::new();
     };
     let text = buffer.read_with(cx, |buffer, _| buffer.text());
-    parse(&text)
+    let files = cx.update(|cx| requirement_files(project, cx));
+    let elsewhere = files.into_iter().filter(|it| it != design).map(|it| {
+        format!("{it} has requirements of this project. Read those that matter with `read_model`.")
+    });
+    let notes = parse(&text)
         .into_iter()
         .filter(|note| {
             let is_binding = note.name.starts_with(['R', 'F']);
             let is_about = note.design.as_ref().is_none_or(|about| about == design);
             is_binding && is_about && note.text != REMOVED
         })
-        .map(|note| format!("{}: {}", note.name, note.text))
-        .collect()
+        .map(|note| format!("{}: {}", note.name, note.text));
+    elsewhere.chain(notes).collect()
 }
 
 #[derive(Clone)]
@@ -257,6 +272,8 @@ impl McpServerTool for ReadNotes {
         json_response(&json!({
             "file": NOTES_FILE,
             "notes": notes,
+            // Requirements in these files count more than those in the notes.
+            "requirements_are_in": cx.update(|cx| requirement_files(&project, cx)),
             "held_decisions": cx.update(|cx| holds::describe(&project, cx)),
         }))
     }
@@ -355,6 +372,14 @@ impl McpServerTool for WriteNote {
             "The text of the note is empty."
         );
         let (folder, _) = cx.update(|cx| notes_path(&project, cx))?;
+        if kind == NoteKind::Requirement && input.name.is_none() {
+            let files = cx.update(|cx| requirement_files(&project, cx));
+            ensure!(
+                files.is_empty(),
+                "The requirements of this project are in {}. Open it and use `propose` there.",
+                files.join(", ")
+            );
+        }
         let held: BTreeSet<_> = cx.update(|cx| {
             let held = AgentRules::get_global(cx).held_decisions(&folder);
             held.map(|held| held.name.clone()).collect()
@@ -379,8 +404,8 @@ impl McpServerTool for WriteNote {
             let design = design.context("A measure needs the design that it is read from.")?;
             let session = cx.update(|cx| find_design(&project, design, cx))?;
             holds::require_reading(&self.0, &session, measure, cx)?;
-            let read = holds::read(&session, measure, cx).await?;
-            if let Some(problem) = holds::beyond_limits(measure, read) {
+            let read = read_measure(&session, measure, cx).await?;
+            if let Some(problem) = beyond_limits(measure, read) {
                 bail!("The decision is not true now: {problem}.");
             }
             value = Some(read);

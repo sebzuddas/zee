@@ -1,8 +1,11 @@
 //! What the engine sends: the model, its documents, and what waits for a decision.
 
+use std::path::PathBuf;
+
 use collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use settings::Measure;
 use ui::SharedString;
 
 use crate::diagram::SavedDiagram;
@@ -201,6 +204,57 @@ impl Proposal {
     }
 }
 
+/// Something in a design that a requirement or a part is about.
+#[derive(Clone, Debug, Deserialize)]
+pub struct DesignLink {
+    pub item: SharedString,
+    pub file: SharedString,
+    pub path: PathBuf,
+    pub is_missing: bool,
+    pub name: SharedString,
+    pub reference: Option<String>,
+    pub measure: Option<DesignMeasure>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DesignMeasure {
+    pub label: SharedString,
+    #[serde(flatten)]
+    pub measure: Measure,
+}
+
+impl DesignMeasure {
+    pub fn has_limits(&self) -> bool {
+        self.measure.at_least.is_some() || self.measure.at_most.is_some()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CheckResult {
+    pub item: SharedString,
+    pub passed: bool,
+    pub note: SharedString,
+    pub by: SharedString,
+    pub at: SharedString,
+    /// What is different since, so that the result does not count any more.
+    pub changes: Vec<SharedString>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Validation {
+    pub stage: Stage,
+    pub by: SharedString,
+    pub at: SharedString,
+    pub changes: Vec<SharedString>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct Evidence {
+    pub designs: Vec<DesignLink>,
+    pub results: Vec<CheckResult>,
+    pub validations: Vec<Validation>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SystemView {
     pub items: Vec<Item>,
@@ -209,6 +263,7 @@ pub struct SystemView {
     pub conflicts: Vec<Conflict>,
     pub proposals: Vec<Proposal>,
     pub diagrams: Vec<SavedDiagram>,
+    pub evidence: Evidence,
     pub errors: Vec<SharedString>,
 }
 
@@ -259,6 +314,28 @@ impl SystemView {
         found
     }
 
+    pub fn designs_of(&self, key: &str) -> impl Iterator<Item = &DesignLink> {
+        self.evidence
+            .designs
+            .iter()
+            .filter(move |it| it.item == key)
+    }
+
+    /// Whether Zee can check a requirement by itself.
+    pub fn is_measured(&self, key: &str) -> bool {
+        let mut measures = self.designs_of(key).filter_map(|it| it.measure.as_ref());
+        measures.any(DesignMeasure::has_limits)
+    }
+
+    pub fn result_of(&self, key: &str) -> Option<&CheckResult> {
+        self.evidence.results.iter().find(|it| it.item == key)
+    }
+
+    pub fn validation_of(&self, stage: Stage) -> Option<&Validation> {
+        let mut validations = self.evidence.validations.iter();
+        validations.find(|it| it.stage == stage)
+    }
+
     /// What is linked to an item, and what is inside a part. It goes when the item
     /// goes.
     pub fn losses(&self, key: &str) -> Vec<SharedString> {
@@ -271,7 +348,9 @@ impl SystemView {
         let parts = self.items.iter().map(|it| it.key.clone());
         let parts = parts.filter(|it| it.starts_with(&inside));
         let mut losses = Vec::new();
-        for key in links.chain(parts) {
+        let designs = self.designs_of(key);
+        let designs = designs.map(|it| format!("{} in {}", it.name, it.file).into());
+        for key in links.chain(parts).chain(designs) {
             if !losses.contains(&key) {
                 losses.push(key);
             }
@@ -284,11 +363,42 @@ impl SystemView {
             ItemKind::Need if self.targets(LinkKind::Derive, &item.key).is_empty() => {
                 Status::NoRequirement
             }
-            ItemKind::Requirement if self.sources(LinkKind::Satisfy, &item.key).is_empty() => {
-                Status::NoDesign
-            }
-            ItemKind::Requirement if self.check_of(&item.key).is_none() => Status::NoCheck,
-            _ => Status::Linked,
+            ItemKind::Need => self.status_of_need(&item.key),
+            ItemKind::Requirement => self.status_of_requirement(&item.key),
+            ItemKind::Part | ItemKind::Check => Status::Linked,
+        }
+    }
+
+    fn status_of_requirement(&self, key: &str) -> Status {
+        match self.result_of(key) {
+            Some(result) if !result.changes.is_empty() => return Status::OutOfDate,
+            Some(CheckResult { passed: true, .. }) => return Status::Passed,
+            Some(_) => return Status::Failed,
+            None => {}
+        }
+        let has_design = !self.sources(LinkKind::Satisfy, key).is_empty()
+            || self.designs_of(key).next().is_some();
+        match () {
+            () if !has_design => Status::NoDesign,
+            () if self.check_of(key).is_none() && !self.is_measured(key) => Status::NoCheck,
+            () => Status::NotChecked,
+        }
+    }
+
+    /// A need is met when everything that follows from it is.
+    fn status_of_need(&self, key: &str) -> Status {
+        let requirements = self.affected(key).into_iter().filter(|key| {
+            let item = self.item(key);
+            item.is_some_and(|it| it.kind == ItemKind::Requirement)
+        });
+        let statuses: Vec<_> = requirements
+            .map(|it| self.status_of_requirement(&it))
+            .collect();
+        match () {
+            () if statuses.contains(&Status::Failed) => Status::Failed,
+            () if statuses.contains(&Status::OutOfDate) => Status::OutOfDate,
+            () if statuses.iter().all(|it| *it == Status::Passed) => Status::Passed,
+            () => Status::NotChecked,
         }
     }
 
@@ -302,12 +412,16 @@ impl SystemView {
     }
 }
 
-/// The first thing that is missing between a need and a checked design.
+/// How far a need or a requirement is on the way to a checked design.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
     NoRequirement,
     NoDesign,
     NoCheck,
+    NotChecked,
+    OutOfDate,
+    Failed,
+    Passed,
     Linked,
 }
 
@@ -317,6 +431,10 @@ impl Status {
             Self::NoRequirement => "No Requirement",
             Self::NoDesign => "No Design",
             Self::NoCheck => "No Check",
+            Self::NotChecked => "Not Checked",
+            Self::OutOfDate => "Out of Date",
+            Self::Failed => "Failed",
+            Self::Passed => "Passed",
             Self::Linked => "Linked",
         }
     }
@@ -324,9 +442,13 @@ impl Status {
     pub fn explanation(self) -> &'static str {
         match self {
             Self::NoRequirement => "No requirement follows from this need yet.",
-            Self::NoDesign => "No part fulfils this requirement yet.",
+            Self::NoDesign => "No part or design fulfils this requirement yet.",
             Self::NoCheck => "Nothing says how this requirement is checked yet.",
-            Self::Linked => "Everything that it needs is linked. Zee cannot run checks yet.",
+            Self::NotChecked => "It is linked, but not everything was checked yet.",
+            Self::OutOfDate => "Something changed since it was checked. Check it again.",
+            Self::Failed => "The last check failed.",
+            Self::Passed => "The last check passed, and nothing changed since.",
+            Self::Linked => "Everything that it needs is linked.",
         }
     }
 }

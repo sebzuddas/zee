@@ -4,6 +4,8 @@
 mod details;
 mod diagram;
 mod document;
+mod evidence;
+mod link;
 mod system_view;
 mod systems_canvas;
 mod table;
@@ -42,6 +44,7 @@ pub(crate) const DISCIPLINE: Discipline = Discipline {
 };
 
 pub fn init(cx: &mut App) {
+    link::KEEPER.register(cx);
     engineering_workbench::register::<SystemsCanvas, NewSystem>(
         |chosen, _| {
             async move {

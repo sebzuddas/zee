@@ -6,7 +6,7 @@ use engineering_engine::{
     simulator::{CIRCUITS, Simulator},
 };
 use engineering_workbench::{
-    Design, DesignEvent, Discipline, Live, LiveCanvas, Part, SearchChoice, SearchPicker,
+    Design, DesignEvent, Discipline, Live, LiveCanvas, Part, Reading, SearchChoice, SearchPicker,
     SelectedItem, Tool, ToolButton, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit, render_scopes,
     search_picker,
 };
@@ -673,6 +673,10 @@ impl WorkbenchCanvas for CircuitCanvas {
                         "name": name,
                         "from": details["from"],
                         "to": details["to"],
+                    }),
+                    reading: Some(Reading {
+                        command: "read_circuit",
+                        arguments: json!({ "part": details["part"] }),
                     }),
                     details,
                 });

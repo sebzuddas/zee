@@ -19,8 +19,8 @@ use workspace::{
 use zed_actions::agent::AddSelectionToThread;
 
 use crate::{
-    BackgroundDesigns, Design, DesignEvent, Discipline, MenuChoice, PlacedMenu, Tool, ToolButton,
-    open_files, side_panel::SidePanel,
+    BackgroundDesigns, Design, DesignEvent, Discipline, LinkTarget, LinkToRequirement, MenuChoice,
+    PlacedMenu, Reading, RequirementKeeper, Tool, ToolButton, open_files, side_panel::SidePanel,
 };
 
 const PANEL_WIDTH: Pixels = px(260.);
@@ -151,6 +151,8 @@ pub struct SelectedItem {
     pub reference: Value,
     /// Sizes and values, with what the commands of the engine need to name it.
     pub details: Value,
+    /// Reads its numbers, for a requirement about them.
+    pub reading: Option<Reading>,
 }
 
 /// Adds the selection of a design to the message for the agent.
@@ -389,6 +391,51 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
                 log::debug!("the design closed before it was drawn: {error}");
             }
         });
+    }
+
+    fn link_to_requirement(
+        &mut self,
+        _: &LinkToRequirement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(keeper), Some(workspace), Some(session)) = (
+            RequirementKeeper::get(cx),
+            Workspace::for_window(window, cx),
+            self.design.read(cx).session().cloned(),
+        ) else {
+            return;
+        };
+        let abs_path = self.design.read(cx).abs_path().to_path_buf();
+        let items = self
+            .canvas
+            .update(cx, |canvas, cx| canvas.selected_items(cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let item = match items.await {
+                Ok(items) => items.into_iter().next(),
+                Err(error) => {
+                    return this.update(cx, |this, cx| {
+                        this.design
+                            .update(cx, |design, cx| design.show_error(&error, cx))
+                    });
+                }
+            };
+            workspace.update_in(cx, |workspace, window, cx| {
+                let Some(item) = item else {
+                    let message = "Select what the requirement is about first.";
+                    return workspace.show_design_notice(message.into(), cx);
+                };
+                let target = LinkTarget {
+                    session,
+                    abs_path,
+                    name: item.name,
+                    reference: item.reference,
+                    reading: item.reading,
+                };
+                (keeper.link)(target, workspace, window, cx);
+            })
+        })
+        .detach_and_log_err(cx);
     }
 
     fn check_design(&mut self, _: &CheckDesign, _: &mut Window, cx: &mut Context<Self>) {
@@ -1489,6 +1536,7 @@ impl<C: WorkbenchCanvas> Render for WorkbenchView<C> {
             .on_action(cx.listener(Self::toggle_panel))
             .on_action(cx.listener(Self::toggle_playback))
             .on_action(cx.listener(Self::check_design))
+            .on_action(cx.listener(Self::link_to_requirement))
             .on_action(cx.listener(|this, _: &StepHistoryBack, _, cx| this.step_history(-1, cx)))
             .on_action(cx.listener(|this, _: &StepHistoryForward, _, cx| this.step_history(1, cx)))
             .bg(cx.theme().colors().editor_background)

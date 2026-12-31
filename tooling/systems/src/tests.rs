@@ -786,3 +786,158 @@ fn edit_examples(files: &[PathBuf]) -> (usize, Vec<String>) {
     }
     (edits, refused)
 }
+
+#[test]
+fn test_a_result_counts_until_something_changes() {
+    let mut session = Session::new("");
+    for (method, params) in bracket_steps() {
+        session.ask(method, params);
+    }
+    fs::write(session.path("bracket.sc"), "thick").unwrap();
+    let evidence = |session: &mut Session| session.ask("view", json!({}))["evidence"].clone();
+    let link = json!({
+        "item": "R-1",
+        "file": session.path("bracket.sc"),
+        "name": "Edge 3",
+        "reference": "{}",
+        "measure": {
+            "label": "Length",
+            "command": "inspect.measure",
+            "arguments": { "edge": 3, "body": null },
+            "value": "/length",
+        },
+    });
+    session.ask("link_design", link.clone());
+    let limits = json!({ "item": "R-1", "file": "bracket.sc", "name": "Edge 3", "at_least": 2 });
+    session.ask("set_limits", limits.clone());
+    let mut wrong = limits.clone();
+    wrong["at_least"] = "thick".into();
+    let refused = session.refused("set_limits", wrong);
+    assert!(refused.contains("A limit has to be a number."), "{refused}");
+    let linked = evidence(&mut session)["designs"][0].clone();
+    assert_eq!(linked["file"], "bracket.sc");
+    assert_eq!(linked["measure"]["at_least"], 2.0);
+    assert_eq!(linked["measure"]["arguments"], json!({ "edge": 3 }));
+
+    let by = json!({ "item": "R-1", "passed": true, "by": "Ada", "at": "2026-12-31 10:00" });
+    session.ask("record_result", by.clone());
+    let changes = |session: &mut Session| evidence(session)["results"][0]["changes"].clone();
+    assert_eq!(changes(&mut session), json!([]));
+    fs::write(session.path("bracket.sc"), "thinner").unwrap();
+    assert_eq!(changes(&mut session), json!(["bracket.sc"]));
+    session.ask("record_result", by.clone());
+    let statement = json!({ "key": "R-1", "statement": "Walls shall be thick." });
+    session.ask("set_statement", statement);
+    assert_eq!(changes(&mut session), json!(["the requirement"]));
+    session.ask("undo", json!({}));
+    assert_eq!(changes(&mut session), json!([]));
+    session.ask("undo", json!({}));
+    assert_eq!(changes(&mut session), json!(["bracket.sc"]));
+    session.ask("redo", json!({}));
+
+    session.ask("save", json!({}));
+    let mut session = session.open_again();
+    assert_eq!(changes(&mut session), json!([]));
+    let refused = session.refused("delete_item", json!({ "key": "R-1" }));
+    assert!(refused.contains("Edge 3 in bracket.sc"), "{refused}");
+    session.ask("delete_item", json!({ "key": "R-1", "with_links": true }));
+    assert_eq!(evidence(&mut session)["designs"], json!([]));
+    assert_eq!(evidence(&mut session)["results"], json!([]));
+
+    session.ask("undo", json!({}));
+    let name = json!({ "item": "R-1", "file": "bracket.sc", "name": "Edge 3" });
+    session.ask("unlink_design", name);
+    assert_eq!(changes(&mut session), json!(["how it is checked"]));
+    let mut gone = link;
+    gone["file"] = "gone.sc".into();
+    assert_eq!(
+        session.refused("link_design", gone),
+        "There is no file gone.sc."
+    );
+}
+
+#[test]
+fn test_a_validated_stage_needs_another_look_after_a_change() {
+    let mut session = Session::new("");
+    let by = |stage: &str| json!({ "stage": stage, "by": "Ada", "at": "2026-12-31 10:00" });
+    let refused = session.refused("validate", by("concept_of_operations"));
+    assert!(refused.contains("nothing to validate"), "{refused}");
+    for (method, params) in bracket_steps() {
+        session.ask(method, params);
+    }
+    let changes = |session: &mut Session, index: usize| {
+        let view = session.ask("view", json!({}));
+        view["evidence"]["validations"][index]["changes"].clone()
+    };
+    session.ask("validate", by("concept_of_operations"));
+    session.ask("validate", by("system_requirements"));
+    assert_eq!(changes(&mut session, 0), json!([]));
+    assert_eq!(changes(&mut session, 1), json!([]));
+
+    let statement = json!({ "key": "R-1", "statement": "Walls shall be 3 mm thick." });
+    session.ask("set_statement", statement);
+    assert_eq!(changes(&mut session, 0), json!([]));
+    assert_eq!(changes(&mut session, 1), json!(["R-1"]));
+    session.ask("undo", json!({}));
+
+    // A need is what the requirements come from.
+    let statement = json!({ "key": "N-1", "statement": "The board can be glued." });
+    session.ask("set_statement", statement);
+    assert_eq!(changes(&mut session, 0), json!(["N-1"]));
+    assert_eq!(changes(&mut session, 1), json!(["N-1"]));
+    session.ask("undo", json!({}));
+
+    let text = json!({ "stage": "concept_of_operations", "kind": "paragraph", "text": "Indoors." });
+    session.ask("add_block", text);
+    session.ask(
+        "add_item",
+        json!({ "kind": "need", "statement": "It is quiet." }),
+    );
+    assert_eq!(changes(&mut session, 0), json!(["the text", "N-2 is new"]));
+    session.ask("validate", by("concept_of_operations"));
+    let validations = |session: &mut Session| {
+        let view = session.ask("view", json!({}));
+        view["evidence"]["validations"].as_array().unwrap().len()
+    };
+    assert_eq!(validations(&mut session), 2);
+    session.ask(
+        "withdraw_validation",
+        json!({ "stage": "concept_of_operations" }),
+    );
+    assert_eq!(validations(&mut session), 1);
+}
+
+#[test]
+fn test_agents_cannot_decide() {
+    let mut session = Session::new("");
+    let commands = session.ask("commands", json!({}));
+    let names = commands
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["name"].as_str().unwrap());
+    let names: Vec<_> = names.collect();
+    for name in [
+        "accept",
+        "reject",
+        "validate",
+        "record_result",
+        "link_design",
+        "set_limits",
+    ] {
+        assert!(!names.contains(&name), "{name}");
+    }
+    for (method, params) in bracket_steps() {
+        session.ask(method, params);
+    }
+    fs::write(session.path("bracket.sc"), "").unwrap();
+    let link = json!({ "item": "R-1", "file": "bracket.sc", "name": "The wall" });
+    let change = |command: &str| json!({ "changes": [{ "command": command, "arguments": link }] });
+    session.refused("propose", change("validate"));
+    session.ask("propose", change("link_design"));
+    let view = session.ask("view", json!({}));
+    assert_eq!(view["evidence"]["designs"], json!([]));
+    session.ask("accept", json!({ "ids": [view["proposals"][0]["id"]] }));
+    let view = session.ask("view", json!({}));
+    assert_eq!(view["evidence"]["designs"][0]["name"], "The wall");
+}

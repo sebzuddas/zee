@@ -9,11 +9,11 @@ use crate::{
     systems_canvas::{Field, Place, SystemsCanvas},
 };
 
-fn small(text: impl Into<SharedString>) -> Label {
+pub(crate) fn small(text: impl Into<SharedString>) -> Label {
     Label::new(text).size(LabelSize::Small)
 }
 
-fn section(title: &'static str) -> Div {
+pub(crate) fn section(title: &'static str) -> Div {
     v_flex()
         .w_full()
         .gap_0p5()
@@ -196,6 +196,12 @@ impl SystemsCanvas {
                     .child(self.render_method(key, Place::Panel, view, cx))
                     .child(criterion),
             );
+        }
+        if matches!(item.kind, ItemKind::Part | ItemKind::Requirement) {
+            details = details.child(self.render_designs(key, view, cx));
+        }
+        if item.kind == ItemKind::Requirement {
+            details = details.child(self.render_result(key, view, cx));
         }
         let affected = view.affected(key);
         if !is_part && !affected.is_empty() {

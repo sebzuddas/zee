@@ -38,14 +38,18 @@ fn column(index: usize) -> Div {
     }
 }
 
-fn status_label(status: Status) -> Label {
-    let color = match status {
-        Status::Linked => Color::Success,
+pub(crate) fn status_color(status: Status) -> Color {
+    match status {
+        Status::Linked | Status::Passed => Color::Success,
+        Status::Failed => Color::Error,
         _ => Color::Warning,
-    };
+    }
+}
+
+fn status_label(status: Status) -> Label {
     Label::new(status.title())
         .size(LabelSize::Small)
-        .color(color)
+        .color(status_color(status))
 }
 
 impl SystemsCanvas {
@@ -125,7 +129,13 @@ impl SystemsCanvas {
                 "Requirement",
                 "requirement",
                 "New requirement",
-            ));
+            ))
+            .children(self.view.as_ref().and_then(|view| {
+                let measured = view.requirements().into_iter();
+                let measured = measured.filter(|it| view.is_measured(&it.key));
+                let keys: Vec<_> = measured.map(|it| it.key.clone()).collect();
+                (!keys.is_empty()).then(|| self.render_check("check-all", "Check All", keys, cx))
+            }));
         let border = cx.theme().colors().border;
         let header = COLUMNS.into_iter().enumerate().map(|(index, name)| {
             column(index).child(Label::new(name).size(LabelSize::Small).color(Color::Muted))

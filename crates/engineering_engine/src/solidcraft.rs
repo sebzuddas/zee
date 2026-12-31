@@ -1190,6 +1190,11 @@ fn execute_prepared<'a>(
         {
             arguments["material"] = material::provide_material(requests, definition).await?;
         }
+        if command == "inspect.measure" {
+            for item in arguments["items"].as_array_mut().into_iter().flatten() {
+                find_named(requests, item).await?;
+            }
+        }
         if command == CORNER_JOIN {
             for side in ["covering", "covered"] {
                 name_edge(requests, &mut arguments[side]).await?;
@@ -1274,6 +1279,46 @@ async fn annotate(
     arguments["plane"] = json!(made.plane);
     arguments["at"] = json!([along(right), along(up)]);
     execute(requests, command, arguments).await
+}
+
+/// Finds a face or an edge by the engine's name for it, because it can have moved
+/// since somebody picked it. The point still counts if nothing has the name.
+async fn find_named(requests: &Requests, item: &mut Value) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Named {
+        name: String,
+        index: usize,
+        mid: Option<[f64; 3]>,
+    }
+    #[derive(Deserialize)]
+    struct Known {
+        #[serde(alias = "edges", alias = "faces")]
+        items: Vec<Named>,
+    }
+
+    let Some(name) = item.as_object_mut().and_then(|item| item.remove("name")) else {
+        return Ok(());
+    };
+    let list = match item["type"].as_str() {
+        Some("edge") => "model.edges",
+        Some("face") => "model.faces",
+        _ => return Ok(()),
+    };
+    let reply = execute(requests, list, json!({ "body": item["body"] })).await?;
+    let known: Known = serde_json::from_str(&reply.into_result()?)?;
+    let point = <[f64; 3]>::deserialize(&item["point"]).ok();
+    // A step can split an edge into several with the same name.
+    let away = |named: &Named| match (point, named.mid) {
+        (Some(point), Some(mid)) => distance_to_line(point, mid, mid),
+        _ => 0.,
+    };
+    let named = known.items.iter().filter(|it| name == it.name.as_str());
+    let found = named.min_by(|one, other| away(one).total_cmp(&away(other)));
+    if let (Some(found), Some(item)) = (found, item.as_object_mut()) {
+        item.remove("point");
+        item.insert("index".into(), json!(found.index));
+    }
+    Ok(())
 }
 
 /// Puts the engine's name for an edge in the place of a point on it.

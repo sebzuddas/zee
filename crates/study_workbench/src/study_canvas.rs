@@ -4,8 +4,8 @@ use anyhow::Result;
 use engineering_engine::DesignDocument;
 use engineering_workbench::{
     Applied as _, Chart, ChartCursor, ChartEvent, ChartHold, Design, DesignEvent, Discipline, Live,
-    LiveCanvas, LiveFrame as _, MenuChoice, SelectedItem, Tool, ToolButton, WorkbenchCanvas,
-    ZoomIn, ZoomOut, render_chart,
+    LiveCanvas, LiveFrame as _, MenuChoice, Reading, SelectedItem, Tool, ToolButton,
+    WorkbenchCanvas, ZoomIn, ZoomOut, render_chart,
 };
 use gpui::{
     Entity, FocusHandle, MouseButton, MouseDownEvent, RenderImage, Subscription, Task, Window,
@@ -533,6 +533,10 @@ impl<S: Study> WorkbenchCanvas for StudyCanvas<S> {
                 name: S::DISCIPLINE.kind.title().into(),
                 reference: Value::Null,
                 details: study.await?,
+                reading: Some(Reading {
+                    command: "read_study",
+                    arguments: json!({}),
+                }),
             }])
         })
     }

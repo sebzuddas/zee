@@ -3,12 +3,11 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use engineering_engine::{AgentRequest, EngineSession};
-use engineering_workbench::AgentRules;
+use engineering_workbench::{AgentRules, beyond_limits, read_measure};
 use gpui::{App, AsyncApp, Entity, WeakEntity};
 use project::Project;
-use serde_json::Value;
 use settings::{HeldDecision, Measure, Settings as _};
 
 use crate::{
@@ -60,54 +59,6 @@ pub(crate) fn require_reading(
     require_only_reads(server, session, &measure.command, &measure.arguments, cx)
 }
 
-pub(crate) async fn read(
-    session: &Entity<EngineSession>,
-    measure: &Measure,
-    cx: &mut AsyncApp,
-) -> Result<f64> {
-    let arguments = match &measure.arguments {
-        Value::Null => Value::Object(Default::default()),
-        arguments => arguments.clone(),
-    };
-    let reply = session.update(cx, |session, cx| {
-        session.query(&measure.command, arguments, cx)
-    });
-    let reply = reply.await?;
-    let value = reply.pointer(&measure.value);
-    let value =
-        value.with_context(|| format!("{} has no value at {}", measure.command, measure.value))?;
-    // Some engines write numbers with a unit.
-    let number = match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text
-            .split_whitespace()
-            .next()
-            .and_then(|it| it.parse().ok()),
-        _ => None,
-    };
-    number.with_context(|| format!("{} is not a number", measure.value))
-}
-
-/// A length that was typed as 3 can come back as 2.9999999.
-fn tolerance(limit: f64) -> f64 {
-    limit.abs().max(1e-3) * 1e-6
-}
-
-pub(crate) fn beyond_limits(measure: &Measure, value: f64) -> Option<String> {
-    let shown = (value * 1e6).round() / 1e6;
-    if let Some(limit) = measure.at_least
-        && (value.is_nan() || value < limit - tolerance(limit))
-    {
-        return Some(format!("it is {shown}, not at least {limit}"));
-    }
-    if let Some(limit) = measure.at_most
-        && (value.is_nan() || value > limit + tolerance(limit))
-    {
-        return Some(format!("it is {shown}, not at most {limit}"));
-    }
-    None
-}
-
 /// The held decisions about a design as they were before a change.
 pub(crate) struct HoldCheck {
     held: Vec<HeldDecision>,
@@ -126,7 +77,7 @@ async fn broken(
         let Some(measure) = &held.measure else {
             continue;
         };
-        let problem = match read(session, measure, cx).await {
+        let problem = match read_measure(session, measure, cx).await {
             Ok(value) => beyond_limits(measure, value),
             Err(error) => Some(format!("it cannot be measured any more: {error:#}")),
         };
@@ -219,9 +170,10 @@ impl HoldCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     #[test]
-    fn test_limits_allow_for_rounding() {
+    fn test_describes_a_measure() {
         let measure = Measure {
             command: "inspect".into(),
             arguments: Value::Null,
@@ -229,12 +181,6 @@ mod tests {
             at_least: Some(3.0),
             at_most: Some(5.0),
         };
-        assert_eq!(beyond_limits(&measure, 2.999_999_9), None);
-        assert_eq!(beyond_limits(&measure, 5.0), None);
-        let thin = beyond_limits(&measure, 2.0);
-        assert_eq!(thin.as_deref(), Some("it is 2, not at least 3"));
-        assert!(beyond_limits(&measure, 5.1).is_some());
-        assert!(beyond_limits(&measure, f64::NAN).is_some());
         assert_eq!(
             describe_measure(&measure),
             "inspect /wall is at least 3 and at most 5"

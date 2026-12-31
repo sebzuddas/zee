@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use ui::{Checkbox, ContextMenu, PopoverMenu, ToggleState, Tooltip, prelude::*};
 
 use crate::{
-    Design, FieldEditor, PlacedMenu, SliderMove, add_to_agent, editable_value,
+    Design, FieldEditor, PlacedMenu, SliderMove, add_to_agent, editable_value, link_to_requirement,
     scope::{SCOPE_HEIGHT, Scope, ScopeCursor},
     slider,
 };
@@ -182,7 +182,10 @@ pub trait LiveCanvas: Sized + 'static {
     ) {
         window.focus(&focus_handle, cx);
         let menu = PlacedMenu::open(
-            vec![vec![add_to_agent(&focus_handle)]],
+            vec![vec![
+                add_to_agent(&focus_handle),
+                link_to_requirement(&focus_handle),
+            ]],
             position,
             focus_handle,
             window,

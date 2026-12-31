@@ -13,6 +13,7 @@ use simulator_kit::{Command, Problem, Result, read, write};
 
 use crate::{
     draft::{Draft, PROPOSABLE, Proposal, read_diagrams},
+    evidence::{DesignFiles, Evidence, LinkName},
     files::{Disk, Files, fingerprint, read_file, remove, write_whole},
     model::{Engine, Kind, LinkKind, Model, Stage},
     page::{self, Block, BlockKind},
@@ -39,6 +40,7 @@ pub struct System {
     copied_revision: u64,
     copied_at: Option<Instant>,
     has_recovery: bool,
+    designs: DesignFiles,
 }
 
 /// A copy in a document that says something else than the model.
@@ -190,6 +192,7 @@ impl System {
             revision: 1,
             copied_revision: 1,
             copied_at: None,
+            designs: DesignFiles::default(),
         })
     }
 
@@ -220,7 +223,7 @@ impl System {
     fn change<T>(&mut self, change: impl FnOnce(&mut Draft) -> Result<T>) -> Result<T> {
         self.guard()?;
         let Version { files, model } = self.now.clone();
-        let mut draft = Draft::new(files, model, &self.engine, &self.name);
+        let mut draft = Draft::new(files, model, &self.engine, &self.name, self.disk.home());
         let done = change(&mut draft)?;
         let Draft { files, model, .. } = draft;
         if files != self.now.files {
@@ -340,7 +343,7 @@ impl System {
 
     fn proposals(&self) -> Result<Vec<Proposal>> {
         let Version { files, model } = self.now.clone();
-        Draft::new(files, model, &self.engine, &self.name).proposals()
+        Draft::new(files, model, &self.engine, &self.name, self.disk.home()).proposals()
     }
 
     fn document(&self, stage: Stage) -> Value {
@@ -354,7 +357,14 @@ impl System {
     }
 
     /// Everything that the views show.
-    fn view(&self) -> Result<Value> {
+    fn evidence(&mut self) -> Result<Value> {
+        let Version { files, model } = &self.now;
+        let evidence = Evidence::read(files)?;
+        Ok(evidence.view(files, model, self.disk.home(), &mut self.designs))
+    }
+
+    fn view(&mut self) -> Result<Value> {
+        let evidence = self.evidence()?;
         let documents: Vec<_> = Stage::ALL.into_iter().map(|it| self.document(it)).collect();
         Ok(json!({
             "revision": self.revision,
@@ -364,13 +374,16 @@ impl System {
             "documents": documents,
             "conflicts": self.conflicts(),
             "proposals": self.proposals()?,
+            "evidence": evidence,
             "diagrams": read_diagrams(&self.now.files)?,
             "errors": self.now.model.errors,
         }))
     }
 
-    fn read_model(&self) -> Result<Value> {
+    fn read_model(&mut self) -> Result<Value> {
+        let evidence = self.evidence()?;
         Ok(json!({
+            "evidence": evidence,
             "items": self.now.model.items,
             "links": self.now.model.links,
             "documents": self.pages().map(|(stage, _)| stage).collect::<Vec<_>>(),
@@ -488,6 +501,38 @@ impl System {
             "delete_item" => {
                 let delete = read(params)?;
                 self.change(|it| it.delete_item(&delete))?;
+            }
+            "link_design" => {
+                let link = read(params)?;
+                self.change(|it| it.link_design(link))?;
+            }
+            "unlink_design" => {
+                let link: LinkName = read(params)?;
+                self.change(|it| it.change_evidence(|it| it.unlink(&link)))?;
+            }
+            "set_limits" => {
+                let limits = read(params)?;
+                self.change(|it| it.change_evidence(|it| it.set_limits(&limits)))?;
+            }
+            "record_result" => {
+                let record = read(params)?;
+                let mut designs = std::mem::take(&mut self.designs);
+                let recorded = self.change(|it| it.record_result(record, &mut designs));
+                self.designs = designs;
+                recorded?;
+            }
+            "validate" => {
+                let by = read(params)?;
+                self.change(|it| it.validate(by))?;
+            }
+            "withdraw_validation" => {
+                let Staged { stage } = read(params)?;
+                self.change(|it| {
+                    it.change_evidence(|it| {
+                        it.withdraw(stage);
+                        Ok(())
+                    })
+                })?;
             }
             "create_document" => {
                 let Staged { stage } = read(params)?;
@@ -633,7 +678,10 @@ fn commands() -> Vec<Command> {
             "read_model",
             "Read the Model",
             "Gives all needs (N-), requirements (R-), parts, and checks (V-), the links between \
-             them, the documents that exist, and what is proposed.",
+             them, the documents that exist, and what is proposed. `evidence` has the designs that \
+             items are linked to, the results of checks, and the stages that the person validated. \
+             `changes` in it says what is different since, so that the result does not count any \
+             more.",
             json!({}),
             &[],
         )
@@ -704,7 +752,12 @@ fn commands() -> Vec<Command> {
                                                 key, statement. set_title: key, title. set_check: \
                                                 key, method (test, analysis, inspection, \
                                                 demonstration), criterion. link and unlink: kind, \
-                                                from, to. delete_item: key, with_links.",
+                                                from, to. link_design: item, file (from the \
+                                                folder of the model), name, and to check a number \
+                                                of the design, measure with label, command, \
+                                                arguments, value (a JSON pointer into the \
+                                                reply), at_least, at_most. delete_item: key, \
+                                                with_links.",
                             },
                         },
                         "required": ["command", "arguments"],

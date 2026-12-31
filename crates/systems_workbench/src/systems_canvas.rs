@@ -50,6 +50,9 @@ pub(crate) enum Field {
     Title,
     Statement,
     Criterion,
+    /// Limits of the number that is read from a linked design.
+    AtLeast(usize),
+    AtMost(usize),
 }
 
 /// Several places show the same values, and only one of them is edited.
@@ -107,6 +110,7 @@ pub struct SystemsCanvas {
     pub(crate) menu: Option<PlacedMenu>,
     /// An item to scroll to when the rows are known.
     revealed: Option<SharedString>,
+    pub(crate) checking: Option<Task<()>>,
     _events: Vec<Subscription>,
 }
 
@@ -240,6 +244,7 @@ impl SystemsCanvas {
                 Field::Title => ("Short name", None),
                 Field::Statement => ("Statement", None),
                 Field::Criterion => ("What counts as passed?", None),
+                Field::AtLeast(_) | Field::AtMost(_) => ("Number", None),
             },
         };
         // The questions of a template are there to be written over.
@@ -446,6 +451,10 @@ impl SystemsCanvas {
                     }
                 })
             }
+            Target::Field {
+                field: field @ (Field::AtLeast(index) | Field::AtMost(index)),
+                ..
+            } => self.limits_command(*index, *field, text),
             Target::Field { key, field, .. } => {
                 let view = self.view.as_ref()?;
                 let now = view.item(key).map(|item| match field {
@@ -455,11 +464,13 @@ impl SystemsCanvas {
                         .check_of(key)
                         .map(|it| it.statement.clone())
                         .unwrap_or_default(),
+                    Field::AtLeast(_) | Field::AtMost(_) => SharedString::default(),
                 });
                 if now.is_some_and(|it| it == text) {
                     return None;
                 }
                 Some(match field {
+                    Field::AtLeast(_) | Field::AtMost(_) => return None,
                     Field::Title => ("set_title", json!({ "key": key, "title": text })),
                     Field::Statement => ("set_statement", json!({ "key": key, "statement": text })),
                     Field::Criterion => ("set_check", json!({ "key": key, "criterion": text })),
@@ -701,6 +712,24 @@ impl SystemsCanvas {
         }
     }
 
+    pub(crate) fn show_view(&mut self, view: Arc<SystemView>, cx: &mut Context<Self>) {
+        let blocks = view.documents.iter().flat_map(|it| &it.blocks);
+        let texts: collections::HashSet<_> = blocks.map(|it| it.text.clone()).collect();
+        self.texts.retain(|text, _| texts.contains(text));
+        let is_gone = |key: &SharedString| view.item(key).is_none();
+        if self.selected.as_ref().is_some_and(is_gone) {
+            self.selected = None;
+            self.deleting = None;
+        }
+        if let Some(editing) = &mut self.editing {
+            editing.target = Self::follow_blocks(editing.target.clone(), &view);
+        }
+        self.view = Some(view);
+        self.diagram.settle();
+        self.refresh_rows(cx);
+        self.scroll_to_revealed(cx);
+    }
+
     pub(crate) fn render_editor(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(editing) = &self.editing else {
             return div().into_any_element();
@@ -763,7 +792,11 @@ impl WorkbenchCanvas for SystemsCanvas {
     const HAS_ZOOM: bool = false;
 
     fn new(design: Entity<Design>, focus_handle: FocusHandle, cx: &mut Context<Self>) -> Self {
-        let events = vec![cx.subscribe(&design, Self::handle_design_event)];
+        let project = design.read(cx).project().clone();
+        let events = vec![
+            cx.subscribe(&design, Self::handle_design_event),
+            cx.subscribe(&project, Self::handle_project_event),
+        ];
         Self {
             focus_handle,
             design,
@@ -779,6 +812,7 @@ impl WorkbenchCanvas for SystemsCanvas {
             diagram: DiagramState::default(),
             menu: None,
             revealed: None,
+            checking: None,
             _events: events,
         }
     }
@@ -792,21 +826,7 @@ impl WorkbenchCanvas for SystemsCanvas {
     }
 
     fn show_scene(&mut self, view: Arc<SystemView>, cx: &mut Context<Self>) {
-        let blocks = view.documents.iter().flat_map(|it| &it.blocks);
-        let texts: collections::HashSet<_> = blocks.map(|it| it.text.clone()).collect();
-        self.texts.retain(|text, _| texts.contains(text));
-        let is_gone = |key: &SharedString| view.item(key).is_none();
-        if self.selected.as_ref().is_some_and(is_gone) {
-            self.selected = None;
-            self.deleting = None;
-        }
-        if let Some(editing) = &mut self.editing {
-            editing.target = Self::follow_blocks(editing.target.clone(), &view);
-        }
-        self.view = Some(view);
-        self.diagram.settle();
-        self.refresh_rows(cx);
-        self.scroll_to_revealed(cx);
+        self.show_view(view, cx);
     }
 
     fn register_actions(canvas: &Entity<Self>, view: Div, window: &Window) -> Div {
@@ -895,6 +915,7 @@ impl WorkbenchCanvas for SystemsCanvas {
                     "comes_from": view.sources(crate::system_view::LinkKind::Derive, key),
                     "affects": view.affected(key),
                 }),
+                reading: None,
             })
         });
         Task::ready(Ok(items.into_iter().collect()))
@@ -948,7 +969,7 @@ mod tests {
     use std::{path::PathBuf, time::Duration};
 
     use collections::HashSet;
-    use engineering_engine::simulator::SYSTEMS;
+    use engineering_engine::simulator::{MECHANISMS, SYSTEMS, Simulator};
     use engineering_workbench::{Undo, WorkbenchView};
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use project::{
@@ -959,7 +980,11 @@ mod tests {
     use zed_actions::editor::MoveDown;
 
     use super::*;
-    use crate::{document::DocumentRow, system_view::LinkKind, table::csv};
+    use crate::{
+        document::DocumentRow,
+        system_view::{LinkKind, Status},
+        table::csv,
+    };
 
     const CONCEPT: Stage = Stage::ConceptOfOperations;
     const REQUIREMENTS: Stage = Stage::SystemRequirements;
@@ -984,6 +1009,8 @@ mod tests {
                     return;
                 }
                 // The engine is a real process, so the test clock cannot stand in.
+                // Changes of files are collected for a while, by that clock.
+                self.cx.executor().advance_clock(Duration::from_millis(100));
                 std::thread::sleep(Duration::from_millis(20));
             }
             self.canvas.read_with(self.cx, |canvas, cx| {
@@ -1110,6 +1137,7 @@ mod tests {
         let root = folder.path().canonicalize().unwrap();
         let file = root.join("bracket.sysml");
         SYSTEMS.create_design(&file).unwrap();
+        std::fs::write(root.join(".gitignore"), "*.sysml").unwrap();
         let file_system = fs::RealFs::new(None, cx.executor());
         let project = Project::test_with_worktree_trust(file_system, [root.as_path()], cx).await;
         let path = project.read_with(cx, |project, cx| {
@@ -1187,7 +1215,7 @@ mod tests {
         system.click("add-requirement");
         system.wait_until("the requirement is there", |it| it.item("R-1").is_some());
         // The new row is ready to be typed into.
-        assert_eq!(system.typed().as_deref(), Some("New requirement"));
+        system.wait_for_typing("New requirement");
         assert!(system.canvas.update_in(system.cx, |canvas, window, cx| {
             let editing = canvas.editing.as_ref().unwrap();
             editing.editor.focus_handle(cx).is_focused(window)
@@ -1324,7 +1352,7 @@ mod tests {
         system.write("A caliper shows it.");
         system.enter();
         system.wait_until("the check is there", |it| {
-            it.item("R-1").map(|item| it.status(item)) == Some(crate::system_view::Status::Linked)
+            it.item("R-1").map(|item| it.status(item)) == Some(Status::NotChecked)
         });
         system.canvas.read_with(system.cx, |canvas, _| {
             let table = csv(canvas.view.as_ref().unwrap());
@@ -1554,5 +1582,193 @@ mod tests {
         system.wait_until("the option key adds above", |it| {
             texts(it, CONCEPT).first().map(String::as_str) == Some("First")
         });
+    }
+
+    fn modal_is_open(system: &mut TestSystem) -> bool {
+        for _ in 0..500 {
+            system.cx.run_until_parked();
+            if system.cx.debug_bounds("link-choices").is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[gpui::test]
+    async fn test_a_requirement_is_checked_in_a_design(cx: &mut TestAppContext) {
+        if std::env::var_os("ZEE_MECHANISM").is_none() {
+            return;
+        }
+        let Some(mut system) = open_system(cx).await else {
+            return;
+        };
+        system.cx.update(|_, cx| {
+            engineering_workbench::register_discipline(DISCIPLINE, None, cx);
+            let mechanisms = Discipline {
+                kind: workspace::WorkbenchKind::MechanismSimulation,
+                engine_for: |file, _| {
+                    let simulator = Simulator::locate(&MECHANISMS, file.to_path_buf());
+                    Ok((Arc::new(simulator), file.to_path_buf()))
+                },
+                reads_extension: |extension| extension == "mechanism",
+            };
+            engineering_workbench::register_discipline(mechanisms, None, cx);
+        });
+        let need = json!({ "kind": "need", "statement": "It reaches the lid." });
+        system.change("add_item", need);
+        let reach = json!({
+            "kind": "requirement",
+            "statement": "The arm shall be at least 40 mm long.",
+            "parent": "N-1",
+        });
+        system.change("add_item", reach);
+        system.wait_until("the requirement is there", |it| it.item("R-1").is_some());
+
+        let arm = system.file.with_file_name("arm.mechanism");
+        MECHANISMS.create_design(&arm).unwrap();
+        let project = system.project.clone();
+        let path = async |cx: &mut VisualTestContext| {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                let path = project.read_with(cx, |project, cx| {
+                    let path = project.project_path_for_absolute_path(&arm, cx)?;
+                    project.entry_for_path(&path, cx).map(|_| path)
+                });
+                if let Some(path) = path {
+                    return path;
+                }
+                cx.executor().advance_clock(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("the project does not see the mechanism");
+        };
+        let path = path(system.cx).await;
+        let opened = system.cx.update(|_, cx| {
+            let project = system.project.clone();
+            cx.spawn(async move |cx| {
+                engineering_workbench::open_in_background(&project, path, cx).await
+            })
+        });
+        let session = opened.await.unwrap();
+        let run = async |command: &str, arguments: Value, cx: &mut VisualTestContext| {
+            let ran = session.update(cx, |session, cx| session.run(command, arguments, cx));
+            ran.await.unwrap()
+        };
+        let parts = json!({
+            "joints": [{ "name": "A", "at": [0, 0] }, { "name": "B", "at": [50, 0] }],
+            "links": [{ "name": "Arm", "joints": ["A", "B"] }],
+        });
+        run("add_parts", parts, system.cx).await;
+        let save = async |cx: &mut VisualTestContext| {
+            let mode = engineering_engine::SaveMode::Unfinished;
+            let saved = session.update(cx, |session, cx| session.save(mode, cx));
+            saved.await.unwrap();
+        };
+        save(system.cx).await;
+        let read = json!({ "item": "Arm" });
+        let details = run("read_mechanism", read.clone(), system.cx).await;
+        let numbers = engineering_workbench::numbers_in(&details);
+        let (length, _) = numbers.iter().find(|(_, value)| *value == 50.).unwrap();
+        let length = length.trim_start_matches('/').replace(['/', '_'], " ");
+
+        let workspace = system
+            .cx
+            .update(|window, cx| workspace::Workspace::for_window(window, cx).unwrap());
+        let target = engineering_workbench::LinkTarget {
+            session: session.clone(),
+            abs_path: arm.clone(),
+            name: "Arm".into(),
+            reference: read.clone(),
+            reading: Some(engineering_workbench::Reading {
+                command: "read_mechanism",
+                arguments: read,
+            }),
+        };
+        workspace.update_in(system.cx, |workspace, window, cx| {
+            (crate::link::KEEPER.link)(target, workspace, window, cx);
+        });
+        assert!(modal_is_open(&mut system));
+        system.write("R-1");
+        system.enter();
+        assert!(modal_is_open(&mut system));
+        system.write(&length);
+        system.enter();
+        system.wait_until("the design is linked", |it| {
+            it.designs_of("R-1").any(|it| it.measure.is_some())
+        });
+        let status = |it: &SystemView, key: &str| it.status(it.item(key).unwrap());
+        system.wait_until("a limit is missing", |it| {
+            status(it, "R-1") == Status::NoCheck
+        });
+        system.click("panel-r-1-atleast(0)");
+        system.write("40 mm");
+        system.enter();
+        system.wait_until("it can be checked", |it| {
+            status(it, "R-1") == Status::NotChecked && it.is_measured("R-1")
+        });
+        system.click("check-item");
+        system.wait_until("it passes", |it| {
+            status(it, "R-1") == Status::Passed && status(it, "N-1") == Status::Passed
+        });
+
+        let shorter = json!({ "items": [{ "item": "Arm", "values": { "Length": 30 } }] });
+        run("change_items", shorter, system.cx).await;
+        system.click("check-item");
+        let error = loop {
+            system.cx.run_until_parked();
+            let design = system
+                .canvas
+                .read_with(system.cx, |it, _| it.design.clone());
+            let notice = design.read_with(system.cx, |it, _| it.notice_text().map(str::to_owned));
+            if let Some(notice) = notice {
+                break notice;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(error.contains("Save arm.mechanism first"), "{error}");
+        save(system.cx).await;
+        system.wait_until("the change of the design is noticed", |it| {
+            status(it, "R-1") == Status::OutOfDate && status(it, "N-1") == Status::OutOfDate
+        });
+        system.click("check-item");
+        system.wait_until("it fails", |it| {
+            let result = it.result_of("R-1").unwrap();
+            status(it, "R-1") == Status::Failed && result.note.contains("not at least 40")
+        });
+    }
+
+    #[gpui::test]
+    async fn test_a_person_validates_a_stage(cx: &mut TestAppContext) {
+        let Some(mut system) = open_system(cx).await else {
+            return;
+        };
+        system.click("start-empty");
+        system.write("The board sits in a case.");
+        system.enter();
+        system.wait_until("the text is there", |it| texts(it, CONCEPT).len() == 1);
+        let changes = |it: &SystemView| {
+            let validation = it.validation_of(CONCEPT)?;
+            Some(
+                validation
+                    .changes
+                    .iter()
+                    .map(|it| it.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        system.click("validate");
+        system.wait_until("it is validated", |it| changes(it) == Some(Vec::new()));
+        let need = json!({ "kind": "need", "statement": "It is quiet." });
+        system.change("add_item", need);
+        system.wait_until("it needs another look", |it| {
+            changes(it).is_some_and(|it| it.contains(&"N-1 is new".to_owned()))
+        });
+        system.click("validate");
+        system.wait_until("it is validated again", |it| {
+            changes(it) == Some(Vec::new())
+        });
+        system.click("validate");
+        system.wait_until("it is withdrawn", |it| changes(it).is_none());
     }
 }

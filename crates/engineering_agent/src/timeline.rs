@@ -9,7 +9,9 @@ use std::{
 
 use editor::{Editor, scroll::Autoscroll};
 use engineering_engine::AgentRequest;
-use engineering_workbench::{AgentRules, OpenAgentTimeline, hold_decision, release_decision};
+use engineering_workbench::{
+    AgentRules, OpenAgentTimeline, RequirementKeeper, hold_decision, release_decision,
+};
 use fs::Fs;
 use gpui::{
     Anchor, AnyView, DismissEvent, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
@@ -342,7 +344,7 @@ fn element(
 fn words(text: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
     text.split_whitespace().map(|word| {
         let name = word.trim_matches(|letter: char| !letter.is_alphanumeric());
-        (word, notes::is_name(name).then_some(name))
+        (word, is_requirement_or_note(name).then_some(name))
     })
 }
 
@@ -768,7 +770,14 @@ fn file_name(file: &Path) -> String {
     name.to_string_lossy().into_owned()
 }
 
-/// Shows a note in the project notes, wherever it is by now.
+/// Needs are only in a system, not in the notes.
+fn is_requirement_or_note(name: &str) -> bool {
+    let need = name.strip_prefix("N-").map(str::parse::<u32>);
+    matches!(need, Some(Ok(_))) || notes::is_name(name)
+}
+
+/// Shows a requirement in the system of the project, or a note in the project
+/// notes, wherever it is by now.
 fn go_to_note(
     timeline: &Entity<Timeline>,
     name: String,
@@ -778,38 +787,66 @@ fn go_to_note(
     let timeline = timeline.read(cx);
     let folder = notes_folder(&timeline.project, cx)?;
     let workspace = timeline.workspace.upgrade()?;
+    let keeper = RequirementKeeper::get(cx).filter(|keeper| {
+        let files = (keeper.files)(timeline.project.read(cx), cx);
+        name.starts_with(['R', 'N']) && !files.is_empty()
+    });
     workspace.update(cx, |workspace, cx| {
-        let shown = workspace.show_file(vec![folder.join(NOTES_FILE)], window, cx);
+        let Some(keeper) = keeper else {
+            return show_in_notes(folder, name, workspace, window, cx);
+        };
+        let shown = (keeper.show)(name.clone().into(), workspace, window, cx);
         cx.spawn_in(window, async move |workspace, cx| {
-            let found = match shown.await {
-                Ok(item) => item.downcast::<Editor>().map_or(Ok(false), |editor| {
-                    editor.update_in(cx, |editor, window, cx| {
-                        let text = editor.text(cx);
-                        let Some(line) = notes::line_of(&text, &name) else {
-                            return false;
-                        };
-                        let start = language::Point::new(line as u32, 0);
-                        editor.go_to_singleton_buffer_point(start, window, cx);
-                        editor.request_autoscroll(Autoscroll::center(), cx);
-                        true
-                    })
-                })?,
-                Err(error) => {
-                    log::error!("could not open the project notes: {error:#}");
-                    false
-                }
-            };
-            if !found {
-                let message = format!("{name} is not in the project notes any more.");
-                workspace.update(cx, |workspace, cx| {
-                    workspace.show_design_notice(message, cx)
-                })?;
+            match shown.await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => log::error!("could not look for {name} in the system: {error:#}"),
             }
-            anyhow::Ok(())
+            workspace.update_in(cx, |workspace, window, cx| {
+                show_in_notes(folder, name, workspace, window, cx);
+            })
         })
         .detach_and_log_err(cx);
     });
     Some(())
+}
+
+fn show_in_notes(
+    folder: Arc<Path>,
+    name: String,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let shown = workspace.show_file(vec![folder.join(NOTES_FILE)], window, cx);
+    cx.spawn_in(window, async move |workspace, cx| {
+        let found = match shown.await {
+            Ok(item) => item.downcast::<Editor>().map_or(Ok(false), |editor| {
+                editor.update_in(cx, |editor, window, cx| {
+                    let text = editor.text(cx);
+                    let Some(line) = notes::line_of(&text, &name) else {
+                        return false;
+                    };
+                    let start = language::Point::new(line as u32, 0);
+                    editor.go_to_singleton_buffer_point(start, window, cx);
+                    editor.request_autoscroll(Autoscroll::center(), cx);
+                    true
+                })
+            })?,
+            Err(error) => {
+                log::error!("could not open the project notes: {error:#}");
+                false
+            }
+        };
+        if !found {
+            let message = format!("{name} is not in the project notes any more.");
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_design_notice(message, cx)
+            })?;
+        }
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
 }
 
 /// Where a link or button of a popup goes.
@@ -1060,7 +1097,7 @@ fn explain(label: &str) -> Option<&'static str> {
         "Why" => "The reason that the agent gave",
         "Alternatives" => "What the agent considered and did not choose",
         "Evidence" => "What the agent says supports the decision",
-        "Requirement" => "The requirement in the project notes that the decision serves",
+        "Requirement" => "The requirement that the decision serves",
         "Design" => "The design that the decision is about, and its version at that time",
         "Measure" => "How Zee checks the decision while you hold it",
         _ => return None,

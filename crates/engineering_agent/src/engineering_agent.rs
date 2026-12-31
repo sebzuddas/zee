@@ -550,8 +550,8 @@ mod tests {
         fake::FakeEngine,
         kelvin::Kelvin,
         simulator::{
-            CIRCUITS, CONTROLLERS, HEAT_ESTIMATES, MECHANISMS, PROPELLERS, Program, Simulator,
-            WINGS,
+            CIRCUITS, CONTROLLERS, HEAT_ESTIMATES, MECHANISMS, PROPELLERS, Program, SYSTEMS,
+            Simulator, WINGS,
         },
         solidcraft::SolidCraft,
     };
@@ -1855,13 +1855,14 @@ mod tests {
         assert_eq!(later.reply().await["isError"], false);
     }
 
-    const SIMULATORS: [(&Program, &str, &str); 6] = [
+    const SIMULATORS: [(&Program, &str, &str); 7] = [
         (&CIRCUITS, "ZEE_CIRCUITJS", "circuit"),
         (&MECHANISMS, "ZEE_MECHANISM", "mechanism"),
         (&CONTROLLERS, "ZEE_STUDIES", "control"),
         (&WINGS, "ZEE_STUDIES", "wing"),
         (&PROPELLERS, "ZEE_STUDIES", "propeller"),
         (&HEAT_ESTIMATES, "ZEE_STUDIES", "heat"),
+        (&SYSTEMS, "ZEE_SYSTEMS", "sysml"),
     ];
 
     fn simulator(
@@ -2028,6 +2029,107 @@ mod tests {
         let reply = read(&agent.reply().await);
         let watched = &reply["replies"][1]["reply"]["watched"][0];
         assert_eq!(watched["last"], 6., "{reply}");
+    }
+
+    #[gpui::test]
+    async fn test_an_agent_starts_a_system_and_leaves_the_decisions(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        if executable("ZEE_SYSTEMS").is_none() {
+            return;
+        }
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            trusted_worktrees::init(HashMap::default(), cx);
+            register_discipline(
+                Discipline {
+                    kind: WorkbenchKind::SystemsEngineering,
+                    engine_for: |file, _| simulator(&SYSTEMS, "ZEE_SYSTEMS", file),
+                    reads_extension: |extension| extension == "sysml",
+                },
+                Some(|chosen, _| {
+                    let file = chosen.with_extension("sysml");
+                    Box::pin(async move { SYSTEMS.create_design(&file).map(|()| vec![file]) })
+                }),
+                cx,
+            );
+            engineering_workbench::RequirementKeeper {
+                files: |project, cx| {
+                    let worktree = project.visible_worktrees(cx).next().unwrap().read(cx);
+                    let files = worktree.files(false, 0);
+                    let files = files.filter(|it| it.path.extension() == Some("sysml"));
+                    let path = |it: &project::Entry| project::ProjectPath {
+                        worktree_id: worktree.id(),
+                        path: it.path.clone(),
+                    };
+                    files.map(path).collect()
+                },
+                link: |_, _, _, _| {},
+                show: |_, _, _, _| Task::ready(Ok(false)),
+            }
+            .register(cx);
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let files = fs::RealFs::new(None, cx.executor());
+        let project = Project::test_with_worktree_trust(files, [folder.as_path()], cx).await;
+        trust(&project, cx);
+        let setup = Setup::for_project(project.clone(), &folder, cx).await;
+        let mut agent = Client::new(&setup.socket, &setup.token).await;
+        let create = json!({ "workbench": "Systems Engineering", "name": "case" });
+        agent.call("create_design", create).await;
+        answer(&setup.thread, true, cx).await;
+        assert_eq!(read(&agent.reply().await)["design"], "case.sysml");
+
+        let stage = "concept_of_operations";
+        let example = example(&setup.server, "Systems Engineering", cx);
+        let commands = json!([
+            { "command": "create_document", "arguments": { "stage": stage } },
+            { "command": "write_block", "arguments": { "stage": stage, "text": "On a desk." } },
+            example,
+            { "command": "read_model" },
+        ]);
+        let build = json!({ "design": "case.sysml", "commands": commands });
+        agent.call("run_commands", build).await;
+        let reply = read(&agent.reply().await);
+        assert_eq!(
+            reply["replies"][2]["reply"]["names"],
+            json!(["N-1"]),
+            "{reply}"
+        );
+        let model = &reply["replies"][3]["reply"];
+        assert_eq!(model["items"], json!([]), "{reply}");
+        assert_eq!(model["proposals"].as_array().unwrap().len(), 1, "{reply}");
+
+        let by = json!({ "stage": stage, "by": "Codex", "at": "now" });
+        for (command, arguments) in [
+            ("accept", json!({ "ids": [1] })),
+            (
+                "add_item",
+                json!({ "kind": "need", "statement": "It is mine." }),
+            ),
+            ("validate", by),
+            (
+                "record_result",
+                json!({ "item": "R-1", "passed": true, "by": "", "at": "" }),
+            ),
+        ] {
+            let command = json!({ "command": command, "arguments": arguments });
+            let refused = json!({ "design": "case.sysml", "commands": [command] });
+            agent.call("run_commands", refused).await;
+            let reply = agent.reply().await;
+            assert!(text(&reply).contains("There is no command"), "{reply}");
+        }
+
+        // The notes lead to the system, and requirements go there.
+        cx.run_until_parked();
+        agent.call("read_notes", json!({})).await;
+        let notes = read(&agent.reply().await);
+        assert_eq!(notes["requirements_are_in"], json!(["case.sysml"]));
+        let requirement = json!({ "kind": "requirement", "text": "It is light" });
+        agent.call("write_note", requirement).await;
+        let refused = agent.reply().await;
+        assert!(text(&refused).contains("case.sysml"), "{refused}");
     }
 
     /// A new version of an engine can bring commands that Zee does not know.

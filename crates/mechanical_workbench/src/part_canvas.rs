@@ -1336,7 +1336,7 @@ impl WorkbenchCanvas for PartCanvas {
     }
 
     fn show_item(&mut self, reference: Value, cx: &mut Context<Self>) -> Task<Result<bool>> {
-        Task::ready(self.select_again(reference, cx))
+        self.select_again(reference, cx)
     }
 
     fn select_step(&mut self, step: &HistoryStep, cx: &mut Context<Self>) {
@@ -5925,5 +5925,51 @@ mod tests {
 
         part.change("timeline.delete", json!({ "features": [2] }));
         assert!(!show(&mut part).await.unwrap());
+    }
+
+    #[gpui::test]
+    async fn test_an_edge_is_found_after_its_length_changed(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let commands = json!({ "commands": [
+            { "command": "sketch.create", "params": { "plane": "XY" } },
+            { "command": "sketch.rectangle.two_point",
+              "params": { "p0": [0, 0], "p1": [40, 20] } },
+            { "command": "solid.extrude", "params": { "distance": 10 } },
+        ] });
+        part.change("batch", commands);
+        let show = |part: &mut TestPart, reference: Value| {
+            part.canvas
+                .update(part.cx, |canvas, cx| canvas.select_again(reference, cx))
+        };
+        let selected = |part: &mut TestPart| {
+            part.canvas
+                .update(part.cx, |canvas, cx| canvas.describe_selection(cx))
+        };
+        let upright = json!({ "type": "edge", "body": "Body1", "point": [40, 0, 5] });
+        assert!(show(&mut part, upright).await.unwrap());
+        let edge = selected(&mut part).await.unwrap().remove(0);
+        assert_eq!(
+            edge.details["measured"]["items"][0]["length_mm"],
+            json!(10.0)
+        );
+        assert!(edge.reference["name"].is_string(), "{:?}", edge.reference);
+
+        let thinner = json!({ "feature": 2, "set": { "extent": { "distance": 2 } } });
+        part.change("timeline.edit", thinner);
+        let reading = edge.reading.unwrap();
+        let session = part
+            .canvas
+            .read_with(part.cx, |canvas, cx| canvas.session(cx));
+        let measured = session.unwrap().update(part.cx, |session, cx| {
+            session.query(reading.command, reading.arguments, cx)
+        });
+        let measured = measured.await.unwrap();
+        assert_eq!(measured["items"][0]["length_mm"], json!(2.0), "{measured}");
+        assert!(show(&mut part, edge.reference.clone()).await.unwrap());
+        let moved = selected(&mut part).await.unwrap().remove(0);
+        assert_eq!(moved.reference["name"], edge.reference["name"]);
+        assert_eq!(moved.reference["point"], json!([40.0, 0.0, 1.0]));
     }
 }

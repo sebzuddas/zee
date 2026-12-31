@@ -6,9 +6,9 @@ use std::{
 use anyhow::{Result, anyhow};
 use engineering_engine::{DesignDocument, EngineSession, Problem, kelvin::Kelvin};
 use engineering_workbench::{
-    Design, DesignEvent, Discipline, Extent, MenuChoice, PlacedMenu, SelectedItem, Tool,
+    Design, DesignEvent, Discipline, Extent, MenuChoice, PlacedMenu, Reading, SelectedItem, Tool,
     ToolButton, Viewport, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit, add_to_agent, canvas_error,
-    middle,
+    link_to_requirement, middle,
 };
 use gpui::{
     Bounds, ClickEvent, DismissEvent, Entity, FocusHandle, Focusable, MouseButton, MouseMoveEvent,
@@ -317,7 +317,10 @@ impl DesignCanvas {
                 }
                 window.focus(&self.focus_handle, cx);
                 self.item_menu = Some(PlacedMenu::open(
-                    vec![vec![add_to_agent(&self.focus_handle)]],
+                    vec![vec![
+                        add_to_agent(&self.focus_handle),
+                        link_to_requirement(&self.focus_handle),
+                    ]],
                     position,
                     self.focus_handle.clone(),
                     window,
@@ -895,6 +898,10 @@ impl WorkbenchCanvas for DesignCanvas {
                     name: properties.title().into(),
                     reference: json!({ "id": id }),
                     details: json!({ "id": id, "properties": properties.shown_values() }),
+                    reading: Some(Reading {
+                        command: "item_properties",
+                        arguments: json!({ "id": id }),
+                    }),
                 });
             }
             Ok(selected)
