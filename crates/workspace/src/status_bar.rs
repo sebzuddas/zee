@@ -182,15 +182,25 @@ impl Render for StatusBar {
                     .border_b(px(1.0))
                     .border_color(cx.theme().colors().status_bar_background),
             })
-            .child(self.render_left_tools(&sidebar, cx))
-            .children(self.center_item.clone().map(|item| {
-                h_flex()
-                    .flex_1()
-                    .min_w(rems(8.))
-                    .justify_center()
-                    .child(item)
-            }))
-            .child(self.render_right_tools(&sidebar, cx))
+            .map(|this| {
+                let left = self.render_left_tools(&sidebar, cx).into_any_element();
+                let right = self.render_right_tools(&sidebar, cx).into_any_element();
+                let Some(center) = self.center_item.clone() else {
+                    return this.child(left).child(right);
+                };
+                // The sides get equal room, so that the middle stays where it is when
+                // their items come and go.
+                let side = || h_flex().flex_1().flex_basis(px(0.));
+                this.child(side().min_w_0().overflow_x_hidden().child(left))
+                    .child(
+                        h_flex()
+                            .w(relative(0.4))
+                            .max_w(rems(44.))
+                            .min_w(rems(8.))
+                            .child(center),
+                    )
+                    .child(side().justify_end().child(right))
+            })
     }
 }
 

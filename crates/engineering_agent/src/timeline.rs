@@ -7,11 +7,12 @@ use std::{
     sync::Arc,
 };
 
+use editor::{Editor, scroll::Autoscroll};
 use engineering_engine::AgentRequest;
 use engineering_workbench::{AgentRules, OpenAgentTimeline, hold_decision, release_decision};
 use fs::Fs;
 use gpui::{
-    Anchor, DismissEvent, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    Anchor, AnyView, DismissEvent, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
     MouseButton, ScrollHandle, Stateful, Subscription, Task, WeakEntity,
 };
 use project::{DisableAiSettings, Project};
@@ -31,7 +32,7 @@ use crate::{
     activity::{self, Decision, Entry, Event},
     command_tools::shorten,
     holds::describe_measure,
-    notes::{NOTES_FILE, notes_folder},
+    notes::{self, NOTES_FILE, notes_folder},
 };
 
 const LONGEST_LINE: usize = 300;
@@ -105,6 +106,8 @@ struct Element {
     place: SharedString,
     /// The new files that this made.
     files: Vec<PathBuf>,
+    /// The note that this is about or serves, such as "R-1".
+    note: Option<String>,
     /// What each command was, or what a decision says besides its text.
     details: Vec<(SharedString, SharedString)>,
     decision: Option<Decision>,
@@ -220,6 +223,7 @@ fn element(
     let mut details = Vec::new();
     let mut decided = None;
     let mut made = Vec::new();
+    let mut note = None;
     let short = |file: &Path| {
         let mut names = places.iter().filter_map(|it| file.strip_prefix(it).ok());
         names.next().unwrap_or(file).to_string_lossy().into_owned()
@@ -227,6 +231,8 @@ fn element(
     let (icon, heading, text) = match &entry.event {
         Event::Decision(decision) => {
             decided = Some(decision.clone());
+            let requirement = decision.requirement.as_deref().unwrap_or_default();
+            note = words(requirement).find_map(|(_, name)| name.map(Into::into));
             details = decision_details(decision, entry.version);
             let heading = format!("Decision {}", decision.name);
             (IconName::Bookmark, heading, decision.text.clone())
@@ -289,7 +295,10 @@ fn element(
             };
             (IconName::CircleHelp, answer.into(), question.clone())
         }
-        Event::Note { name, text } => (IconName::Notepad, format!("Note {name}"), text.clone()),
+        Event::Note { name, text } => {
+            note = Some(name.clone());
+            (IconName::Notepad, format!("Note {name}"), text.clone())
+        }
         Event::Hold {
             name,
             text,
@@ -300,7 +309,10 @@ fn element(
         }
     };
     let place = short(&entry.place);
-    let version = entry.version.filter(|_| !place.is_empty());
+    // What is in the notes has the version of the design that it is about.
+    let version = entry
+        .version
+        .filter(|_| !place.is_empty() && !entry.place.ends_with(NOTES_FILE));
     let version = version.map_or(String::new(), |version| format!(", version {version}"));
     Element {
         position: Position {
@@ -317,12 +329,21 @@ fn element(
         abs_path: entry.place.clone(),
         place: format!("{place}{version}").into(),
         files: made,
+        note,
         details,
         is_replaced: decided
             .as_ref()
             .is_some_and(|decision| later_names.contains(&decision.name)),
         decision: decided,
     }
+}
+
+/// The words of a text, with the name of the note that a word is, such as "R-1,".
+fn words(text: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+    text.split_whitespace().map(|word| {
+        let name = word.trim_matches(|letter: char| !letter.is_alphanumeric());
+        (word, notes::is_name(name).then_some(name))
+    })
 }
 
 fn decision_details(
@@ -747,6 +768,57 @@ fn file_name(file: &Path) -> String {
     name.to_string_lossy().into_owned()
 }
 
+/// Shows a note in the project notes, wherever it is by now.
+fn go_to_note(
+    timeline: &Entity<Timeline>,
+    name: String,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<()> {
+    let timeline = timeline.read(cx);
+    let folder = notes_folder(&timeline.project, cx)?;
+    let workspace = timeline.workspace.upgrade()?;
+    workspace.update(cx, |workspace, cx| {
+        let shown = workspace.show_file(vec![folder.join(NOTES_FILE)], window, cx);
+        cx.spawn_in(window, async move |workspace, cx| {
+            let found = match shown.await {
+                Ok(item) => item.downcast::<Editor>().map_or(Ok(false), |editor| {
+                    editor.update_in(cx, |editor, window, cx| {
+                        let text = editor.text(cx);
+                        let Some(line) = notes::line_of(&text, &name) else {
+                            return false;
+                        };
+                        let start = language::Point::new(line as u32, 0);
+                        editor.go_to_singleton_buffer_point(start, window, cx);
+                        editor.request_autoscroll(Autoscroll::center(), cx);
+                        true
+                    })
+                })?,
+                Err(error) => {
+                    log::error!("could not open the project notes: {error:#}");
+                    false
+                }
+            };
+            if !found {
+                let message = format!("{name} is not in the project notes any more.");
+                workspace.update(cx, |workspace, cx| {
+                    workspace.show_design_notice(message, cx)
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    });
+    Some(())
+}
+
+/// Where a link or button of a popup goes.
+#[derive(Clone)]
+enum Target {
+    File(PathBuf),
+    Note(String),
+}
+
 /// Goes to the file at a click, and to nothing else around it.
 fn file_link(
     id: impl Into<ElementId>,
@@ -814,6 +886,117 @@ impl Details {
         }
     }
 
+    fn go_to(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+        match target {
+            Target::File(file) => {
+                let workspace = self.timeline.read(cx).workspace.clone();
+                go_to_file(&workspace, file, window, cx);
+            }
+            Target::Note(name) => {
+                go_to_note(&self.timeline, name, window, cx);
+            }
+        }
+    }
+
+    fn link(
+        &self,
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        size: LabelSize,
+        target: Target,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (selector, tooltip) = match &target {
+            Target::File(file) => (format!("link-{}", file_name(file)), "Go to File"),
+            Target::Note(name) => (format!("link-{name}"), "Go to Note"),
+        };
+        div()
+            .id(id)
+            .debug_selector(move || selector)
+            .max_w_full()
+            .cursor_pointer()
+            .hover(|this| this.underline())
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.go_to(target.clone(), window, cx)),
+            )
+            .child(Label::new(text).size(size).color(Color::Accent))
+            .into_any_element()
+    }
+
+    /// The design that this is about.
+    fn design(&self, cx: &App) -> Option<PathBuf> {
+        let decision = self.element.decision.as_ref();
+        if let Some(design) = decision.and_then(|decision| decision.design.as_ref()) {
+            let folder = notes_folder(&self.timeline.read(cx).project, cx)?;
+            return Some(folder.join(design));
+        }
+        let file = self.element.file()?;
+        (file.file_name()? != NOTES_FILE).then(|| file.clone())
+    }
+
+    fn render_value(
+        &self,
+        label: &str,
+        value: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_decision = self.element.decision.is_some();
+        match (label, self.design(cx)) {
+            ("Design", Some(design)) if is_decision => self.link(
+                "design",
+                value.clone(),
+                LabelSize::Small,
+                Target::File(design),
+                cx,
+            ),
+            ("Requirement", _) if is_decision => {
+                let words = words(value).enumerate().map(|(index, (word, name))| {
+                    let word = word.to_owned();
+                    match name {
+                        Some(name) => {
+                            let note = Target::Note(name.to_owned());
+                            self.link(("requirement", index), word, LabelSize::Small, note, cx)
+                        }
+                        None => Label::new(word).size(LabelSize::Small).into_any_element(),
+                    }
+                });
+                let words: Vec<_> = words.collect();
+                h_flex()
+                    .flex_wrap()
+                    .gap_x_1()
+                    .children(words)
+                    .into_any_element()
+            }
+            _ => Label::new(value.clone())
+                .size(LabelSize::Small)
+                .into_any_element(),
+        }
+    }
+
+    fn render_go_to(
+        &self,
+        selector: &'static str,
+        label: &'static str,
+        tooltip: &'static str,
+        target: Target,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .debug_selector(move || selector.into())
+            .child(
+                Button::new(selector, label)
+                    .style(ButtonStyle::Outlined)
+                    .label_size(LabelSize::Small)
+                    .tooltip(explained(label, tooltip))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.go_to(target.clone(), window, cx)
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn render_hold(&self, decision: &Decision, cx: &mut Context<Self>) -> AnyElement {
         if self.element.is_replaced {
             return Label::new("Changed later")
@@ -823,13 +1006,27 @@ impl Details {
         }
         let decision = decision.clone();
         let is_held = is_held(&decision, &self.timeline.read(cx).held(cx));
-        let (label, key, tooltip) = match is_held {
-            true => (
+        let (label, key, title, tooltip) = match (is_held, &decision.measure) {
+            (true, _) => (
                 "Release",
                 "release",
-                "Agents no longer have to keep to this",
+                "Let agents change this decision",
+                "They no longer have to keep to it or ask you.",
             ),
-            false => ("Hold", "hold", "Agents have to keep to this, or ask you"),
+            (false, Some(_)) => (
+                "Hold",
+                "hold",
+                "Make agents keep to this decision",
+                "Every agent is told about it. Zee measures it after each change, and asks you if \
+                 a change breaks it.",
+            ),
+            (false, None) => (
+                "Hold",
+                "hold",
+                "Make agents keep to this decision",
+                "Every agent is told to keep to it, or to ask you first. This one has no number \
+                 that Zee can measure, so Zee relies on the agent.",
+            ),
         };
         let selector = format!("{key}-{}", decision.name);
         div()
@@ -838,7 +1035,7 @@ impl Details {
                 Button::new("hold", label)
                     .style(ButtonStyle::Outlined)
                     .label_size(LabelSize::Small)
-                    .tooltip(Tooltip::text(tooltip))
+                    .tooltip(explained(title, tooltip))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.timeline.update(cx, |timeline, cx| match is_held {
                             true => timeline.release(&decision.name, &decision.text, cx),
@@ -848,6 +1045,26 @@ impl Details {
             )
             .into_any_element()
     }
+}
+
+fn explained(
+    title: &'static str,
+    text: &'static str,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| Tooltip::with_meta(title, None, text, cx)
+}
+
+/// What the parts of a decision are, for a person who sees one for the first time.
+fn explain(label: &str) -> Option<&'static str> {
+    Some(match label {
+        "Why" => "The reason that the agent gave",
+        "Alternatives" => "What the agent considered and did not choose",
+        "Evidence" => "What the agent says supports the decision",
+        "Requirement" => "The requirement in the project notes that the decision serves",
+        "Design" => "The design that the decision is about, and its version at that time",
+        "Measure" => "How Zee checks the decision while you hold it",
+        _ => return None,
+    })
 }
 
 impl EventEmitter<DismissEvent> for Details {}
@@ -886,39 +1103,73 @@ impl Render for Details {
             true => format!("{agent}, {time}"),
             false => format!("{agent}, {time},"),
         };
-        let timeline = self.timeline.read(cx);
-        let place = timeline.render_place("file", &element);
+        let place = match element.file() {
+            Some(file) => {
+                let file = Target::File(file.clone());
+                self.link("file", element.place.clone(), LabelSize::XSmall, file, cx)
+            }
+            None => Label::new(element.place.clone())
+                .size(LabelSize::XSmall)
+                .color(Color::Muted)
+                .into_any_element(),
+        };
         let folder = element.abs_path.parent();
         let files = element.files.iter().enumerate().map(|(index, file)| {
             let name = folder.and_then(|folder| file.strip_prefix(folder).ok());
             let name = name.unwrap_or(file).to_string_lossy().into_owned();
-            let workspace = timeline.workspace.clone();
-            file_link(("made", index), name.into(), file.clone(), workspace)
+            self.link(
+                ("made", index),
+                name,
+                LabelSize::Small,
+                Target::File(file.clone()),
+                cx,
+            )
         });
         let files: Vec<_> = files.collect();
-        let details = element.details.iter().map(|(label, value)| {
+        let details = element.details.iter().enumerate();
+        let details = details.map(|(index, (label, value))| {
             h_flex()
                 .items_start()
                 .gap_2()
                 .when(!label.is_empty(), |this| {
                     this.child(
-                        div().w_24().flex_none().child(
-                            Label::new(label.clone())
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
+                        div()
+                            .id(("label", index))
+                            .w_24()
+                            .flex_none()
+                            .when_some(explain(label), |this, text| {
+                                this.tooltip(Tooltip::text(text))
+                            })
+                            .child(
+                                Label::new(label.clone())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
                     )
                 })
                 .child(
                     div()
                         .min_w_0()
                         .flex_1()
-                        .child(Label::new(value.clone()).size(LabelSize::Small)),
+                        .child(self.render_value(label, value, cx)),
                 )
         });
         let details: Vec<_> = details.collect();
         let hold = element.decision.as_ref();
         let hold = hold.map(|decision| self.render_hold(decision, cx));
+        let to_design = self.design(cx).map(|design| {
+            let tooltip = "Opens it as it is now, which can be a later version.";
+            let design = Target::File(design);
+            self.render_go_to("go-to-design", "Go to Design", tooltip, design, cx)
+        });
+        let to_note = element.note.clone().map(|name| {
+            let label = match name.starts_with("R-") {
+                true => "Go to Requirement",
+                false => "Go to Note",
+            };
+            let tooltip = "Opens the project notes at this place.";
+            self.render_go_to("go-to-note", label, tooltip, Target::Note(name), cx)
+        });
         popup("timeline-details", &self.focus_handle, cx)
             .child(
                 v_flex()
@@ -969,14 +1220,21 @@ impl Render for Details {
             .child(
                 h_flex()
                     .flex_none()
+                    .flex_wrap()
                     .gap_2()
                     .justify_end()
+                    .children(to_design)
+                    .children(to_note)
                     .children(hold)
                     .child(
                         div().debug_selector(|| "add-element".into()).child(
                             Button::new("add-element", "Add to Agent")
                                 .style(ButtonStyle::Outlined)
                                 .label_size(LabelSize::Small)
+                                .tooltip(explained(
+                                    "Add to your message",
+                                    "The agent gets these details, so that you can ask about them.",
+                                ))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let item = this.element.design_item();
                                     cx.emit(DismissEvent);
@@ -1306,7 +1564,6 @@ impl TimelineStrip {
         let chip = ButtonLike::new(("strip-element", index))
             .size(ButtonSize::None)
             .aria_label(label.clone())
-            .tooltip(Tooltip::text(label))
             .child(
                 h_flex()
                     .px_0p5()
@@ -1322,7 +1579,8 @@ impl TimelineStrip {
         let chip = match made {
             Some(file) => {
                 let workspace = self.workspace.clone();
-                chip.on_click(move |_, window, cx| go_to_file(&workspace, file.clone(), window, cx))
+                chip.tooltip(Tooltip::text(label))
+                    .on_click(move |_, window, cx| go_to_file(&workspace, file.clone(), window, cx))
                     .into_any_element()
             }
             None => {
@@ -1334,7 +1592,8 @@ impl TimelineStrip {
                     })
                     .anchor(Anchor::BottomLeft)
                     .attach(Anchor::TopLeft)
-                    .trigger(chip)
+                    // Without it over the open popup.
+                    .trigger_with_tooltip(chip, Tooltip::text(label))
                     .into_any_element()
             }
         };
@@ -1406,7 +1665,6 @@ impl Render for TimelineStrip {
         h_flex()
             .debug_selector(|| "timeline-strip".into())
             .w_full()
-            .max_w(rems(44.))
             .min_w_0()
             .gap_1()
             .child(

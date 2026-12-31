@@ -5786,6 +5786,7 @@ dependencies = [
  "assets",
  "collections",
  "context_server",
+ "editor",
  "engineering_engine",
  "engineering_workbench",
  "extension",

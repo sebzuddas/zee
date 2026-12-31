@@ -1,4 +1,6 @@
-use crate::{NewFile, Pane, Toast, ToggleFileFinder, Workspace, notifications::NotificationId};
+use crate::{
+    ItemHandle, NewFile, Pane, Toast, ToggleFileFinder, Workspace, notifications::NotificationId,
+};
 use anyhow::{Result, anyhow};
 use collections::BTreeMap;
 use db::kvp::KeyValueStore;
@@ -114,7 +116,7 @@ impl Workspace {
             if files.is_empty() {
                 files.push(abs_path.clone());
             }
-            let shown = this.update_in(cx, |this, window, cx| this.show_one_of(files, window, cx));
+            let shown = this.update_in(cx, |this, window, cx| this.show_file(files, window, cx));
             if let Err(error) = shown?.await {
                 let message = format!("{name} could not be opened: {error:#}");
                 this.update(cx, |this, cx| this.show_design_notice(message, cx))?;
@@ -124,13 +126,13 @@ impl Workspace {
         .detach_and_log_err(cx);
     }
 
-    /// Prefers a file that has a tab, and then the first one.
-    fn show_one_of(
+    /// Shows one of some files: one that has a tab, or else the first.
+    pub fn show_file(
         &mut self,
         files: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
+    ) -> Task<Result<Box<dyn ItemHandle>>> {
         let project = self.project().read(cx);
         let paths = files.iter();
         let paths = paths.filter_map(|file| project.project_path_for_absolute_path(file, cx));
@@ -144,13 +146,12 @@ impl Workspace {
         });
         if let Some(tab) = tab.map(|tab| tab.boxed_clone()) {
             self.reveal_item(tab.as_ref(), window, cx);
-            return Task::ready(Ok(()));
+            return Task::ready(Ok(tab));
         }
         let kinds = WorkbenchKind::all_for_path(&first.path, cx).into_iter();
         let mut kinds = kinds.filter(|kind| *kind != WorkbenchKind::Programming);
         let kind = kinds.next().unwrap_or(WorkbenchKind::Programming);
-        let opened = self.open_path_in_workbench(kind, first, window, cx);
-        cx.spawn(async move |_, _| opened.await.map(drop))
+        self.open_path_in_workbench(kind, first, window, cx)
     }
 
     fn tell_if_gone(

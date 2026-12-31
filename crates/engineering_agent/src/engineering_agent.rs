@@ -1459,11 +1459,14 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
         let files = FakeFs::new(cx.executor());
-        files.insert_tree(util::path!("/project"), json!({})).await;
+        let notes = "# Notes\n\n### G-1: Hold a lamp\n\n### R-2: It carries 50 N\n";
+        let tree = json!({ "zee-notes.md": notes, "plate.txt": "" });
+        files.insert_tree(util::path!("/project"), tree).await;
         let records = tempfile::tempdir().unwrap();
         cx.update(|cx| {
             <dyn fs::Fs>::set_global(files.clone(), cx);
             activity::init(records.path().into(), cx);
+            editor::init(cx);
             timeline::init(cx);
         });
         let project = Project::test(files, [util::path!("/project").as_ref()], cx).await;
@@ -1499,8 +1502,8 @@ mod tests {
             assert!(bounds("agent-timeline", cx).is_none());
             let strip = bounds("timeline-strip", cx).unwrap();
             let middle = strip.center().x - gpui::px(500.);
-            assert!(middle.abs() < gpui::px(100.), "{strip:?}");
-            assert!(strip.size.width > gpui::px(400.), "{strip:?}");
+            assert!(middle.abs() < gpui::px(2.), "{strip:?}");
+            assert!(strip.size.width > gpui::px(350.), "{strip:?}");
             click("widen-timeline", cx);
             let timeline = bounds("agent-timeline", cx).unwrap();
             assert!(timeline.bottom() <= strip.top());
@@ -1627,6 +1630,53 @@ mod tests {
         let place = Path::new(util::path!("/project/new.sc")).into();
         cx.update(|_, cx| activity::record(&request, place, None, export, cx));
         assert!(bounds("strip-new.step", cx).is_some());
+
+        // A decision leads to its design and its requirement.
+        let decision = activity::Decision {
+            name: "D-6".into(),
+            text: "Use a rib".into(),
+            requirement: Some("R-2, and R-9".into()),
+            design: Some("plate.txt".into()),
+            ..Default::default()
+        };
+        let request = engineering_engine::AgentRequest {
+            agent: "Codex".into(),
+            conversation: "one".into(),
+            number: 37,
+        };
+        let place = Path::new(util::path!("/project/zee-notes.md")).into();
+        let decision = activity::Event::Decision(decision);
+        cx.update(|_, cx| activity::record(&request, place, None, decision, cx));
+        cx.run_until_parked();
+        cx.simulate_event(gpui::ScrollEvent {
+            position: strip.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(-5000.), gpui::px(0.))),
+            ..Default::default()
+        });
+        for (link, file, line) in [
+            ("go-to-design", "plate.txt", 0),
+            ("go-to-note", "zee-notes.md", 4),
+            ("link-plate.txt", "plate.txt", 0),
+            ("link-R-2", "zee-notes.md", 4),
+        ] {
+            click("strip-D-6", cx);
+            click(link, cx);
+            assert!(bounds("timeline-details", cx).is_none(), "{link}");
+            let shown = workspace.update(cx, |workspace, cx| {
+                let item = workspace.active_item(cx).unwrap();
+                let file = item.project_path(cx).unwrap().path;
+                let editor = item.downcast::<editor::Editor>().unwrap();
+                editor.update(cx, |editor, cx| {
+                    let snapshot = editor.display_snapshot(cx);
+                    let cursor = editor
+                        .selections
+                        .newest::<language::Point>(&snapshot)
+                        .head();
+                    (file.as_unix_str().to_owned(), cursor.row)
+                })
+            });
+            assert_eq!(shown, (file.to_owned(), line), "{link}");
+        }
         show(&item, cx);
         let element = bounds("timeline-D-1", cx).unwrap();
         assert!(element.left() >= gpui::px(0.), "{element:?}");

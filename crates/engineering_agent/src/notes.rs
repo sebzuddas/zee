@@ -113,7 +113,13 @@ fn parse(text: &str) -> Vec<Note> {
     notes
 }
 
-fn is_name(name: &str) -> bool {
+/// The line of a note in the text of the notes, counted from 0.
+pub(crate) fn line_of(text: &str, name: &str) -> Option<usize> {
+    let note = parse(text).into_iter().find(|note| note.name == name)?;
+    Some(text.get(..note.range.start)?.matches('\n').count())
+}
+
+pub(crate) fn is_name(name: &str) -> bool {
     let number = name.split_once('-').and_then(|(letter, number)| {
         let is_kind = |kind: &NoteKind| letter == kind.letter().to_string();
         NoteKind::ALL.iter().any(is_kind).then_some(number)
