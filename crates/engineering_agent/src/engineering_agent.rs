@@ -1433,6 +1433,22 @@ mod tests {
             assert_eq!(agent.reply().await["isError"], !is_allowed);
             assert_eq!(steps(cx), steps_left);
         }
+
+        // A board of the project comes in without a question.
+        let board = folder.join("board.kicad_pcb");
+        let outline = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+            (general (thickness 1.6)) (paper "A4")
+            (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+            (gr_rect (start 100 100) (end 140 130) (stroke (width 0.1) (type solid)) (fill none)
+                (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001")))"#;
+        std::fs::write(&board, outline).unwrap();
+        let arguments = json!({ "set": board, "component_bodies": "solid" });
+        let insert = json!([{ "command": "file.insert_gerber", "arguments": arguments }]);
+        agent.call("run_commands", run(insert)).await;
+        let reply = agent.reply().await;
+        assert_eq!(reply["isError"], false, "{reply}");
+        let bodies = height(&mut agent).await;
+        assert!(bodies.contains("40.0,30.0,1.6"), "{bodies}");
     }
 
     const HEIGHT: &str = "/bodies/0/bbox/max/2";

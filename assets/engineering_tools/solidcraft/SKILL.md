@@ -25,6 +25,24 @@ Lengths are millimetres and angles degrees unless you write a unit, as in `"1 in
 - **Sizes that belong together:** make a parameter with `parameters.add` and use its name in
   expressions.
 
+## A part for a circuit board
+Bring the board in, and design around it. `set` is the full path of the saved board file:
+
+```json
+{"command": "file.insert_gerber", "arguments": {"set": "/…/board.kicad_pcb", "name": "Board",
+ "component_bodies": "solid", "copper": false, "silkscreen": false}}
+```
+
+- The lower left corner of a rectangular board is at the origin, and its underside is at z = 0.
+  Read the real sizes with `inspect_design`: the pins of parts reach below the board.
+- Without `"component_bodies": "solid"`, the parts are meshes, which `inspect.interference` skips.
+  It lists what it skipped as `unchecked`. No collisions means nothing while your part or the
+  board's parts are in that list.
+- Check only your own part: `{"bodies": ["Body1"], "against": "*"}`. Pins always overlap the board
+  that they go through.
+- If the board has no mounting holes, say so, and hold its edges where no parts or pins are. Do
+  not change the board unless the person wants it.
+
 ## Traps
 - Points on faces and edges are world coordinates `[x, y, z]`, not sketch coordinates.
 - Always give a new solid its `operation`: `new`, `join`, or `cut`. Without it, `solid.extrude`

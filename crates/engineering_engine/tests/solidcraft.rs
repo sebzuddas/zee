@@ -390,6 +390,57 @@ async fn test_puts_two_files_beside_each_other(cx: &mut TestAppContext) {
     assert_eq!((sides[0], gap), ((0., 40.), 10.));
 }
 
+/// The skill for agents says how to bring a board in, because its parts are
+/// otherwise left out of the check for collisions.
+#[gpui::test]
+async fn test_finds_what_the_pins_of_a_board_run_into(cx: &mut TestAppContext) {
+    let Some(part) = Part::new(cx).await else {
+        return;
+    };
+    let folder = part.file.parent().unwrap();
+    let pin = json!({
+        "length": 2, "width": 2, "height": 9, "center": [0, 0, 0.5], "operation": "new",
+    });
+    part.run("solid.box", pin, cx).await;
+    let model = json!({ "path": folder.join("pin.step") });
+    part.run("file.export_step", model, cx).await;
+    part.run("edit.undo", json!({}), cx).await;
+    let board = folder.join("board.kicad_pcb");
+    std::fs::write(&board, BOARD_WITH_A_PIN).unwrap();
+
+    for (kind, collisions, unchecked) in [("solid", 1, 0), ("mesh", 0, 1)] {
+        let board = json!({
+            "set": board, "component_bodies": kind, "copper": false, "silkscreen": false,
+        });
+        part.run("file.insert_gerber", board, cx).await;
+        let tray = json!({
+            "length": 50, "width": 40, "height": 2, "center": [20, 15, -3], "operation": "new",
+        });
+        let tray = part.run("solid.box", tray, cx).await;
+        let bodies = json!({ "bodies": tray["created_bodies"], "against": "*" });
+        let found = part.run("inspect.interference", bodies, cx).await;
+        assert_eq!(found["count"], collisions, "{kind}: {found}");
+        let skipped = found["unchecked"].as_array().unwrap();
+        assert_eq!(skipped.len(), unchecked, "{kind}: {found}");
+        part.run("edit.undo", json!({}), cx).await;
+        part.run("edit.undo", json!({}), cx).await;
+    }
+}
+
+const BOARD_WITH_A_PIN: &str = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.6))
+  (paper "A4")
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (gr_rect (start 100 100) (end 140 130) (stroke (width 0.1) (type solid)) (fill none)
+    (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001"))
+  (footprint "Test:Pin" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000002") (at 120 115)
+    (property "Reference" "J1" (at 0 0 0) (layer "F.Cu")
+      (uuid "00000000-0000-4000-8000-000000000003"))
+    (attr through_hole)
+    (model "${KIPRJMOD}/pin.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+  )
+)"#;
+
 #[gpui::test]
 async fn test_joins_the_corner_of_two_bends(cx: &mut TestAppContext) {
     let Some(part) = Part::new(cx).await else {
