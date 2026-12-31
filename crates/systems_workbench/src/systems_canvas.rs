@@ -22,17 +22,19 @@ use serde_json::{Value, json};
 use ui::prelude::*;
 
 use crate::{
-    DISCIPLINE, ExportTable, ImportMarkdown,
+    DISCIPLINE, DeleteItem, ExportTable, ImportMarkdown,
+    diagram::{DiagramId, DiagramKind, DiagramState},
     system_view::{Block, BlockKind, ItemKind, Stage, SystemView},
 };
 
 /// How far around the visible rows others are kept ready.
 const OVERDRAW: Pixels = px(600.);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Page {
     Document(Stage),
     Table,
+    Diagram(DiagramId),
 }
 
 /// What a new block will be.
@@ -50,11 +52,12 @@ pub(crate) enum Field {
     Criterion,
 }
 
-/// The table and the panel show the same values, and only one of them is edited.
+/// Several places show the same values, and only one of them is edited.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Place {
     Table,
     Panel,
+    Diagram,
 }
 
 /// What the typed text is for.
@@ -99,6 +102,7 @@ pub struct SystemsCanvas {
     pub(crate) deleting: Option<SharedString>,
     pub(crate) filter: Option<Entity<Editor>>,
     pub(crate) rows: ListState,
+    pub(crate) diagram: DiagramState,
     pub(crate) texts: HashMap<SharedString, Entity<Markdown>>,
     pub(crate) menu: Option<PlacedMenu>,
     /// An item to scroll to when the rows are known.
@@ -127,6 +131,7 @@ impl SystemsCanvas {
         self.commit(cx);
         if self.page != page {
             self.page = page;
+            self.diagram.fit();
             self.rows.reset(self.row_count(cx));
         }
         cx.notify();
@@ -159,9 +164,18 @@ impl SystemsCanvas {
             let mut blocks = document.blocks.iter();
             blocks.position(|it| it.item.as_ref() == Some(key))
         };
-        let shown = match self.page {
-            Page::Document(stage) => place(stage).map(|index| (self.page, index)),
+        let shown = match &self.page {
+            Page::Document(stage) => place(*stage).map(|index| (self.page.clone(), index)),
             Page::Table => None,
+            Page::Diagram(id) => {
+                let (id, key) = (id.clone(), key.clone());
+                if !self.reveal_box(&id, &key) {
+                    let other = view.item(&key).map(DiagramId::showing);
+                    self.show_page(Page::Diagram(other.unwrap_or(DiagramId::TRACE)), cx);
+                }
+                self.revealed = None;
+                return;
+            }
         };
         let shown = shown.or_else(|| {
             let rows = self.table_rows(cx);
@@ -180,9 +194,10 @@ impl SystemsCanvas {
     }
 
     fn row_count(&self, cx: &App) -> usize {
-        match self.page {
-            Page::Document(stage) => self.document_rows(stage).len(),
+        match &self.page {
+            Page::Document(stage) => self.document_rows(*stage).len(),
             Page::Table => self.table_rows(cx).len(),
+            Page::Diagram(_) => 0,
         }
     }
 
@@ -306,6 +321,31 @@ impl SystemsCanvas {
         cx.notify();
     }
 
+    /// Adds an item, and opens a value of it in a diagram as soon as it is there.
+    pub(crate) fn add_and_edit(
+        &mut self,
+        arguments: Value,
+        field: Field,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit(cx);
+        let added = self.change("add_item", arguments, cx);
+        cx.spawn(async move |this, cx| {
+            let Some(reply) = added.await else {
+                return Ok(());
+            };
+            let key = SharedString::from(reply["key"].as_str().unwrap_or_default().to_owned());
+            this.update(cx, |this, cx| {
+                this.reveal(key.clone(), cx);
+                let place = Place::Diagram;
+                this.waiting = Some((Target::Field { key, field, place }, text));
+                cx.notify();
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
     /// Ends typing without a change.
     pub(crate) fn stop_editing(&mut self, cx: &mut Context<Self>) {
         if self.editing.take().is_some() {
@@ -327,10 +367,25 @@ impl SystemsCanvas {
         let changed = self.change(command, arguments, cx);
         let refused = (editing.target, text.to_owned());
         cx.spawn(async move |this, cx| {
-            if changed.await.is_some() {
-                return;
-            }
+            let reply = changed.await;
             let kept = this.update(cx, |this, cx| {
+                if let Some(reply) = reply {
+                    // A part with another name has another key.
+                    if let (
+                        Target::Field {
+                            key,
+                            field: Field::Title,
+                            ..
+                        },
+                        Some(now),
+                    ) = (&refused.0, reply["key"].as_str())
+                        && key != now
+                        && this.selected.as_ref().is_none_or(|it| it == key)
+                    {
+                        this.select(Some(now.to_owned().into()), cx);
+                    }
+                    return;
+                }
                 if this.editing.is_none() {
                     this.waiting = Some(refused);
                 }
@@ -343,7 +398,7 @@ impl SystemsCanvas {
         .detach();
     }
 
-    fn command_for(&self, target: &Target, text: &str) -> Option<(&'static str, Value)> {
+    pub(crate) fn command_for(&self, target: &Target, text: &str) -> Option<(&'static str, Value)> {
         match target {
             Target::Block { stage, index, was } => {
                 if text == was.text.trim() {
@@ -531,17 +586,22 @@ impl SystemsCanvas {
 
     /// What a right click on an item offers everywhere.
     pub(crate) fn item_choices(&self, key: &SharedString, cx: &Context<Self>) -> Vec<MenuChoice> {
-        let shown = key.clone();
-        let other = match self.page {
-            Page::Table => {
-                let stage = self.view.as_ref().and_then(|it| it.item(key)?.stage);
-                stage.map(|stage| ("Go to Document", Page::Document(stage)))
-            }
-            Page::Document(_) => Some(("Go to Table", Page::Table)),
+        let item = self.view.as_ref().and_then(|it| it.item(key));
+        let document = item.and_then(|it| it.stage).map(Page::Document);
+        let table = item.filter(|it| it.kind != ItemKind::Part);
+        let table = table.map(|_| Page::Table);
+        let diagram = item.map(|it| Page::Diagram(DiagramId::showing(it)));
+        let others = match &self.page {
+            Page::Document(_) => [("Go to Table", table), ("Go to Diagram", diagram)],
+            Page::Table => [("Go to Document", document), ("Go to Diagram", diagram)],
+            Page::Diagram(_) => [("Go to Document", document), ("Go to Table", table)],
         };
-        let go = other.map(|(label, page)| {
+        let others = others.into_iter();
+        let go = others.filter_map(|(label, page)| Some((label, page?)));
+        let go = go.map(|(label, page)| {
+            let shown = key.clone();
             Self::choice(label, cx, move |this, _, cx| {
-                this.show_page(page, cx);
+                this.show_page(page.clone(), cx);
                 this.reveal(shown.clone(), cx);
             })
         });
@@ -573,10 +633,16 @@ impl SystemsCanvas {
         self.change("delete_item", arguments, cx).detach();
     }
 
+    fn delete_selected(&mut self, _: &DeleteItem, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.selected.clone() {
+            self.ask_to_delete(key, cx);
+        }
+    }
+
     fn import_markdown(&mut self, _: &ImportMarkdown, _: &mut Window, cx: &mut Context<Self>) {
         let stage = match self.page {
             Page::Document(stage) => stage,
-            Page::Table => Stage::SystemRequirements,
+            Page::Table | Page::Diagram(_) => Stage::SystemRequirements,
         };
         let folder = self.design.read(cx).project_folder(cx);
         let chosen = choose_file(folder.as_deref(), "Import", cx);
@@ -710,6 +776,7 @@ impl WorkbenchCanvas for SystemsCanvas {
             filter: None,
             rows: ListState::new(0, ListAlignment::Top, OVERDRAW),
             texts: HashMap::default(),
+            diagram: DiagramState::default(),
             menu: None,
             revealed: None,
             _events: events,
@@ -737,6 +804,7 @@ impl WorkbenchCanvas for SystemsCanvas {
             editing.target = Self::follow_blocks(editing.target.clone(), &view);
         }
         self.view = Some(view);
+        self.diagram.settle();
         self.refresh_rows(cx);
         self.scroll_to_revealed(cx);
     }
@@ -744,15 +812,25 @@ impl WorkbenchCanvas for SystemsCanvas {
     fn register_actions(canvas: &Entity<Self>, view: Div, window: &Window) -> Div {
         view.on_action(window.listener_for(canvas, Self::import_markdown))
             .on_action(window.listener_for(canvas, Self::export_table))
+            .on_action(window.listener_for(canvas, Self::delete_selected))
     }
 
     fn tools(&self, cx: &Context<Self>) -> Vec<Tool> {
-        let page = |label, page| {
+        let page = |label, page: Page| {
+            let is_on = match (&self.page, &page) {
+                // Also when a part is shown from inside.
+                (Page::Diagram(now), Page::Diagram(other)) => now.kind == other.kind,
+                (now, other) => now == other,
+            };
             let choice = Self::choice(label, cx, move |this: &mut Self, _, cx| {
-                this.show_page(page, cx)
+                this.show_page(page.clone(), cx)
             });
-            choice.on(self.page == page)
+            choice.on(is_on)
         };
+        let diagrams = [DiagramKind::Trace, DiagramKind::Structure].map(|kind| {
+            let id = DiagramId { kind, of: None };
+            page(kind.title(), Page::Diagram(id))
+        });
         let documents = Stage::ALL.map(|stage| page(stage.title(), Page::Document(stage)));
         vec![
             Tool::Switch {
@@ -763,6 +841,11 @@ impl WorkbenchCanvas for SystemsCanvas {
             Tool::Switch {
                 id: "table",
                 choices: vec![page("Requirements Table", Page::Table)],
+            },
+            Tool::Separator,
+            Tool::Switch {
+                id: "diagrams",
+                choices: diagrams.into(),
             },
         ]
     }
@@ -842,9 +925,10 @@ impl Render for SystemsCanvas {
         }) {
             self.edit(target, &text, window, cx);
         }
-        let page = match self.page {
+        let page = match self.page.clone() {
             Page::Document(stage) => self.render_document(stage, cx),
             Page::Table => self.render_table(window, cx),
+            Page::Diagram(id) => self.render_diagram(&id, cx),
         };
         div()
             .relative()
@@ -949,6 +1033,37 @@ mod tests {
             self.canvas
                 .update(self.cx, |canvas, cx| canvas.show_page(page, cx));
             self.cx.run_until_parked();
+        }
+
+        /// The button is only there while the pointer is over its block.
+        fn press_add(&mut self, name: &'static str, modifiers: Modifiers) {
+            let center = self.center(name);
+            self.cx.simulate_mouse_move(center, None, modifiers);
+            self.cx.simulate_click(center, modifiers);
+            self.cx.run_until_parked();
+        }
+
+        fn drag(&mut self, from: Point<Pixels>, to: Point<Pixels>) {
+            let none = Modifiers::default();
+            self.cx.simulate_mouse_move(from, None, none);
+            self.cx.simulate_mouse_down(from, MouseButton::Left, none);
+            for at in [from + gpui::point(px(10.), px(10.)), to] {
+                self.cx.simulate_mouse_move(at, MouseButton::Left, none);
+            }
+            self.cx.simulate_mouse_up(to, MouseButton::Left, none);
+            self.cx.run_until_parked();
+        }
+
+        /// The engine has the new item before the editor for it is open.
+        fn wait_for_typing(&mut self, text: &str) {
+            for _ in 0..500 {
+                self.cx.run_until_parked();
+                if self.typed().as_deref() == Some(text) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("nothing with {text} is typed: {:?}", self.typed());
         }
 
         fn typed(&mut self) -> Option<String> {
@@ -1282,6 +1397,162 @@ mod tests {
         system.cx.dispatch_action(menu::Cancel);
         system.wait_until("the statement is as before", |it| {
             statement(it, "R-1").as_deref() == Some("It is light.")
+        });
+    }
+
+    #[gpui::test]
+    async fn test_a_diagram_edits_the_same_system(cx: &mut TestAppContext) {
+        let Some(mut system) = open_system(cx).await else {
+            return;
+        };
+        for stage in [CONCEPT, REQUIREMENTS] {
+            system.change("create_document", json!({ "stage": stage }));
+        }
+        let need = json!({ "kind": "need", "statement": "The board stays in place." });
+        system.change("add_item", need);
+        system.wait_until("the need is there", |it| it.item("N-1").is_some());
+        system.show(Page::Diagram(DiagramId::TRACE));
+        system.click("draw-requirement");
+        system.wait_for_typing("New requirement");
+        system.write("Walls are 2 mm thick.");
+        system.enter();
+        system.wait_until("the document has the text of the diagram", |it| {
+            texts(it, REQUIREMENTS).last().map(String::as_str) == Some("Walls are 2 mm thick.")
+        });
+
+        let (from, to) = (system.center("link-N-1"), system.center("box-R-1"));
+        system.drag(from, to);
+        system.wait_until("the drawn line is a link", |it| {
+            it.sources(LinkKind::Derive, "R-1") == ["N-1"]
+        });
+
+        let from = system.center("box-R-1");
+        let to = from + gpui::point(px(60.), px(150.));
+        system.drag(from, to);
+        system.wait_until("the place is kept", |it| it.diagrams.len() == 1);
+        let moved = system.center("box-R-1");
+        assert!((moved.y - to.y).abs() < px(2.), "{moved:?} is not {to:?}");
+        system.undo();
+        system.wait_until("the box is back", |it| it.diagrams.is_empty());
+        let back = system.center("box-R-1");
+        assert!((back.y - from.y).abs() < px(2.), "{back:?} is not {from:?}");
+
+        // A line and the space around the boxes have menus too.
+        let (one, other) = (system.center("box-N-1"), system.center("box-R-1"));
+        for at in [
+            other,
+            one + (other - one) / 2.,
+            one - gpui::point(px(0.), px(200.)),
+        ] {
+            system
+                .cx
+                .simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+            system
+                .cx
+                .simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+            system.cx.run_until_parked();
+            system.canvas.read_with(system.cx, |canvas, _| {
+                assert!(canvas.menu.is_some(), "{at:?}")
+            });
+            system.cx.dispatch_action(menu::Cancel);
+            system.cx.run_until_parked();
+        }
+
+        // A click without a move only selects.
+        system.click("box-R-1");
+        system.canvas.read_with(system.cx, |canvas, _| {
+            assert_eq!(canvas.selected.as_deref(), Some("R-1"));
+            assert!(canvas.view.as_ref().unwrap().diagrams.is_empty());
+        });
+        system.canvas.update_in(system.cx, |canvas, window, cx| {
+            canvas.delete_selected(&DeleteItem, window, cx);
+            // Its link goes with it, so this waits for a second click.
+            assert_eq!(canvas.deleting.as_deref(), Some("R-1"));
+        });
+        system.click("confirm-delete");
+        system.wait_until("the requirement is gone", |it| {
+            it.item("R-1").is_none() && it.links.is_empty()
+        });
+        system.undo();
+        system.wait_until("the requirement is back", |it| it.links.len() == 1);
+    }
+
+    #[gpui::test]
+    async fn test_a_part_is_opened_to_see_what_is_inside(cx: &mut TestAppContext) {
+        let Some(mut system) = open_system(cx).await else {
+            return;
+        };
+        system.show(Page::Diagram(DiagramId::structure(None)));
+        system.click("draw-part");
+        system.wait_for_typing("part1");
+        system.write("housing");
+        system.enter();
+        system.wait_until("the part has its name", |it| it.item("housing").is_some());
+        for (title, parent) in [("lid", "housing"), ("screw", "housing.lid")] {
+            let part = json!({ "kind": "part", "title": title, "parent": parent });
+            system.change("add_item", part);
+        }
+        system.wait_until("all parts are there", |it| {
+            it.item("housing.lid.screw").is_some()
+        });
+        system.cx.run_until_parked();
+        assert!(system.cx.debug_bounds("box-housing.lid").is_some());
+        assert!(system.cx.debug_bounds("box-housing.lid.screw").is_none());
+
+        // An item that the diagram does not have opens the one that has it.
+        system.canvas.update(system.cx, |canvas, cx| {
+            canvas.reveal("housing.lid.screw".into(), cx)
+        });
+        system.cx.run_until_parked();
+        assert!(system.cx.debug_bounds("box-housing.lid.screw").is_some());
+        system.click("path-1");
+        let page = system
+            .canvas
+            .read_with(system.cx, |canvas, _| canvas.page.clone());
+        let housing = DiagramId::structure(Some("housing".into()));
+        assert_eq!(page, Page::Diagram(housing));
+
+        // A document shows the same diagram, and opens it.
+        let block = json!({
+            "stage": CONCEPT, "index": 0, "kind": "diagram", "text": "structure housing",
+        });
+        system.change("add_block", block);
+        system.wait_until("the block is there", |it| texts(it, CONCEPT).len() == 1);
+        system.show(Page::Document(CONCEPT));
+        system.click("diagram-block-0");
+        let shown = system
+            .canvas
+            .read_with(system.cx, |canvas, _| canvas.page.clone());
+        assert_eq!(shown, page);
+    }
+
+    #[gpui::test]
+    async fn test_a_button_adds_blocks_between_others(cx: &mut TestAppContext) {
+        let Some(mut system) = open_system(cx).await else {
+            return;
+        };
+        for (index, text) in ["One", "Two"].into_iter().enumerate() {
+            let arguments =
+                json!({ "stage": CONCEPT, "index": index, "kind": "paragraph", "text": text });
+            system.change("add_block", arguments);
+        }
+        system.wait_until("two blocks are there", |it| texts(it, CONCEPT).len() == 2);
+        system.press_add("add-0", Modifiers::default());
+        system.write("Between");
+        // The text before it is taken over first, which moves the last block.
+        system.press_add("add-1", Modifiers::default());
+        system.write("Last");
+        system.click("document-end");
+        system.write("End");
+        system.cx.dispatch_action(menu::Cancel);
+        system.wait_until("all blocks are in order", |it| {
+            texts(it, CONCEPT) == ["One", "Between", "Two", "Last", "End"]
+        });
+        system.press_add("add-0", Modifiers::alt());
+        system.write("First");
+        system.cx.dispatch_action(menu::Cancel);
+        system.wait_until("the option key adds above", |it| {
+            texts(it, CONCEPT).first().map(String::as_str) == Some("First")
         });
     }
 }

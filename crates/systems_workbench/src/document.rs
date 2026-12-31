@@ -10,6 +10,7 @@ use ui::{Tooltip, prelude::*};
 use zed_actions::editor::{MoveDown, MoveUp};
 
 use crate::{
+    diagram::DiagramId,
     system_view::{Block, BlockKind, Conflict, Item, ItemKind, LinkKind, Stage},
     systems_canvas::{NewBlock, SystemsCanvas, Target, heading_size, written},
 };
@@ -33,6 +34,7 @@ pub(crate) enum DocumentRow {
 enum Insert {
     New(NewBlock),
     Table,
+    Diagram(DiagramId),
     /// An item that the model has already.
     Show(SharedString),
 }
@@ -168,7 +170,37 @@ impl SystemsCanvas {
                     )
                     .child(div().debug_selector(|| "start-empty".into()).child(empty)),
             )
+            .child(
+                Label::new("The template follows NASA's Systems Engineering Handbook, shortened.")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
             .into_any_element()
+    }
+
+    /// Where a block goes once the text that is being typed has been taken over, which
+    /// can add or remove blocks before it.
+    fn index_after_commit(&self, stage: Stage, index: usize, cx: &App) -> usize {
+        let Some(editing) = &self.editing else {
+            return index;
+        };
+        let text = editing.editor.read(cx).text(cx);
+        let text = text.trim();
+        if self.typed_stage() != Some(stage) || self.command_for(&editing.target, text).is_none() {
+            return index;
+        }
+        match &editing.target {
+            Target::New {
+                index: at, block, ..
+            } if *at <= index => match block {
+                NewBlock::Text(kind, _) => index + count_blocks(*kind, text),
+                NewBlock::Item(_) => index + 1,
+            },
+            Target::Block { index: at, was, .. } if *at < index => {
+                (index + count_blocks(was.kind, text)).saturating_sub(1)
+            }
+            _ => index,
+        }
     }
 
     pub(crate) fn start_block(
@@ -198,13 +230,18 @@ impl SystemsCanvas {
             .debug_selector(|| "document-end".into())
             .w_full()
             .h(rems(10.))
-            .pl_8()
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.start_block(stage, count, TEXT, window, cx)
+                    // Blocks that were just added may not be in the view yet.
+                    let end = match this.editing.as_ref().map(|it| &it.target) {
+                        Some(Target::New { index, .. }) => count.max(*index),
+                        _ => count,
+                    };
+                    let index = this.index_after_commit(stage, end, cx);
+                    this.start_block(stage, index, TEXT, window, cx)
                 }),
             )
             .drag_over::<DraggedBlock>(|end, _, _, cx| {
@@ -215,10 +252,18 @@ impl SystemsCanvas {
                 this.drop_block(dragged, count, cx)
             }))
             .when(self.editing.is_none(), |end| {
+                let add = Icon::new(IconName::Plus)
+                    .size(IconSize::Small)
+                    .color(Color::Muted);
                 end.child(
-                    Label::new("Write, or type / to insert")
-                        .color(Color::Placeholder)
-                        .size(LabelSize::Small),
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_none().w_10().child(add))
+                        .child(
+                            Label::new("Write, or type / to insert")
+                                .color(Color::Placeholder)
+                                .size(LabelSize::Small),
+                        ),
                 )
             })
             .into_any_element()
@@ -246,7 +291,8 @@ impl SystemsCanvas {
         v_flex()
             .w_full()
             .py_1()
-            .pl_8()
+            // Below the text of the other blocks, which have buttons before it.
+            .pl_12()
             .children(label)
             .child(self.render_editor(cx))
             .children(self.render_inserts(stage, cx))
@@ -281,23 +327,55 @@ impl SystemsCanvas {
                 .child(block.text.clone())
                 .into_any_element(),
             (None, BlockKind::Table) => self.render_stage_table(stage, cx),
-            (None, BlockKind::Diagram) => Label::new("Diagrams are not built yet.")
-                .color(Color::Muted)
-                .into_any_element(),
+            (None, BlockKind::Diagram) => self.render_diagram_block(index, &block.text, cx),
             _ => self.render_text(&block.text, window, cx),
         };
+        let is_heading = block.kind == BlockKind::Heading;
         let can_type = !is_edited && !matches!(block.kind, BlockKind::Table | BlockKind::Diagram);
         let group = SharedString::from(format!("block-{index}"));
         let dragged = DraggedBlock {
             stage,
             index,
-            text: block.text.clone(),
+            text: match block.kind {
+                BlockKind::Diagram => DiagramId::read(&block.text).title().into(),
+                _ => block.text.clone(),
+            },
         };
+        let add = div()
+            .id(("add", index))
+            .debug_selector(move || format!("add-{index}"))
+            .flex_none()
+            .w_5()
+            .pt_1()
+            .rounded_sm()
+            .visible_on_hover(group.clone())
+            .cursor_pointer()
+            .hover(|it| it.bg(cx.theme().colors().element_hover))
+            .tooltip(Tooltip::text("Add a Block Below (Option-Click for Above)"))
+            // As with the text of a block, a click could miss after the rows moved.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    let place = if event.modifiers.alt {
+                        index
+                    } else {
+                        index + 1
+                    };
+                    let place = this.index_after_commit(stage, place, cx);
+                    this.start_block(stage, place, TEXT, window, cx)
+                }),
+            )
+            .child(
+                Icon::new(IconName::Plus)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            );
         let handle = div()
             .id(("handle", index))
             .debug_selector(move || format!("handle-{index}"))
             .flex_none()
-            .w_6()
+            .w_5()
             .pt_1()
             .visible_on_hover(group.clone())
             .cursor_grab()
@@ -336,7 +414,15 @@ impl SystemsCanvas {
                     this.open_menu(groups, event.position, window, cx);
                 }),
             )
-            .child(handle)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_start()
+                    // A heading has space above it.
+                    .when(is_heading, |it| it.pt_3())
+                    .child(add)
+                    .child(handle),
+            )
             .child(
                 div()
                     .id(("text", index))
@@ -613,12 +699,29 @@ impl SystemsCanvas {
             item_kinds(stage).map(|it| (it.title().into(), Insert::New(NewBlock::Item(it))));
         let mut inserts: Vec<(SharedString, Insert)> = items.collect();
         inserts.push(("Table of Requirements".into(), Insert::Table));
+        for id in [DiagramId::TRACE, DiagramId::structure(None)] {
+            let label = format!("{} Diagram", id.title());
+            inserts.push((label.into(), Insert::Diagram(id)));
+        }
         inserts.extend(
             TEXT_KINDS.map(|(label, kind, level)| {
                 (label.into(), Insert::New(NewBlock::Text(kind, level)))
             }),
         );
         inserts.retain(|(label, _)| label.to_lowercase().contains(&query));
+        if let Some(view) = self.view.as_ref().filter(|_| !query.is_empty()) {
+            let parts = view.items.iter().filter(|part| {
+                let mut others = view.items.iter();
+                others.any(|it| it.parent.as_ref() == Some(&part.key))
+            });
+            let insides = parts.map(|part| {
+                let id = DiagramId::structure(Some(part.key.clone()));
+                (id.title().into(), Insert::Diagram(id))
+            });
+            let is_wanted =
+                |(label, _): &(SharedString, Insert)| label.to_lowercase().contains(&query);
+            inserts.extend(insides.filter(is_wanted).take(MOST_ITEMS));
+        }
         let known = self.view.iter().flat_map(|it| &it.items);
         let known = known.filter(|it| it.kind != ItemKind::Check);
         let known = known.filter_map(|it| {
@@ -682,6 +785,10 @@ impl SystemsCanvas {
         match insert {
             Insert::New(block) => return self.start_block(stage, index, block, window, cx),
             Insert::Table => arguments["kind"] = json!(BlockKind::Table),
+            Insert::Diagram(id) => {
+                arguments["kind"] = json!(BlockKind::Diagram);
+                arguments["text"] = id.written().into();
+            }
             Insert::Show(key) => {
                 arguments["kind"] = json!(BlockKind::Item);
                 arguments["item"] = json!(key);
@@ -815,15 +922,20 @@ impl SystemsCanvas {
             self.commit(cx);
             return window.focus(&self.focus_handle, cx);
         }
+        let next = index + count_blocks(kind, &text);
+        self.start_block(stage, next, TEXT, window, cx);
+    }
+}
+
+/// How many blocks a typed text becomes.
+fn count_blocks(kind: BlockKind, text: &str) -> usize {
+    match kind {
         // An empty line in a text makes two blocks of it.
-        let blocks = match kind {
-            BlockKind::Paragraph => text
-                .split("\n\n")
-                .filter(|it| !it.trim().is_empty())
-                .count(),
-            _ => 1,
-        };
-        self.start_block(stage, index + blocks, TEXT, window, cx);
+        BlockKind::Paragraph => text
+            .split("\n\n")
+            .filter(|it| !it.trim().is_empty())
+            .count(),
+        _ => 1,
     }
 }
 

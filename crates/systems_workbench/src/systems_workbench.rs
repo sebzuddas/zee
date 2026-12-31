@@ -1,7 +1,8 @@
 //! The Systems Engineering workbench: one model of needs, requirements, parts, and
-//! checks, which a person edits in documents and in a table.
+//! checks, which a person edits in documents, in a table, and in diagrams.
 
 mod details;
+mod diagram;
 mod document;
 mod system_view;
 mod systems_canvas;
@@ -26,6 +27,8 @@ actions!(
         ImportMarkdown,
         /// Saves the requirements table as CSV.
         ExportTable,
+        /// Deletes the selected need, requirement, or part.
+        DeleteItem,
     ]
 );
 

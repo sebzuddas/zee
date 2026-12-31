@@ -151,6 +151,8 @@ A `.sysml` file with the system model opens in `zee-systems`, a program in `tool
 
 The standard library of SysML is under the EPL-2.0 and cannot be built into Zee, so do not add `sysmlv2-stdlib` or a crate that depends on it. The build script installs its files beside the program with their license. For `cargo test` in the folder, `ZEE_SYSML_LIBRARY` names a folder with them; `ZEE_SYSML_EXAMPLES` names a copy of the official SysML v2 release, to edit all of its examples as well.
 
-On the side of Zee, `systems_workbench` shows it all. `systems_canvas.rs` owns the one text that is being typed and turns it into a command. `document.rs` shows a document as blocks, `table.rs` the needs and requirements, and `details.rs` the panel. A view never keeps a change to itself: it sends a command and shows the model that comes back.
+On the side of Zee, `systems_workbench` shows it all. `systems_canvas.rs` owns the one text that is being typed and turns it into a command. `document.rs` shows a document as blocks, `table.rs` the needs and requirements, `diagram.rs` the diagrams, and `details.rs` the panel. A view never keeps a change to itself: it sends a command and shows the model that comes back.
+
+`diagram.rs` arranges a diagram anew each time from the model and from the places in `layout.toml`, which has only the boxes that a person moved. A new kind of diagram is a `DiagramKind` in both programs, with its own arrangement in `Arranged::new`. Zee arranges the boxes itself: `elkrs`, which the SysML engine uses, is a port of ELK, whose license is the EPL-2.0.
 
 Reading the library takes about 0.2 seconds, so a thread has it ready before the next edit. An edit of a small model then takes about 0.03 seconds, and of one with 1,000 requirements about 0.4 seconds.

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use simulator_kit::{Command, Problem, Result, read, write};
 
 use crate::{
-    draft::{Draft, PROPOSABLE, Proposal},
+    draft::{Draft, PROPOSABLE, Proposal, read_diagrams},
     files::{Disk, Files, fingerprint, read_file, remove, write_whole},
     model::{Engine, Kind, LinkKind, Model, Stage},
     page::{self, Block, BlockKind},
@@ -364,6 +364,7 @@ impl System {
             "documents": documents,
             "conflicts": self.conflicts(),
             "proposals": self.proposals()?,
+            "diagrams": read_diagrams(&self.now.files)?,
             "errors": self.now.model.errors,
         }))
     }
@@ -475,6 +476,14 @@ impl System {
             "unlink" => {
                 let ends = read(params)?;
                 self.change(|it| it.unlink(&ends))?;
+            }
+            "move_box" => {
+                let to = read(params)?;
+                self.change(|it| it.move_box(to))?;
+            }
+            "arrange" => {
+                let arrange = read(params)?;
+                self.change(|it| it.arrange(&arrange))?;
             }
             "delete_item" => {
                 let delete = read(params)?;

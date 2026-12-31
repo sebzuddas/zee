@@ -1758,6 +1758,14 @@
     },
   },
   {
+    "context": "SystemsView && not_editing && !Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "backspace": "systems_workbench::DeleteItem",
+      "delete": "systems_workbench::DeleteItem",
+    },
+  },
+  {
     "context": "MechanismView && not_editing && !Editor",
     "use_key_equivalents": true,
     "bindings": {

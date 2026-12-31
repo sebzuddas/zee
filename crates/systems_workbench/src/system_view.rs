@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ui::SharedString;
 
+use crate::diagram::SavedDiagram;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
@@ -99,6 +101,8 @@ pub struct Item {
     pub title: Option<SharedString>,
     pub statement: SharedString,
     pub method: Option<Method>,
+    /// The part that this part is inside of.
+    pub parent: Option<SharedString>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -204,6 +208,7 @@ pub struct SystemView {
     pub documents: Vec<Document>,
     pub conflicts: Vec<Conflict>,
     pub proposals: Vec<Proposal>,
+    pub diagrams: Vec<SavedDiagram>,
     pub errors: Vec<SharedString>,
 }
 

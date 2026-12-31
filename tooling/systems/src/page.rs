@@ -72,7 +72,10 @@ impl Block {
                 format!("{} {MARK}item {key} {MARK_END}", line.trim_end())
             }
             BlockKind::Table => format!("*Table of requirements* {MARK}table {MARK_END}"),
-            BlockKind::Diagram => format!("*Diagram* {MARK}diagram {MARK_END}"),
+            BlockKind::Diagram => {
+                let mark = format!("diagram {text}");
+                format!("*Diagram* {MARK}{} {MARK_END}", mark.trim_end())
+            }
             BlockKind::Paragraph | BlockKind::List | BlockKind::Code => text.clone(),
         }
     }
@@ -114,6 +117,8 @@ fn read_line(line: &str) -> Option<Block> {
                     ..Block::new(BlockKind::Item, None, text)
                 }
             }
+            // Its text says which kind of diagram it is, and of what.
+            Some(("diagram", shown)) => Block::new(BlockKind::Diagram, None, shown),
             None if mark == "table" => Block::new(BlockKind::Table, None, ""),
             None if mark == "diagram" => Block::new(BlockKind::Diagram, None, ""),
             _ => return None,
@@ -309,64 +314,115 @@ pub fn without_empty_section(text: &str) -> Result<String> {
     }
 }
 
-/// A first version of a document, with the items that its stage has already.
+/// The sections follow the NASA Systems Engineering Handbook, which is free to use, in
+/// shorter form: appendix S for the concept of operations, section 4.2 for the kinds of
+/// requirements, 4.3 for the architecture, and 4.4 for the design. Where the items of
+/// the model go is last, because new ones are added at the end.
 pub fn template(stage: Stage, model: &Model) -> String {
     let sections: &[(&str, &str)] = match stage {
         Stage::ConceptOfOperations => &[
             (
-                "Purpose",
-                "What is the system for, and which problem does it solve?",
-            ),
-            ("Users", "Who uses it, installs it, and looks after it?"),
-            (
-                "Where It Is Used",
-                "Where does it work, and under which conditions?",
+                "Introduction",
+                "Why is the system needed, what does it cover, and what is outside of it? Which assumptions and constraints are given?",
             ),
             (
-                "How It Is Used",
-                "What happens on a normal day, step by step? What can go wrong?",
+                "Documents",
+                "Which standards and documents apply, and which help to understand this one?",
             ),
-            ("Limits", "What must it fit, cost, weigh, or comply with?"),
-            ("Needs", ""),
+            (
+                "Envisioned System",
+                "What are its key elements, as functions and not as solutions? What does it connect to, and which modes and capabilities does it have?",
+            ),
+            (
+                "Physical Environment",
+                "Where does it have to work, be stored, and be moved, also when conditions are not normal?",
+            ),
+            (
+                "Support Environment",
+                "Who maintains, repairs, and updates it, and how?",
+            ),
+            (
+                "Operational Scenarios",
+                "What happens step by step in normal use? What happens when something fails or somebody makes a mistake?",
+            ),
+            (
+                "Impact Considerations",
+                "What does it change for the environment, for people, and for organizations?",
+            ),
+            (
+                "Risks and Potential Issues",
+                "What could go wrong in development, in use, and at the end of its life?",
+            ),
+            ("Needs, Goals, and Objectives", ""),
         ],
         Stage::SystemRequirements => &[
             (
                 "Scope",
-                "What do these requirements cover, and what do they not?",
+                "Which system do these requirements cover, and what is outside of it?",
             ),
-            ("Functions", "What shall the system do?"),
             (
-                "Performance",
-                "How well shall it do that? Give values, units, and tolerances.",
+                "Functional Requirements",
+                "What does the system have to do?",
             ),
-            ("Interfaces", "What does it connect to?"),
+            (
+                "Performance Requirements",
+                "How well does it have to do each function? Give a value, a unit, and a tolerance.",
+            ),
+            (
+                "Interface Requirements",
+                "What does it have to fit, connect to, or exchange with other systems and people?",
+            ),
+            (
+                "Crosscutting Requirements",
+                "What applies to all of it: environment, safety, human factors, reliability, and standards for design and construction?",
+            ),
             (
                 "Constraints",
-                "Which materials, methods, or rules are fixed?",
+                "Which limits are fixed and cannot be traded against others?",
             ),
             ("Requirements", ""),
         ],
         Stage::SystemArchitecture => &[
             (
                 "Overview",
-                "What are the main parts, and how do they work together?",
+                "How is the system divided, and why in this way?",
             ),
-            ("Interfaces", "What passes between the parts?"),
             (
-                "Decisions",
-                "Which other ways were considered, and why was this one chosen?",
+                "Functions and Behavior",
+                "Which functions follow from the requirements, in which order do they run, and which part has each?",
+            ),
+            (
+                "Interfaces",
+                "What passes between the parts, and to the outside?",
+            ),
+            (
+                "Alternatives and Decisions",
+                "Which other architectures were compared, by which criteria, and why was this one chosen?",
+            ),
+            (
+                "Derived Requirements",
+                "Which requirements follow from this architecture and were not asked for before?",
             ),
             ("Parts", ""),
         ],
         Stage::DetailedDesign => &[
             ("Overview", "Which designs does the system consist of?"),
             (
-                "Materials and Manufacture",
-                "What is each part made of, and how?",
+                "Specifications",
+                "What is needed to make each part: materials, dimensions, tolerances, and workmanship?",
+            ),
+            ("Interfaces", "How do the parts fit and connect in detail?"),
+            (
+                "Analyses",
+                "Which calculations and simulations show that the design meets its requirements?",
             ),
             (
-                "Calculations",
-                "Which calculations or simulations support the design?",
+                "Verification and Validation",
+                "How is each requirement checked, and how do its users confirm that it is what they need?",
+            ),
+            (
+                "Operation and Logistics",
+                "How is it handled, transported, stored, used, and maintained?",
             ),
             ("Parts", ""),
         ],
@@ -466,4 +522,10 @@ pub fn find_requirements(text: &str) -> Vec<Found> {
         }
     }
     found
+}
+
+/// The text of a document after a part that its diagrams are about got another name.
+pub fn with_diagrams_of(text: &str, old: &str, new: &str) -> String {
+    let of = |key: &str| format!("{MARK}diagram structure {key} {MARK_END}");
+    text.replace(&of(old), &of(new))
 }

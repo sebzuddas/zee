@@ -48,6 +48,52 @@ struct Layout {
     /// The highest number of each kind of name, so that none is used again.
     #[serde(default)]
     last_names: BTreeMap<String, u32>,
+    #[serde(default, rename = "diagram", skip_serializing_if = "Vec::is_empty")]
+    diagrams: Vec<Diagram>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagramKind {
+    /// Needs, requirements, and parts with their links.
+    Trace,
+    /// Parts inside parts, and what connects them.
+    Structure,
+}
+
+/// Where a person put the boxes of a diagram. The others are arranged by Zee.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Diagram {
+    pub kind: DiagramKind,
+    /// The part that is shown from inside. Without it, the whole system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
+    pub boxes: BTreeMap<String, [f64; 2]>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Arrange {
+    pub kind: DiagramKind,
+    pub of: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveBox {
+    pub kind: DiagramKind,
+    pub of: Option<String>,
+    pub key: String,
+    /// From the corner of the box or the diagram that it is in.
+    pub to: [f64; 2],
+}
+
+fn read_layout(files: &Files) -> Result<Layout> {
+    toml::from_str(files.text(LAYOUT)).map_err(|error| format!("{LAYOUT} cannot be read: {error}"))
+}
+
+pub fn read_diagrams(files: &Files) -> Result<Vec<Diagram>> {
+    Ok(read_layout(files)?.diagrams)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -203,8 +249,7 @@ impl<'a> Draft<'a> {
     }
 
     fn layout(&self) -> Result<Layout> {
-        toml::from_str(self.files.text(LAYOUT))
-            .map_err(|error| format!("{LAYOUT} cannot be read: {error}"))
+        read_layout(&self.files)
     }
 
     /// A short name that nothing has or had.
@@ -231,9 +276,68 @@ impl<'a> Draft<'a> {
         let stored = layout.last_names.get(&letter.to_string()).copied();
         let next = last.max(stored).unwrap_or(0) + 1;
         layout.last_names.insert(letter.into(), next);
-        let text = toml::to_string(&layout).map_err(|error| error.to_string())?;
-        self.files.set(LAYOUT, text);
+        self.set_layout(&layout)?;
         Ok(format!("{letter}-{next}"))
+    }
+
+    fn set_layout(&mut self, layout: &Layout) -> Result<()> {
+        let text = toml::to_string(layout).map_err(|error| error.to_string())?;
+        self.files.set(LAYOUT, text);
+        Ok(())
+    }
+
+    pub fn move_box(&mut self, MoveBox { kind, of, key, to }: MoveBox) -> Result<()> {
+        self.model.item(&key)?;
+        if !to.iter().all(|it| it.is_finite()) {
+            return Err("The box needs a place.".into());
+        }
+        let mut layout = self.layout()?;
+        let known = |key: &String| self.model.item(key).is_ok();
+        layout
+            .diagrams
+            .retain(|it| it.of.as_ref().is_none_or(known));
+        for diagram in &mut layout.diagrams {
+            diagram.boxes.retain(|key, _| known(key));
+        }
+        let mut diagrams = layout.diagrams.iter_mut();
+        let to = to.map(f64::round);
+        match diagrams.find(|it| it.kind == kind && it.of == of) {
+            Some(diagram) => {
+                diagram.boxes.insert(key, to);
+            }
+            None => layout.diagrams.push(Diagram {
+                kind,
+                of,
+                boxes: BTreeMap::from([(key, to)]),
+            }),
+        }
+        self.set_layout(&layout)
+    }
+
+    /// Forgets where a person put the boxes.
+    pub fn arrange(&mut self, Arrange { kind, of }: &Arrange) -> Result<()> {
+        let mut layout = self.layout()?;
+        let count = layout.diagrams.len();
+        layout
+            .diagrams
+            .retain(|it| it.kind != *kind || it.of != *of);
+        match layout.diagrams.len() == count {
+            true => Ok(()),
+            false => self.set_layout(&layout),
+        }
+    }
+
+    fn rename_in_diagrams(&mut self, renamed: impl Fn(&str) -> String) -> Result<()> {
+        let mut layout = self.layout()?;
+        if layout.diagrams.is_empty() {
+            return Ok(());
+        }
+        for diagram in &mut layout.diagrams {
+            diagram.of = diagram.of.as_deref().map(&renamed);
+            let boxes = std::mem::take(&mut diagram.boxes).into_iter();
+            diagram.boxes = boxes.map(|(key, place)| (renamed(&key), place)).collect();
+        }
+        self.set_layout(&layout)
     }
 
     fn free_name(&mut self, kind: Kind, wanted: Option<&str>) -> Result<String> {
@@ -420,8 +524,10 @@ impl<'a> Draft<'a> {
             let new = renamed(&key);
             if new != key {
                 self.change_pages(|text| page::with_key(text, &key, &new))?;
+                self.change_pages(|text| Ok(page::with_diagrams_of(text, &key, &new)))?;
             }
         }
+        self.rename_in_diagrams(renamed)?;
         Ok(new)
     }
 

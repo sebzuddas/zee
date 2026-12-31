@@ -330,6 +330,40 @@ fn test_an_empty_document_starts_with_what_is_known() {
 }
 
 #[test]
+fn test_diagrams_keep_what_a_person_moved() {
+    let mut session = Session::new("");
+    session.ask("add_item", json!({ "kind": "part", "title": "case" }));
+    let lid = json!({ "kind": "part", "title": "lid", "parent": "case" });
+    session.ask("add_item", lid);
+    let block = json!({
+        "stage": "system_architecture", "kind": "diagram", "text": "structure case",
+    });
+    session.ask("add_block", block);
+    let to = json!({ "kind": "structure", "of": "case", "key": "case.lid", "to": [40.2, 60] });
+    session.ask("move_box", to);
+    let diagrams = |session: &mut Session| session.ask("view", json!({}))["diagrams"].clone();
+    let moved = |of: &str, key: &str| {
+        let boxes = json!({ key: [40.0, 60.0] });
+        json!([{ "kind": "structure", "of": of, "boxes": boxes }])
+    };
+    assert_eq!(diagrams(&mut session), moved("case", "case.lid"));
+
+    // Another name of the part is another name in its diagrams.
+    session.ask("set_title", json!({ "key": "case", "title": "box" }));
+    assert_eq!(diagrams(&mut session), moved("box", "box.lid"));
+    let blocks = session.blocks("system_architecture");
+    let is_renamed = |it: &Value| it["text"] == "structure box";
+    assert!(blocks.iter().any(is_renamed), "{blocks:?}");
+    session.ask("arrange", json!({ "kind": "structure", "of": "box" }));
+    assert_eq!(diagrams(&mut session), json!([]));
+    session.ask("undo", json!({}));
+    assert_eq!(diagrams(&mut session), moved("box", "box.lid"));
+    let nowhere = json!({ "kind": "trace", "key": "R-9", "to": [0, 0] });
+    assert!(session.refused("move_box", nowhere).contains("R-9"));
+    session.assert_sound();
+}
+
+#[test]
 fn test_names_are_not_used_again() {
     let mut session = Session::new("");
     let add = json!({ "kind": "requirement", "statement": "It shall work." });
