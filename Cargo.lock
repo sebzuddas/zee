@@ -5794,6 +5794,7 @@ dependencies = [
  "gpui",
  "language",
  "log",
+ "menu",
  "net",
  "paths",
  "project",

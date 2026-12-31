@@ -12,6 +12,8 @@ mod timeline;
 mod tool_folder;
 mod tools;
 
+pub use timeline::TimelineButton;
+
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -542,7 +544,7 @@ fn path_in_project(path: &Path, project: &Project, cx: &App) -> Arc<str> {
 
 #[cfg(test)]
 mod tests {
-    use std::{rc::Rc, time::Duration};
+    use std::{cell::RefCell, rc::Rc, time::Duration};
 
     use acp_thread::{AgentConnection as _, SelectedPermissionOutcome, StubAgentConnection};
     use engineering_engine::{
@@ -1452,7 +1454,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_the_timeline_opens_from_every_tab(cx: &mut TestAppContext) {
+    async fn test_the_timeline_opens_along_the_bottom(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings = SettingsStore::test(cx);
             cx.set_global(settings);
@@ -1471,34 +1473,120 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
         cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(800.)));
         let workspace = windows.read_with(cx, |windows, _| windows.workspace().clone());
-        let new_tab = |kind: Option<WorkbenchKind>, cx: &mut gpui::VisualTestContext| {
+        let added = Rc::new(RefCell::new(Vec::new()));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let button = cx.new(|cx| TimelineButton::new(workspace, cx));
+            workspace.status_bar().update(cx, |status_bar, cx| {
+                status_bar.add_left_item(button, window, cx)
+            });
+            let added = added.clone();
+            workspace.register_action(move |_, items: &workspace::AddDesignItemsToAgent, _, _| {
+                added.borrow_mut().extend(items.0.clone())
+            });
+        });
+        let click = |element: &'static str, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds(element).expect(element);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        let bounds = |element: &'static str, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.debug_bounds(element)
+        };
+
+        for kind in [WorkbenchKind::MechanicalCad, WorkbenchKind::ElectricalCad] {
             workspace.update_in(cx, |workspace, window, cx| {
                 let pane = workspace.active_pane().clone();
                 workspace.open_workbench_tab(&pane, window, cx);
-                if let Some(kind) = kind {
-                    let pane = workspace.active_pane().clone();
-                    workspace.choose_workbench(&pane, kind, window, cx);
-                }
+                let pane = workspace.active_pane().clone();
+                workspace.choose_workbench(&pane, kind, window, cx);
+            });
+            assert!(bounds("agent-timeline", cx).is_none());
+            click("timeline-button", cx);
+            let timeline = bounds("agent-timeline", cx).unwrap();
+            assert_eq!(timeline.size.width, gpui::px(1000.));
+            assert!(timeline.top() > gpui::px(500.), "{timeline:?}");
+            click("timeline-button", cx);
+            assert!(bounds("agent-timeline", cx).is_none());
+        }
+        // The menu opens it, and does not close it.
+        for _ in 0..2 {
+            cx.dispatch_action(engineering_workbench::OpenAgentTimeline);
+            assert!(bounds("agent-timeline", cx).is_some());
+        }
+
+        let record = |request: u64, name: &str, cx: &mut gpui::VisualTestContext| {
+            let decision = activity::Decision {
+                name: name.into(),
+                text: format!("Use {name}"),
+                why: Some("It bends less".into()),
+                ..Default::default()
+            };
+            let request = engineering_engine::AgentRequest {
+                agent: "Codex".into(),
+                conversation: "one".into(),
+                number: request,
+            };
+            let place = Path::new(util::path!("/project/plate.sc")).into();
+            let event = activity::Event::Decision(decision);
+            cx.update(|_, cx| activity::record(&request, place, None, event, cx));
+            cx.run_until_parked();
+        };
+        record(1, "D-1", cx);
+
+        // The popup is right above what was clicked.
+        click("timeline-D-1", cx);
+        let element = bounds("timeline-D-1", cx).unwrap();
+        let popup = bounds("timeline-details", cx).unwrap();
+        assert!(popup.bottom() <= element.top() + gpui::px(1.));
+        assert!(element.top() - popup.bottom() < gpui::px(12.), "{popup:?}");
+        assert!((popup.left() - element.left()).abs() < gpui::px(12.));
+        click("add-element", cx);
+        assert!(bounds("timeline-details", cx).is_none());
+        let item = added.borrow_mut().pop().unwrap();
+        assert_eq!(item.name.as_ref(), "D-1: Use D-1");
+        assert!(item.details.contains("- Why: It bends less"));
+        click("add-timeline", cx);
+        let all = added.borrow_mut().pop().unwrap();
+        assert!(all.details.contains("Decision D-1: Use D-1"));
+
+        // What a message names is found again, also far from the newest end.
+        for request in 2..30 {
+            record(request, "D-2", cx);
+        }
+        let element = bounds("timeline-D-1", cx).unwrap();
+        assert!(element.right() < gpui::px(0.), "{element:?}");
+
+        // An open popup stays where it is while agents work, and then the strip goes on.
+        record(30, "D-3", cx);
+        click("timeline-D-3", cx);
+        let popup = bounds("timeline-details", cx).unwrap();
+        for request in 31..34 {
+            record(request, "D-4", cx);
+        }
+        assert_eq!(bounds("timeline-details", cx).unwrap(), popup);
+        let outside = gpui::point(gpui::px(500.), gpui::px(100.));
+        cx.simulate_click(outside, gpui::Modifiers::none());
+        assert!(bounds("timeline-details", cx).is_none());
+        record(34, "D-5", cx);
+        let element = bounds("timeline-D-5", cx).unwrap();
+        assert!(element.right() < gpui::px(1000.), "{element:?}");
+        assert!(element.right() > gpui::px(900.), "{element:?}");
+        let show = |item: &workspace::item::DesignItem, cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let reference = item.reference.clone();
+                let name = item.name.to_string();
+                workspace.show_design_item(item.abs_path.clone(), name, reference, window, cx)
             });
             cx.run_until_parked();
         };
-        let is_shown = |cx: &mut gpui::VisualTestContext| {
-            cx.run_until_parked();
-            cx.debug_bounds("only-decisions").is_some()
-        };
-        for kind in [Some(WorkbenchKind::MechanicalCad), None] {
-            new_tab(kind, cx);
-            assert!(!is_shown(cx));
-            cx.dispatch_action(engineering_workbench::OpenAgentTimeline);
-            assert!(is_shown(cx), "{kind:?}");
-
-            // It is still open, behind another workbench.
-            new_tab(Some(WorkbenchKind::ElectricalCad), cx);
-            assert!(!is_shown(cx), "{kind:?}");
-            cx.dispatch_action(engineering_workbench::OpenAgentTimeline);
-            assert!(is_shown(cx), "{kind:?}, from behind");
-            cx.dispatch_action(workspace::CloseActiveItem::default());
-        }
+        click("timeline-button", cx);
+        show(&item, cx);
+        let element = bounds("timeline-D-1", cx).unwrap();
+        assert!(element.left() >= gpui::px(0.), "{element:?}");
+        let popup = bounds("timeline-details", cx).expect("the popup of the element");
+        assert!((popup.left() - element.left()).abs() < gpui::px(12.));
     }
 
     const HEIGHT: &str = "/bodies/0/bbox/max/2";
@@ -1608,6 +1696,7 @@ mod tests {
             cx.run_until_parked();
         };
         click("only-decisions", cx);
+        click("timeline-D-1", cx);
         click("hold-D-1", cx);
         load_settings(&files, cx).await;
         cx.run_until_parked();

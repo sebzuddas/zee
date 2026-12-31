@@ -11,6 +11,20 @@ const OPEN_GROUPS_KEY: &str = "workbench_groups";
 
 struct DesignItemNotice;
 
+/// Starts the reference of a [`DesignItem`] that is in the agent timeline and not
+/// in a design.
+pub const TIMELINE_REFERENCE: &str = "timeline:";
+
+/// Adds things that a person points out to the message for the agent.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = workspace, no_json, no_register)]
+pub struct AddDesignItemsToAgent(pub Vec<crate::item::DesignItem>);
+
+/// Shows something in the agent timeline, by the rest of its reference.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = workspace, no_json, no_register)]
+pub struct ShowTimelineItem(pub String);
+
 impl Workspace {
     /// Shows a short message about something that was to be found in a design.
     pub fn show_design_notice(&mut self, message: String, cx: &mut Context<Self>) {
@@ -27,6 +41,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(position) = reference.strip_prefix(TIMELINE_REFERENCE) {
+            window.dispatch_action(Box::new(ShowTimelineItem(position.into())), cx);
+            return;
+        }
         let file = abs_path.file_name().unwrap_or_default().to_string_lossy();
         let gone = format!("{name} is no longer in {file}, or it has moved.");
         let path = self

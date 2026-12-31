@@ -119,7 +119,9 @@ use settings::{
     CenteredPaddingSettings, DefaultOpenBehavior, Settings, SettingsLocation, SettingsStore,
     update_settings_file,
 };
-pub use workbench_tab::WorkbenchKind;
+pub use workbench_tab::{
+    AddDesignItemsToAgent, ShowTimelineItem, TIMELINE_REFERENCE, WorkbenchKind,
+};
 
 use sqlez::{
     bindable::{Bind, Column, StaticColumnCount},

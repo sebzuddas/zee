@@ -98,8 +98,9 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList, SerializedPathList,
-    ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace, WorkspaceId,
+    AddDesignItemsToAgent, CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList,
+    SerializedPathList, ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace,
+    WorkspaceId,
     dock::{DockPosition, Panel, PanelEvent},
     item::{ItemEvent, ItemHandle},
     notifications::NotifyTaskExt as _,
@@ -771,6 +772,10 @@ pub fn init(cx: &mut App) {
                         insert_into_agent(workspace, selection, window, cx);
                     },
                 )
+                .register_action(|workspace, items: &AddDesignItemsToAgent, window, cx| {
+                    let selection = AgentContextSelection::Design(items.0.clone());
+                    insert_into_agent(workspace, selection, window, cx);
+                })
                 .register_action(|workspace, _: &menu::Cancel, _window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         let dismissed =

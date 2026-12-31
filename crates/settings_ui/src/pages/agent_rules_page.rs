@@ -82,7 +82,7 @@ pub(crate) fn render_agent_rules_page(
         ))
         .child(render_section(
             "Held Decisions",
-            "Agents have to keep to these. Hold decisions in View > Agent Timeline.",
+            "Agents have to keep to these. Click a decision in the Agent Timeline to hold it.",
             held.collect(),
         ))
         .child(render_section(
