@@ -1,5 +1,5 @@
 use crate::{NewFile, Pane, Toast, ToggleFileFinder, Workspace, notifications::NotificationId};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use collections::BTreeMap;
 use db::kvp::KeyValueStore;
 use gpui::{App, Entity, Focusable, Global, StatefulInteractiveElement, Task, WeakEntity};
@@ -85,6 +85,72 @@ impl Workspace {
             }
         });
         Self::tell_if_gone(found, gone, window, cx);
+    }
+
+    /// Goes to the tab of a file, or opens it in its workbench.
+    pub fn go_to_file(&mut self, abs_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let fs = self.project().read(cx).fs().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let name = abs_path.file_name().unwrap_or_default().to_string_lossy();
+            let Some(metadata) = fs.metadata(&abs_path).await? else {
+                let message = format!("{name} is no longer there.");
+                return this.update(cx, |this, cx| this.show_design_notice(message, cx));
+            };
+            // Finder unpacks an archive that is opened.
+            let extension = abs_path.extension();
+            if metadata.is_dir || extension.is_some_and(|it| it.eq_ignore_ascii_case("zip")) {
+                return cx.update(|_, cx| cx.reveal_path(&abs_path));
+            }
+            let mut files = Vec::new();
+            if extension.is_some_and(|it| it == "kicad_pro") {
+                // It has the settings of a schematic and a board, and nothing to see.
+                for extension in WorkbenchKind::ElectricalCad.extensions() {
+                    let file = abs_path.with_extension(extension);
+                    if fs.is_file(&file).await {
+                        files.push(file);
+                    }
+                }
+            }
+            if files.is_empty() {
+                files.push(abs_path.clone());
+            }
+            let shown = this.update_in(cx, |this, window, cx| this.show_one_of(files, window, cx));
+            if let Err(error) = shown?.await {
+                let message = format!("{name} could not be opened: {error:#}");
+                this.update(cx, |this, cx| this.show_design_notice(message, cx))?;
+            }
+            Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Prefers a file that has a tab, and then the first one.
+    fn show_one_of(
+        &mut self,
+        files: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let project = self.project().read(cx);
+        let paths = files.iter();
+        let paths = paths.filter_map(|file| project.project_path_for_absolute_path(file, cx));
+        let paths: Vec<_> = paths.collect();
+        let Some(first) = paths.first().cloned() else {
+            return Task::ready(Err(anyhow!("It is not in this project.")));
+        };
+        let tab = self.items(cx).find(|item| {
+            let path = item.project_path(cx);
+            path.is_some_and(|path| paths.contains(&path))
+        });
+        if let Some(tab) = tab.map(|tab| tab.boxed_clone()) {
+            self.reveal_item(tab.as_ref(), window, cx);
+            return Task::ready(Ok(()));
+        }
+        let kinds = WorkbenchKind::all_for_path(&first.path, cx).into_iter();
+        let mut kinds = kinds.filter(|kind| *kind != WorkbenchKind::Programming);
+        let kind = kinds.next().unwrap_or(WorkbenchKind::Programming);
+        let opened = self.open_path_in_workbench(kind, first, window, cx);
+        cx.spawn(async move |_, _| opened.await.map(drop))
     }
 
     fn tell_if_gone(

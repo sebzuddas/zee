@@ -48,6 +48,13 @@ pub(crate) enum Event {
         arguments: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         problem: Option<String>,
+        /// What the command wrote besides the design, such as an export.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<PathBuf>,
+    },
+    /// The agent made a new design.
+    Create {
+        files: Vec<PathBuf>,
     },
     Check {
         failing_steps: usize,
@@ -170,11 +177,13 @@ pub(crate) fn command_event(
     command: String,
     arguments: &serde_json::Value,
     problem: Option<String>,
+    files: Vec<PathBuf>,
 ) -> Event {
     Event::Command {
         command,
         arguments: crate::command_tools::shorten(&arguments.to_string(), LONGEST_ARGUMENTS),
         problem,
+        files,
     }
 }
 
@@ -239,7 +248,7 @@ mod tests {
         };
         let hole = serde_json::json!({ "diameter": 6 });
         let entries = [
-            entry(command_event("solid.hole".into(), &hole, None)),
+            entry(command_event("solid.hole".into(), &hole, None, Vec::new())),
             entry(Event::Save { problem: None }),
             entry(Event::Decision(Decision {
                 name: "D-1".into(),

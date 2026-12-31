@@ -414,7 +414,10 @@ impl McpServerTool for CreateDesign {
         };
         let session = open_in_background(&project, path, cx).await?;
         let request = conversation.request(cx)?;
-        record_on(&session, &request, Event::Save { problem: None }, cx);
+        let event = Event::Create {
+            files: created.clone(),
+        };
+        record_on(&session, &request, event, cx);
         let output = opened(&session, &project, cx).await;
         Ok(ToolResponse {
             content: vec![ToolResponseContent::Text {

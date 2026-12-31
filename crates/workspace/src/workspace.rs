@@ -21245,6 +21245,67 @@ mod tests {
         }
 
         #[gpui::test]
+        async fn test_going_to_a_file_uses_its_tab_or_its_workbench(cx: &mut TestAppContext) {
+            init_test(cx);
+            cx.update(|cx| {
+                register_project_item::<TestPngItemView>(cx);
+                let open: BuildWorkbenchItem = |_, _, path, cx| {
+                    let file = path.path.as_unix_str();
+                    let file = TestProjectItem::new_in_worktree(1, file, path.worktree_id, cx);
+                    Box::new(cx.new(|cx| TestItem::new(cx).with_project_items(&[file])))
+                };
+                let workbench = Workbench {
+                    open,
+                    new_document: None,
+                    combine: None,
+                };
+                register_workbench(WorkbenchKind::ElectricalCad, workbench, cx);
+            });
+            let fs = FakeFs::new(cx.executor());
+            let files = json!({
+                "one.png": "", "lamp.kicad_pro": "", "lamp.kicad_pcb": "", "lamp.kicad_sch": "",
+            });
+            fs.insert_tree("/root", files).await;
+            let project = Project::test(fs, ["/root".as_ref()], cx).await;
+            let worktree_id = project.update(cx, |project, cx| {
+                project.worktrees(cx).next().unwrap().read(cx).id()
+            });
+            let (workspace, cx) =
+                cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+            let board = workspace.update_in(cx, |workspace, window, cx| {
+                let path = (worktree_id, rel_path("lamp.kicad_pcb"));
+                workspace.open_path_in_workbench(WorkbenchKind::ElectricalCad, path, window, cx)
+            });
+            let board = board.await.unwrap();
+
+            let go_to = |file: &str, cx: &mut VisualTestContext| {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.go_to_file(Path::new("/root").join(file), window, cx)
+                });
+                cx.run_until_parked();
+                workspace.read_with(cx, |workspace, cx| {
+                    let item = workspace.active_item(cx).unwrap();
+                    let path = item.project_path(cx).unwrap().path;
+                    let kind = workspace.active_workbench(cx);
+                    (kind, path.as_unix_str().to_owned(), item.item_id())
+                })
+            };
+            let (kind, path, picture) = go_to("one.png", cx);
+            assert_eq!(
+                (kind, path.as_str()),
+                (WorkbenchKind::Programming, "one.png")
+            );
+            // The settings of a board lead to the board, whose tab is behind another.
+            let (kind, _, shown) = go_to("lamp.kicad_pro", cx);
+            assert_eq!(
+                (kind, shown),
+                (WorkbenchKind::ElectricalCad, board.item_id())
+            );
+            assert_eq!(go_to("one.png", cx).2, picture);
+            assert_eq!(go_to("gone.png", cx).2, picture);
+        }
+
+        #[gpui::test]
         async fn test_reveal_if_open(cx: &mut TestAppContext) {
             init_test(cx);
             cx.update(register_project_item::<TestPngItemView>);

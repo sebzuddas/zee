@@ -1,11 +1,11 @@
 use std::{
     collections::BTreeSet,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -14,7 +14,7 @@ use context_server::types::{ToolAnnotations, ToolResponseContent};
 use engineering_engine::{AgentRequest, Author, CommandDefinition, EngineSession};
 use engineering_workbench::{AgentRules, UndoLabel};
 use futures::future::{Either, select};
-use gpui::{App, AsyncApp, Entity, WeakEntity};
+use gpui::{App, AppContext as _, AsyncApp, Entity, WeakEntity};
 use project::Project;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,7 @@ use crate::{
 const FOUND_COMMANDS: usize = 10;
 const SHORT_DESCRIPTION: usize = 400;
 const LONGEST_REPLY: usize = 24_000;
+const LONGEST_PATH: usize = 1024;
 /// How often a long run looks whether it is still wanted.
 const STOP_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -561,6 +562,7 @@ pub(crate) async fn run_command(
     cx: &mut AsyncApp,
 ) -> CommandReply {
     let arguments = Value::Object(arguments);
+    let started = SystemTime::now();
     let runs_beside = session.read_with(cx, |session, _| session.runs_beside_changes(&command));
     let mut ran = session.update(cx, |session, cx| match runs_beside {
         true => session.query(&command, arguments.clone(), cx),
@@ -578,18 +580,68 @@ pub(crate) async fn run_command(
             Either::Right((_, running)) => ran = running,
         }
     };
+    let files = match (&ran, author) {
+        (Ok(reply), Author::Agent(_)) => {
+            let design = session.read_with(cx, |session, _| session.project().clone());
+            let (arguments, reply) = (arguments.clone(), reply.clone());
+            cx.background_spawn(async move { written_files(&arguments, &reply, &design, started) })
+                .await
+        }
+        _ => Vec::new(),
+    };
     let (reply, error) = match ran {
         Ok(reply) => (Some(limit_reply(reply)), None),
         Err(error) => (None, Some(format!("{error:#}"))),
     };
     if let Author::Agent(request) = author {
-        let event = command_event(command.clone(), &arguments, error.clone());
+        let event = command_event(command.clone(), &arguments, error.clone(), files);
         record_on(session, request, event, cx);
     }
     CommandReply {
         command,
         reply,
         error,
+    }
+}
+
+/// The files and folders that a command names and that changed while it ran. Engines
+/// do not say in one way what they write.
+fn written_files(
+    arguments: &Value,
+    reply: &Value,
+    design: &Path,
+    started: SystemTime,
+) -> Vec<PathBuf> {
+    let folder = design.parent().unwrap_or(design);
+    let mut files = BTreeSet::new();
+    let mut add = |text: &str| {
+        let path = folder.join(text);
+        let is_new = |metadata: std::fs::Metadata| {
+            let changed = metadata.modified();
+            changed.is_ok_and(|changed| changed >= started)
+        };
+        if text.len() < LONGEST_PATH
+            && !design.starts_with(&path)
+            && std::fs::metadata(&path).is_ok_and(is_new)
+        {
+            files.insert(path);
+        }
+    };
+    each_text(arguments, &mut add);
+    each_text(reply, &mut |text| {
+        if Path::new(text).is_absolute() {
+            add(text)
+        }
+    });
+    files.into_iter().collect()
+}
+
+fn each_text(value: &Value, handle: &mut impl FnMut(&str)) {
+    match value {
+        Value::String(text) => handle(text),
+        Value::Array(values) => values.iter().for_each(|value| each_text(value, handle)),
+        Value::Object(values) => values.values().for_each(|value| each_text(value, handle)),
+        _ => {}
     }
 }
 
@@ -936,6 +988,25 @@ mod tests {
         assert!(uses(json!({ "path": "/etc/hosts" })));
         assert!(uses(json!({ "path": "/none/../etc/hosts" })));
         assert!(uses(json!({ "path": "~/notes.txt" })));
+    }
+
+    #[test]
+    fn test_finds_what_a_command_wrote() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        std::fs::write(path("plate.sc"), "").unwrap();
+        std::fs::write(path("old.step"), "").unwrap();
+        // The clock of the file system can be behind by a little.
+        std::thread::sleep(Duration::from_millis(20));
+        let started = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(20));
+        for name in ["plate.sc", "plate.step", "plate.png", "unnamed.txt"] {
+            std::fs::write(path(name), "").unwrap();
+        }
+        let arguments = json!({ "path": "plate.step", "from": "old.step", "in": "", "at": 2 });
+        let reply = json!({ "wrote": [path("plate.png")], "note": "unnamed.txt" });
+        let files = written_files(&arguments, &reply, &path("plate.sc"), started);
+        assert_eq!(files, [path("plate.png"), path("plate.step")]);
     }
 
     #[test]

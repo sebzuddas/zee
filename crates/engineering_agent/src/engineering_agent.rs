@@ -12,8 +12,6 @@ mod timeline;
 mod tool_folder;
 mod tools;
 
-pub use timeline::TimelineButton;
-
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -1474,11 +1472,7 @@ mod tests {
         cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(800.)));
         let workspace = windows.read_with(cx, |windows, _| windows.workspace().clone());
         let added = Rc::new(RefCell::new(Vec::new()));
-        workspace.update_in(cx, |workspace, window, cx| {
-            let button = cx.new(|cx| TimelineButton::new(workspace, cx));
-            workspace.status_bar().update(cx, |status_bar, cx| {
-                status_bar.add_left_item(button, window, cx)
-            });
+        workspace.update_in(cx, |workspace, _, _| {
             let added = added.clone();
             workspace.register_action(move |_, items: &workspace::AddDesignItemsToAgent, _, _| {
                 added.borrow_mut().extend(items.0.clone())
@@ -1503,11 +1497,16 @@ mod tests {
                 workspace.choose_workbench(&pane, kind, window, cx);
             });
             assert!(bounds("agent-timeline", cx).is_none());
-            click("timeline-button", cx);
+            let strip = bounds("timeline-strip", cx).unwrap();
+            let middle = strip.center().x - gpui::px(500.);
+            assert!(middle.abs() < gpui::px(100.), "{strip:?}");
+            assert!(strip.size.width > gpui::px(400.), "{strip:?}");
+            click("widen-timeline", cx);
             let timeline = bounds("agent-timeline", cx).unwrap();
+            assert!(timeline.bottom() <= strip.top());
             assert_eq!(timeline.size.width, gpui::px(1000.));
             assert!(timeline.top() > gpui::px(500.), "{timeline:?}");
-            click("timeline-button", cx);
+            click("widen-timeline", cx);
             assert!(bounds("agent-timeline", cx).is_none());
         }
         // The menu opens it, and does not close it.
@@ -1581,7 +1580,53 @@ mod tests {
             });
             cx.run_until_parked();
         };
-        click("timeline-button", cx);
+        click("widen-timeline", cx);
+        assert!(bounds("agent-timeline", cx).is_none());
+
+        // The small timeline follows as well, and has the same popups.
+        let strip = bounds("timeline-strip", cx).unwrap();
+        let element = bounds("strip-D-5", cx).unwrap();
+        assert!(element.right() <= strip.right(), "{element:?}");
+        assert!(bounds("strip-D-1", cx).unwrap().right() < strip.left());
+        click("strip-D-5", cx);
+        let popup = bounds("timeline-details", cx).unwrap();
+        assert!(popup.bottom() <= element.top() + gpui::px(1.));
+        cx.simulate_click(outside, gpui::Modifiers::none());
+        let scroll = gpui::ScrollEvent {
+            position: strip.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(5000.), gpui::px(0.))),
+            ..Default::default()
+        };
+        cx.simulate_event(scroll);
+        assert!(bounds("strip-D-1", cx).unwrap().left() >= strip.left());
+
+        // A new file can be clicked. This one is gone again.
+        let created = activity::Event::Create {
+            files: vec![Path::new(util::path!("/project/new.sc")).into()],
+        };
+        let request = engineering_engine::AgentRequest {
+            agent: "Codex".into(),
+            conversation: "one".into(),
+            number: 35,
+        };
+        let place = Path::new(util::path!("/project/new.sc")).into();
+        cx.update(|_, cx| activity::record(&request, place, None, created, cx));
+        click("strip-new.sc", cx);
+        assert!(bounds("timeline-details", cx).is_none());
+        // So can what a command wrote, also in the popup.
+        let request = engineering_engine::AgentRequest {
+            number: 36,
+            ..request
+        };
+        let export = activity::command_event(
+            "export".into(),
+            &json!({}),
+            None,
+            vec![Path::new(util::path!("/project/new.step")).into()],
+        );
+        let place = Path::new(util::path!("/project/new.sc")).into();
+        cx.update(|_, cx| activity::record(&request, place, None, export, cx));
+        assert!(bounds("strip-new.step", cx).is_some());
         show(&item, cx);
         let element = bounds("timeline-D-1", cx).unwrap();
         assert!(element.left() >= gpui::px(0.), "{element:?}");
@@ -1828,6 +1873,8 @@ mod tests {
         });
         let folder = tempfile::tempdir().unwrap();
         let folder = folder.path().canonicalize().unwrap();
+        let record = tempfile::tempdir().unwrap();
+        cx.update(|cx| activity::init(record.path().into(), cx));
         let files = fs::RealFs::new(None, cx.executor());
         let project = Project::test_with_worktree_trust(files, [folder.as_path()], cx).await;
         let setup = Setup::for_project(project.clone(), &folder, cx).await;
@@ -1856,6 +1903,19 @@ mod tests {
         agent.call("create_design", mechanism).await;
         answer(&setup.thread, true, cx).await;
         assert_eq!(read(&agent.reply().await)["design"], "four-bar.mechanism");
+        cx.run_until_parked();
+        let entries = activity::read(record.path(), &[folder.as_path().into()]).unwrap();
+        let created = entries.into_iter().filter_map(|entry| match entry.event {
+            Event::Create { files } => Some(files),
+            _ => None,
+        });
+        assert_eq!(
+            created.flatten().collect::<Vec<_>>(),
+            [
+                folder.join("sims/filter.circuit"),
+                folder.join("four-bar.mechanism")
+            ]
+        );
 
         // 5 V at 1 kHz through 1 kΩ and 1 µF.
         let filter = json!({ "command": "add_parts", "arguments": { "parts": [

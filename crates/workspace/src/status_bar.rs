@@ -99,6 +99,8 @@ impl SidebarStatus {
 pub struct StatusBar {
     left_items: Vec<Box<dyn StatusItemViewHandle>>,
     right_items: Vec<Box<dyn StatusItemViewHandle>>,
+    /// Takes the room between the others.
+    center_item: Option<AnyView>,
     active_pane: Entity<Pane>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
     focus_handle: FocusHandle,
@@ -181,6 +183,13 @@ impl Render for StatusBar {
                     .border_color(cx.theme().colors().status_bar_background),
             })
             .child(self.render_left_tools(&sidebar, cx))
+            .children(self.center_item.clone().map(|item| {
+                h_flex()
+                    .flex_1()
+                    .min_w(rems(8.))
+                    .justify_center()
+                    .child(item)
+            }))
             .child(self.render_right_tools(&sidebar, cx))
     }
 }
@@ -332,6 +341,7 @@ impl StatusBar {
         let mut this = Self {
             left_items: Default::default(),
             right_items: Default::default(),
+            center_item: None,
             active_pane: active_pane.clone(),
             multi_workspace,
             focus_handle: cx.focus_handle(),
@@ -360,6 +370,11 @@ impl StatusBar {
         item.set_active_pane_item(active_pane_item.as_deref(), window, cx);
 
         self.left_items.push(Box::new(item));
+        cx.notify();
+    }
+
+    pub fn set_center_item(&mut self, item: impl Into<AnyView>, cx: &mut Context<Self>) {
+        self.center_item = Some(item.into());
         cx.notify();
     }
 

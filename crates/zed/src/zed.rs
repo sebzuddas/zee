@@ -613,7 +613,6 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             cx.new(|cx| which_key::PendingKeystrokesIndicator::new(window, cx));
         let image_info = cx.new(|_cx| ImageInfo::new(workspace));
         let design_panel_button = cx.new(engineering_workbench::PanelButton::new);
-        let timeline_button = cx.new(|cx| engineering_agent::TimelineButton::new(workspace, cx));
         let background_button =
             cx.new(|cx| engineering_workbench::BackgroundButton::new(workspace, cx));
 
@@ -634,8 +633,6 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let merge_conflict_indicator =
             cx.new(|cx| git_ui::MergeConflictIndicator::new(workspace, cx));
         workspace.status_bar().update(cx, |status_bar, cx| {
-            // First, so that it is next to the button of the agent panel.
-            status_bar.add_left_item(timeline_button, window, cx);
             status_bar.add_left_item(search_button, window, cx);
             status_bar.add_left_item(lsp_button, window, cx);
             status_bar.add_left_item(diagnostic_summary, window, cx);

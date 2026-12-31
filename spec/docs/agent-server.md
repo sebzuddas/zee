@@ -40,7 +40,7 @@ Agents read it with `read_notes` and write with `write_note`. Zee asks you befor
 
 ## Hold agents to a decision
 
-Open the timeline with the button beside that of the Agent panel, at the bottom left, or with **View > Agent Timeline**. Click a decision and choose **Hold**. **Release** takes it back; the **Held** button lists every held decision.
+Click a decision in the small timeline, in the middle of the status bar, and choose **Hold**. **Release** takes it back. The **Held** button of the wide timeline lists every held decision.
 
 - Every agent is told about held decisions, also in later conversations, and cannot change them in the notes.
 - If the agent gave the decision a measure, Zee reads that number before and after the commands of each call or job. If a change breaks the decision, Zee asks you. Refuse, and it undoes that change and tells the agent to stop.
@@ -51,7 +51,7 @@ Zee does not check changes that you make yourself, or that an agent makes to a f
 
 ## See what agents did
 
-Open the timeline, which runs along the bottom of the window. It takes the full width, like the terminal, unless **Bottom Dock Layout** in the settings says otherwise. It shows decisions, commands, checks, saves, undone steps, and the answers to Zee's questions for the open project, with the newest on the right. Click an element for its details. **Add to Agent**, there or at the top of the timeline, puts it in the message to the agent. The steps are what Zee recorded, and the decisions are what the agent said. The record is `agent_activity.jsonl` in the data folder. At 10 MB it is set aside, and only one older record is kept.
+A small timeline is always in the middle of the status bar, with the newest on the right. Scroll it sideways to go back; it has about the last 200 elements. The marker at its right, or **View > Agent Timeline**, opens the wide one above the status bar. It takes the full width, like the terminal, unless **Bottom Dock Layout** in the settings says otherwise. It shows decisions, commands, checks, saves, undone steps, and the answers to Zee's questions for the open project, with the newest on the right. Click an element for its details, or a file name to go to that file: designs that agents create, and what their commands export. Zee does not know about files that an agent writes with its own tools. **Add to Agent**, there or at the top of the timeline, puts it in the message to the agent. The steps are what Zee recorded, and the decisions are what the agent said. The record is `agent_activity.jsonl` in the data folder. At 10 MB it is set aside, and only one older record is kept.
 
 ## Add a tool to a project
 

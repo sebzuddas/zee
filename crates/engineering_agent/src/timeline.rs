@@ -11,8 +11,8 @@ use engineering_engine::AgentRequest;
 use engineering_workbench::{AgentRules, OpenAgentTimeline, hold_decision, release_decision};
 use fs::Fs;
 use gpui::{
-    Anchor, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle, Subscription,
-    Task, WeakEntity,
+    Anchor, DismissEvent, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    MouseButton, ScrollHandle, Stateful, Subscription, Task, WeakEntity,
 };
 use project::{DisableAiSettings, Project};
 use serde::{Deserialize, Serialize};
@@ -21,10 +21,9 @@ use time::{OffsetDateTime, UtcOffset};
 use ui::{ButtonLike, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
-    AddDesignItemsToAgent, HideStatusItem, ShowTimelineItem, StatusItemView, TIMELINE_REFERENCE,
-    Workspace,
+    AddDesignItemsToAgent, ShowTimelineItem, TIMELINE_REFERENCE, Workspace,
     dock::{Dock, DockPosition, Panel, PanelEvent},
-    item::{DesignItem, ItemHandle},
+    item::DesignItem,
 };
 
 use crate::{
@@ -39,6 +38,8 @@ const LONGEST_LINE: usize = 300;
 const LONGEST_NAME: usize = 40;
 /// How much of the timeline goes to an agent at once.
 const LONGEST_TEXT: usize = 8000;
+/// The status bar is drawn often, so it has only the newest rows.
+const ROWS_IN_STRIP: usize = 200;
 
 pub(crate) fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
@@ -48,7 +49,10 @@ pub(crate) fn init(cx: &mut App) {
         let project = workspace.project().clone();
         let handle = workspace.weak_handle();
         let timeline = cx.new(|cx| Timeline::new(project, handle, cx));
-        workspace.add_panel(timeline, window, cx);
+        workspace.add_panel(timeline.clone(), window, cx);
+        let strip = cx.new(|cx| TimelineStrip::new(timeline, workspace, cx));
+        let status_bar = workspace.status_bar().clone();
+        status_bar.update(cx, |status_bar, cx| status_bar.set_center_item(strip, cx));
         workspace.register_action(|workspace, _: &OpenAgentTimeline, window, cx| {
             workspace.focus_panel::<Timeline>(window, cx);
         });
@@ -99,6 +103,8 @@ struct Element {
     agent: SharedString,
     abs_path: PathBuf,
     place: SharedString,
+    /// The new files that this made.
+    files: Vec<PathBuf>,
     /// What each command was, or what a decision says besides its text.
     details: Vec<(SharedString, SharedString)>,
     decision: Option<Decision>,
@@ -109,6 +115,12 @@ struct Element {
 impl Element {
     fn is_commands(&self) -> bool {
         self.icon == IconName::PlayFilled && !self.is_problem
+    }
+
+    /// The file that this is about, unless it is about a folder.
+    fn file(&self) -> Option<&PathBuf> {
+        let path = &self.abs_path;
+        path.extension().is_some().then_some(path)
     }
 
     fn text_for_agent(&self) -> String {
@@ -174,6 +186,7 @@ fn rows(entries: &[Entry], places: &[Arc<Path>], only_decisions: bool) -> Vec<Ro
                         && last.abs_path == step.abs_path =>
                 {
                     last.details.extend(step.details);
+                    last.files.extend(step.files);
                     last.heading = format!("{} commands", last.details.len()).into();
                     last.place = step.place;
                     let mut names = last.text.split(", ");
@@ -206,6 +219,11 @@ fn element(
     let mut is_problem = false;
     let mut details = Vec::new();
     let mut decided = None;
+    let mut made = Vec::new();
+    let short = |file: &Path| {
+        let mut names = places.iter().filter_map(|it| file.strip_prefix(it).ok());
+        names.next().unwrap_or(file).to_string_lossy().into_owned()
+    };
     let (icon, heading, text) = match &entry.event {
         Event::Decision(decision) => {
             decided = Some(decision.clone());
@@ -217,8 +235,10 @@ fn element(
             command,
             arguments,
             problem,
+            files,
         } => {
             is_problem = problem.is_some();
+            made = files.clone();
             let arguments = if arguments == "{}" { "" } else { arguments };
             let line = format!("{command} {arguments}");
             details.push(("".into(), shorten(line.trim_end(), LONGEST_LINE).into()));
@@ -230,6 +250,11 @@ fn element(
                 None => "1 command",
             };
             (IconName::PlayFilled, heading.into(), command.clone())
+        }
+        Event::Create { files } => {
+            made = files.clone();
+            let names: Vec<_> = files.iter().map(|file| short(file)).collect();
+            (IconName::File, "Created".into(), names.join(", "))
         }
         Event::Check {
             failing_steps,
@@ -274,10 +299,7 @@ fn element(
             (IconName::Pin, format!("{what} {name}"), text.clone())
         }
     };
-    let mut names = places
-        .iter()
-        .filter_map(|place| entry.place.strip_prefix(place).ok());
-    let place = names.next().unwrap_or(&entry.place).to_string_lossy();
+    let place = short(&entry.place);
     let version = entry.version.filter(|_| !place.is_empty());
     let version = version.map_or(String::new(), |version| format!(", version {version}"));
     Element {
@@ -294,6 +316,7 @@ fn element(
         agent: entry.agent.clone().into(),
         abs_path: entry.place.clone(),
         place: format!("{place}{version}").into(),
+        files: made,
         details,
         is_replaced: decided
             .as_ref()
@@ -329,12 +352,45 @@ fn decision_details(
         .collect()
 }
 
+/// Keeps to the newest element, at the right, unless the person has scrolled away
+/// from it.
+struct NewestEnd {
+    handle: ScrollHandle,
+    /// Where it stopped doing that for a popup, which would move away from under
+    /// the pointer.
+    held_back_at: Option<Pixels>,
+}
+
+impl NewestEnd {
+    fn new() -> Self {
+        Self {
+            handle: ScrollHandle::new(),
+            held_back_at: None,
+        }
+    }
+
+    /// Call this before there are more rows. An element without a width follows them.
+    fn follow(&mut self, rows: usize, has_popup: bool) {
+        let offset = self.handle.offset().x;
+        // Scrolling to an element leaves out the padding after it.
+        let is_at_end = self.held_back_at.take() == Some(offset)
+            || offset - px(40.) <= -self.handle.max_offset().x;
+        if is_at_end && has_popup {
+            self.held_back_at = Some(offset);
+        } else if is_at_end {
+            self.handle.scroll_to_item(rows);
+        }
+    }
+}
+
 pub(crate) struct Timeline {
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     entries: Vec<Entry>,
     rows: Vec<Row>,
-    scroll: ScrollHandle,
+    scroll: NewestEnd,
+    rows_in_strip: Vec<Row>,
+    strip_scroll: NewestEnd,
     only_decisions: bool,
     is_started: bool,
     is_reading: bool,
@@ -345,8 +401,6 @@ pub(crate) struct Timeline {
     popup: PopoverMenuHandle<Details>,
     /// The popup that is open, if any.
     details: Option<WeakEntity<Details>>,
-    /// Where the strip stopped keeping to the newest element for a popup.
-    held_back_at: Option<Pixels>,
     focus_handle: FocusHandle,
     _read: Task<()>,
     _changes: Vec<Subscription>,
@@ -358,12 +412,24 @@ impl Timeline {
         workspace: WeakEntity<Workspace>,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self {
+        let folders = cx.subscribe(&project, |this, _, event, cx| {
+            use project::Event::{WorktreeAdded, WorktreeRemoved};
+            if this.is_started && matches!(event, WorktreeAdded(_) | WorktreeRemoved(_)) {
+                this.read(cx);
+            }
+        });
+        let settings = cx.observe_global::<SettingsStore>(|this, cx| {
+            this.start(cx);
+            cx.notify();
+        });
+        let mut this = Self {
             project,
             workspace,
             entries: Vec::new(),
             rows: Vec::new(),
-            scroll: ScrollHandle::new(),
+            scroll: NewestEnd::new(),
+            rows_in_strip: Vec::new(),
+            strip_scroll: NewestEnd::new(),
             only_decisions: false,
             is_started: false,
             is_reading: false,
@@ -372,22 +438,22 @@ impl Timeline {
             shown: None,
             popup: PopoverMenuHandle::default(),
             details: None,
-            held_back_at: None,
             focus_handle: cx.focus_handle(),
             _read: Task::ready(()),
-            _changes: vec![cx.observe_global::<SettingsStore>(|_, cx| cx.notify())],
-        }
+            _changes: vec![folders, settings],
+        };
+        this.start(cx);
+        this
     }
 
-    /// Reads the record, which waits until a person wants to see it.
     fn start(&mut self, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.is_started, true) {
+        if self.is_started || DisableAiSettings::get_global(cx).disable_ai {
             return;
         }
-        let Some((folder, new_entries)) = activity::source(cx) else {
+        let Some((_, new_entries)) = activity::source(cx) else {
             return;
         };
-        self.is_reading = true;
+        self.is_started = true;
         let changes = cx.subscribe(&new_entries, |this, _, entry: &Entry, cx| {
             let places = Self::places(&this.project, cx);
             let mut places = places.iter();
@@ -397,6 +463,14 @@ impl Timeline {
             }
         });
         self._changes.push(changes);
+        self.read(cx);
+    }
+
+    fn read(&mut self, cx: &mut Context<Self>) {
+        let Some((folder, _)) = activity::source(cx) else {
+            return;
+        };
+        self.is_reading = true;
         let places = Self::places(&self.project, cx);
         let read = cx.background_spawn(async move { activity::read(&folder, &places) });
         self._read = cx.spawn(async move |this, cx| {
@@ -427,23 +501,17 @@ impl Timeline {
         worktrees.map(|it| it.read(cx).abs_path()).collect()
     }
 
-    /// Keeps to the newest element unless the person has scrolled away from it, or
-    /// has a popup open, which would move away from under the pointer.
     fn arrange(&mut self, cx: &mut Context<Self>) {
         let places = Self::places(&self.project, cx);
-        // Scrolling to an element leaves out the padding after it.
-        let offset = self.scroll.offset().x;
-        let is_at_end = self.held_back_at.take() == Some(offset)
-            || offset - px(40.) <= -self.scroll.max_offset().x;
         let details = self.details.as_ref();
         let has_popup = details.is_some_and(|details| details.upgrade().is_some());
         self.rows = rows(&self.entries, &places, self.only_decisions);
-        if is_at_end && has_popup {
-            self.held_back_at = Some(offset);
-        } else if is_at_end {
-            // The space after the newest element.
-            self.scroll.scroll_to_item(self.rows.len());
-        }
+        self.scroll.follow(self.rows.len(), has_popup);
+        self.rows_in_strip = rows(&self.entries, &places, false);
+        let older = self.rows_in_strip.len().saturating_sub(ROWS_IN_STRIP);
+        self.rows_in_strip.drain(..older);
+        self.strip_scroll
+            .follow(self.rows_in_strip.len(), has_popup);
         cx.notify();
     }
 
@@ -487,7 +555,7 @@ impl Timeline {
             return;
         };
         self.shown = Some(index);
-        self.scroll.scroll_to_item(index);
+        self.scroll.handle.scroll_to_item(index);
         // The popup opens at its element, which is drawn first.
         let popup = self.popup.clone();
         window.defer(cx, move |window, cx| popup.show(window, cx));
@@ -570,6 +638,20 @@ impl Timeline {
         activity::record(&person, place, None, event, cx);
     }
 
+    fn render_place(&self, id: impl Into<ElementId>, element: &Element) -> AnyElement {
+        let place = element.place.clone();
+        match element.file() {
+            Some(file) => {
+                file_link(id, place, file.clone(), self.workspace.clone()).into_any_element()
+            }
+            None => Label::new(place)
+                .size(LabelSize::XSmall)
+                .color(Color::Muted)
+                .truncate()
+                .into_any_element(),
+        }
+    }
+
     fn render_element(
         &self,
         index: usize,
@@ -577,11 +659,7 @@ impl Timeline {
         held: &[HeldDecision],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let color = match (element.is_problem, &element.decision) {
-            (true, _) => Color::Error,
-            (false, Some(_)) => Color::Accent,
-            (false, None) => Color::Muted,
-        };
+        let color = color(element);
         let is_held = element
             .decision
             .as_ref()
@@ -622,12 +700,19 @@ impl Timeline {
                     .when(element.is_replaced, |this| this.line_through())
                     .child(element.text.clone()),
             )
-            .child(
-                Label::new(element.place.clone())
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted)
-                    .truncate(),
-            );
+            .child(match element.files.as_slice() {
+                [file, others @ ..] if element.is_commands() => {
+                    let others = match others.len() {
+                        0 => String::new(),
+                        others => format!(" and {others} more"),
+                    };
+                    let text = format!("New: {}{others}", file_name(file));
+                    let id = ("element-file", index);
+                    file_link(id, text.into(), file.clone(), self.workspace.clone())
+                        .into_any_element()
+                }
+                _ => self.render_place(("element-file", index), element),
+            });
         let label = format!("{}: {}", element.heading, element.text);
         let (timeline, shown) = (cx.entity(), element.clone());
         div()
@@ -654,6 +739,53 @@ impl Timeline {
                     ),
             )
             .into_any_element()
+    }
+}
+
+fn file_name(file: &Path) -> String {
+    let name = file.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// Goes to the file at a click, and to nothing else around it.
+fn file_link(
+    id: impl Into<ElementId>,
+    text: SharedString,
+    file: PathBuf,
+    workspace: WeakEntity<Workspace>,
+) -> Stateful<Div> {
+    let selector = format!("file-{}", file_name(&file));
+    div()
+        .id(id)
+        .debug_selector(move || selector)
+        .max_w_full()
+        .cursor_pointer()
+        .hover(|this| this.underline())
+        .tooltip(Tooltip::text("Go to File"))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            go_to_file(&workspace, file.clone(), window, cx);
+        })
+        .child(
+            Label::new(text)
+                .size(LabelSize::XSmall)
+                .color(Color::Muted)
+                .truncate(),
+        )
+}
+
+fn go_to_file(workspace: &WeakEntity<Workspace>, file: PathBuf, window: &mut Window, cx: &mut App) {
+    workspace
+        .update(cx, |workspace, cx| workspace.go_to_file(file, window, cx))
+        .log_err();
+}
+
+fn color(element: &Element) -> Color {
+    match (element.is_problem, &element.decision) {
+        (true, _) => Color::Error,
+        (false, Some(_)) if !element.is_replaced => Color::Accent,
+        _ => Color::Muted,
     }
 }
 
@@ -752,8 +884,18 @@ impl Render for Details {
         let (agent, time) = (&element.agent, clock(element.position.time));
         let when = match element.place.is_empty() {
             true => format!("{agent}, {time}"),
-            false => format!("{agent}, {time}, {}", element.place),
+            false => format!("{agent}, {time},"),
         };
+        let timeline = self.timeline.read(cx);
+        let place = timeline.render_place("file", &element);
+        let folder = element.abs_path.parent();
+        let files = element.files.iter().enumerate().map(|(index, file)| {
+            let name = folder.and_then(|folder| file.strip_prefix(folder).ok());
+            let name = name.unwrap_or(file).to_string_lossy().into_owned();
+            let workspace = timeline.workspace.clone();
+            file_link(("made", index), name.into(), file.clone(), workspace)
+        });
+        let files: Vec<_> = files.collect();
         let details = element.details.iter().map(|(label, value)| {
             h_flex()
                 .items_start()
@@ -791,8 +933,29 @@ impl Render for Details {
                             }),
                     )
                     .child(Label::new(element.text.clone()))
-                    .child(Label::new(when).size(LabelSize::XSmall).color(Color::Muted)),
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(Label::new(when).size(LabelSize::XSmall).color(Color::Muted))
+                            .child(div().min_w_0().child(place)),
+                    ),
             )
+            .when(!files.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .flex_none()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            div().w_24().flex_none().child(
+                                Label::new("New files")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                        )
+                        .child(v_flex().min_w_0().flex_1().children(files)),
+                )
+            })
             .when(!details.is_empty(), |this| {
                 this.child(
                     v_flex()
@@ -940,8 +1103,7 @@ impl Panel for Timeline {
         Some(px(130.))
     }
 
-    /// The docks put the buttons of this dock on the right. [`TimelineButton`] is
-    /// on the left, beside the agent panel.
+    /// [`TimelineStrip`] opens it instead of a button.
     fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
         None
     }
@@ -952,12 +1114,6 @@ impl Panel for Timeline {
 
     fn toggle_action(&self) -> Box<dyn gpui::Action> {
         Box::new(OpenAgentTimeline)
-    }
-
-    fn set_active(&mut self, is_active: bool, _: &mut Window, cx: &mut Context<Self>) {
-        if is_active {
-            self.start(cx);
-        }
     }
 
     fn activation_priority(&self) -> u32 {
@@ -1092,7 +1248,7 @@ impl Render for Timeline {
                         .gap_2()
                         .items_start()
                         .overflow_x_scroll()
-                        .track_scroll(&self.scroll)
+                        .track_scroll(&self.scroll.handle)
                         .children(rows)
                         .child(div().flex_none().w_px()),
                 ),
@@ -1100,68 +1256,179 @@ impl Render for Timeline {
     }
 }
 
-/// Opens and closes the timeline, from the status bar.
-pub struct TimelineButton {
+/// A small timeline that is always in the middle of the status bar, and opens the
+/// wide one.
+struct TimelineStrip {
+    timeline: Entity<Timeline>,
     workspace: WeakEntity<Workspace>,
     dock: Entity<Dock>,
     _changes: [Subscription; 2],
 }
 
-impl TimelineButton {
-    pub fn new(workspace: &Workspace, cx: &mut Context<Self>) -> Self {
+impl TimelineStrip {
+    fn new(timeline: Entity<Timeline>, workspace: &Workspace, cx: &mut Context<Self>) -> Self {
         let dock = workspace.bottom_dock().clone();
         Self {
             workspace: workspace.weak_handle(),
             _changes: [
                 cx.observe(&dock, |_, _, cx| cx.notify()),
-                cx.observe_global::<SettingsStore>(|_, cx| cx.notify()),
+                cx.observe(&timeline, |_, _, cx| cx.notify()),
             ],
+            timeline,
             dock,
         }
     }
+
+    fn render_element(
+        &self,
+        index: usize,
+        element: &Arc<Element>,
+        held: &[HeldDecision],
+    ) -> AnyElement {
+        let made = element.files.first().cloned();
+        let decision = element.decision.as_ref();
+        let name = match (decision, &made) {
+            (Some(decision), _) => Some(decision.name.clone()),
+            (None, Some(file)) => Some(file_name(file)),
+            (None, None) => None,
+        };
+        let selector = format!("strip-{}", name.clone().unwrap_or(index.to_string()));
+        let color = color(element);
+        let is_held = decision.is_some_and(|it| is_held(it, held));
+        let label = shorten(
+            &format!("{}: {}", element.heading, element.text),
+            LONGEST_LINE,
+        );
+        let icon = match made {
+            Some(_) => IconName::File,
+            None => element.icon,
+        };
+        let chip = ButtonLike::new(("strip-element", index))
+            .size(ButtonSize::None)
+            .aria_label(label.clone())
+            .tooltip(Tooltip::text(label))
+            .child(
+                h_flex()
+                    .px_0p5()
+                    .gap_0p5()
+                    .child(Icon::new(icon).size(IconSize::XSmall).color(color))
+                    .children(
+                        name.map(|name| Label::new(name).size(LabelSize::XSmall).color(color)),
+                    )
+                    .when(is_held, |this| {
+                        this.child(Icon::new(IconName::Pin).size(IconSize::XSmall))
+                    }),
+            );
+        let chip = match made {
+            Some(file) => {
+                let workspace = self.workspace.clone();
+                chip.on_click(move |_, window, cx| go_to_file(&workspace, file.clone(), window, cx))
+                    .into_any_element()
+            }
+            None => {
+                let (timeline, element) = (self.timeline.clone(), element.clone());
+                PopoverMenu::new(("strip-popup", index))
+                    .menu(move |_, cx| {
+                        let (timeline, element) = (timeline.clone(), element.clone());
+                        Some(cx.new(|cx| Details::new(timeline, element, cx)))
+                    })
+                    .anchor(Anchor::BottomLeft)
+                    .attach(Anchor::TopLeft)
+                    .trigger(chip)
+                    .into_any_element()
+            }
+        };
+        div()
+            .flex_none()
+            .debug_selector(move || selector)
+            .child(chip)
+            .into_any_element()
+    }
+
+    fn render_widen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = self.dock.read(cx).visible_panel();
+        let is_open = panel.is_some_and(|it| it.panel_key() == Timeline::panel_key());
+        let (icon, label) = match is_open {
+            true => (IconName::ChevronDown, "Close Agent Timeline"),
+            false => (IconName::ChevronUp, "Widen Agent Timeline"),
+        };
+        div()
+            .flex_none()
+            .debug_selector(|| "widen-timeline".into())
+            .child(
+                IconButton::new(("widen-timeline", is_open as u64), icon)
+                    .icon_size(IconSize::Small)
+                    .toggle_state(is_open)
+                    .aria_label(label)
+                    .tooltip(move |_, cx| match is_open {
+                        true => Tooltip::simple(label, cx),
+                        false => Tooltip::for_action(label, &OpenAgentTimeline, cx),
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.workspace
+                            .update(cx, |workspace, cx| match is_open {
+                                true => workspace.close_panel::<Timeline>(window, cx),
+                                false => {
+                                    workspace.focus_panel::<Timeline>(window, cx);
+                                }
+                            })
+                            .log_err();
+                    })),
+            )
+    }
 }
 
-impl Render for TimelineButton {
+impl Render for TimelineStrip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if DisableAiSettings::get_global(cx).disable_ai {
             return div().hidden();
         }
-        let panel = self.dock.read(cx).visible_panel();
-        let is_open = panel.is_some_and(|it| it.panel_key() == Timeline::panel_key());
-        div().debug_selector(|| "timeline-button".into()).child(
-            IconButton::new(("timeline-button", is_open as u64), IconName::HistoryRerun)
-                .icon_size(IconSize::Small)
-                .toggle_state(is_open)
-                .aria_label("Agent Timeline")
-                .tooltip(move |_, cx| match is_open {
-                    true => Tooltip::simple("Close Agent Timeline", cx),
-                    false => Tooltip::for_action("Agent Timeline", &OpenAgentTimeline, cx),
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.workspace
-                        .update(cx, |workspace, cx| match is_open {
-                            true => workspace.close_panel::<Timeline>(window, cx),
-                            false => {
-                                workspace.focus_panel::<Timeline>(window, cx);
-                            }
-                        })
-                        .log_err();
-                })),
-        )
-    }
-}
-
-impl StatusItemView for TimelineButton {
-    fn set_active_pane_item(
-        &mut self,
-        _: Option<&dyn ItemHandle>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) {
-    }
-
-    fn hide_setting(&self, _: &App) -> Option<HideStatusItem> {
-        None
+        let timeline = self.timeline.read(cx);
+        let held = timeline.held(cx);
+        let rows = timeline.rows_in_strip.iter().enumerate();
+        let rows = rows.map(|(index, row)| match row {
+            Row::Request { time, agent } => div()
+                .id(("strip-request", index))
+                .flex_none()
+                .px_1()
+                .tooltip(Tooltip::text(format!("{agent}, {}", clock(*time))))
+                .child(div().w_px().h_3().bg(cx.theme().colors().border))
+                .into_any_element(),
+            Row::Element(element) => self.render_element(index, element, &held),
+        });
+        let rows: Vec<_> = rows.collect();
+        let message = match (&timeline.error, timeline.is_reading) {
+            _ if !rows.is_empty() => None,
+            (Some(_), _) => Some("The agent timeline could not be read"),
+            (None, true) => Some("Reading…"),
+            (None, false) => Some("No agent work yet"),
+        };
+        h_flex()
+            .debug_selector(|| "timeline-strip".into())
+            .w_full()
+            .max_w(rems(44.))
+            .min_w_0()
+            .gap_1()
+            .child(
+                h_flex()
+                    .id("timeline-strip")
+                    .flex_1()
+                    .min_w_0()
+                    .h_5()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(cx.theme().colors().element_background)
+                    .overflow_x_scroll()
+                    .track_scroll(&timeline.strip_scroll.handle)
+                    .children(message.map(|message| {
+                        Label::new(message)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                    }))
+                    .children(rows)
+                    .child(div().flex_none().w_px()),
+            )
+            .child(self.render_widen(cx))
     }
 }
 
@@ -1191,6 +1458,7 @@ mod tests {
             command: name.into(),
             arguments: "{}".into(),
             problem: problem.map(Into::into),
+            files: Vec::new(),
         };
         let entries = [
             entry(1, decision("Use steel")),
