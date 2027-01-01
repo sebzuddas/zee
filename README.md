@@ -3,7 +3,22 @@
 
 # zee
 
-zee is an engineering environment built on [Zed](https://zed.dev). It adds workbenches for mechanical and electrical CAD, and for circuits, mechanisms, control systems, wings, propellers, and heat, beside Zed's code editor. Agents can use the workbenches too.
+ZEE (Zed-based Engineering Environment) aspires to be a full-stack engineering environment. Zee extends the capabilities of [Zed](https://zed.dev), a powerful Rust-based editor, to include tools for engineering work. These include:
+
+- [x] Circuit simulation 
+- [x] Electrical CAD (PCB design) (based on [Kelvin](https://github.com/hridaya423/kelvin/)) 
+- [x] Mechanical CAD (based on [SolidCraft](https://github.com/tangency-labs/solidcraft))
+- [x] Systems engineering & project management
+- [x] Fluid dynamics simulation
+- [x] Thermodynamics simulation
+- [x] Control design
+- [x] Wing and propeller design
+- [x] Mechanism design 
+
+## Project aims
+ZEE aims to be the last piece of engineering software you need. Built on top of a native software editor, ZEE brings together previously fragmented engineering software into one open source platform. 
+
+
 
 ## Run zee
 
@@ -54,25 +69,7 @@ Welcome to Zed, a high-performance, multiplayer code editor from the creators of
 
 ---
 
-### Installation
-
-On macOS, Linux, and Windows you can [download Zed directly](https://zed.dev/download) or install Zed via your local package manager ([macOS](https://zed.dev/docs/installation#macos)/[Linux](https://zed.dev/docs/linux#installing-via-a-package-manager)/[Windows](https://zed.dev/docs/windows#package-managers)).
-
-Other platforms are not yet available:
-
-- Web ([tracking discussion](https://github.com/zed-industries/zed/discussions/26195))
-
-### Developing Zed
-
-- [Building Zed for macOS](./docs/src/development/macos.md)
-- [Building Zed for Linux](./docs/src/development/linux.md)
-- [Building Zed for Windows](./docs/src/development/windows.md)
-
-### Contributing
-
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for ways you can contribute to Zed.
-
-Also... we're hiring! Check out our [jobs](https://zed.dev/jobs) page for open roles.
+Zed license
 
 ### Licensing
 
