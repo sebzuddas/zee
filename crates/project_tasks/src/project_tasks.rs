@@ -3,6 +3,7 @@
 //! Backlog.md, and the `TODO` and `FIXME` comments in the code are among them.
 
 mod board;
+mod calendar;
 mod comments;
 mod details;
 mod list;

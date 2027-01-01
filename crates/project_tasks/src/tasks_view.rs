@@ -17,10 +17,11 @@ use workspace::{
 };
 
 use crate::{
+    calendar::{readable, today},
     comments::CodeComment,
     systems::{self, System},
     task_file::{Task, TaskContext},
-    task_store::{TaskStore, id_order, require_date},
+    task_store::{TaskStore, id_order},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,7 +110,6 @@ impl ElementId {
 pub(crate) enum Field {
     Title,
     Owner,
-    DueDate,
     Description,
 }
 
@@ -383,7 +383,6 @@ impl TasksView {
             let placeholder = match what {
                 Typing::NewTask(_) => "What is there to do?",
                 Typing::NewElement(..) => "What is this work called?",
-                Typing::Field(_, Field::DueDate) => "2027-03-15",
                 _ => "",
             };
             editor.set_placeholder_text(placeholder, window, cx);
@@ -480,13 +479,6 @@ impl TasksView {
     }
 
     fn set_field(&mut self, id: &str, field: Field, text: String, cx: &mut Context<Self>) {
-        if field == Field::DueDate
-            && !text.is_empty()
-            && let Err(error) = require_date(&text)
-        {
-            self.message = Some(format!("{error:#}").into());
-            return;
-        }
         let set = move |task: &mut Task| match field {
             Field::Title => task.title = text,
             Field::Owner => {
@@ -494,7 +486,6 @@ impl TasksView {
                 let owners = owners.filter(|it| !it.is_empty());
                 task.assignees = owners.map(Into::into).collect();
             }
-            Field::DueDate => task.due_date = (!text.is_empty()).then_some(text),
             Field::Description => task.description = text,
         };
         self.change(id, set, cx);
@@ -894,10 +885,10 @@ impl TasksView {
             facts.push(small(text, Color::Error).into_any_element());
         }
         if let Some(date) = &task.due_date {
-            let today = time::OffsetDateTime::now_utc().date().to_string();
+            let today = today().to_string();
             let is_late = *date < today && !store.is_done(task);
             let color = if is_late { Color::Error } else { Color::Muted };
-            facts.push(small(format!("Due {date}"), color).into_any_element());
+            facts.push(small(format!("Due {}", readable(date)), color).into_any_element());
         }
         if !task.assignees.is_empty() {
             let text = task.assignees.join(", ");

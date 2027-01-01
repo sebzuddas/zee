@@ -10,6 +10,7 @@ use ui::prelude::*;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    calendar::date_menu,
     systems,
     task_file::{Task, TaskContext},
     task_store::TaskStore,
@@ -22,7 +23,6 @@ pub(crate) struct TaskForm {
     about: SharedString,
     title: Entity<Editor>,
     description: Entity<Editor>,
-    due_date: Entity<Editor>,
     task: Task,
     /// What a person calls the element that Zee found.
     pub(crate) element: Option<SharedString>,
@@ -114,7 +114,6 @@ pub(crate) fn ask(
         };
         TaskForm {
             title: line("What is there to do?", window, cx),
-            due_date: line("2027-03-15", window, cx),
             description: cx.new(|cx| {
                 let mut editor = Editor::auto_height(3, 10, window, cx);
                 editor.set_placeholder_text("Say more about it", window, cx);
@@ -154,7 +153,6 @@ impl TaskForm {
         let mut task = self.task.clone();
         task.title = text(&self.title);
         task.description = text(&self.description);
-        task.due_date = Some(text(&self.due_date)).filter(|it| !it.is_empty());
         self.is_adding = true;
         let added = self.store.update(cx, |store, cx| store.add(task, cx));
         cx.spawn(async move |this, cx| {
@@ -231,6 +229,20 @@ impl Render for TaskForm {
                 )
         };
         let choices = self.choices(cx);
+        let this = cx.weak_entity();
+        let date = date_menu(
+            "form-date",
+            self.task.due_date.as_deref(),
+            move |date, _, cx| {
+                let changed = this.update(cx, |this, cx| {
+                    this.task.due_date = date;
+                    cx.notify();
+                });
+                if let Err(error) = changed {
+                    log::debug!("the form closed before the date was chosen: {error}");
+                }
+            },
+        );
         let waits = match self.task.dependencies.is_empty() {
             true => "Nothing".to_owned(),
             false => self.task.dependencies.join(", "),
@@ -263,9 +275,14 @@ impl Render for TaskForm {
                     .items_start()
                     .gap_4()
                     .child(
-                        div()
-                            .w(rems(10.))
-                            .child(field("Due Date", "form-date", &self.due_date)),
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                Label::new("Due Date")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(date),
                     )
                     .when(!choices.is_empty(), |row| {
                         row.child(

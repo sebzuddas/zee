@@ -5,6 +5,7 @@ use serde_json::json;
 use ui::{Tooltip, prelude::*};
 
 use crate::{
+    calendar::date_menu,
     task_file::Task,
     tasks_view::{ElementId, Field, TasksView, Typing, in_order},
 };
@@ -307,8 +308,19 @@ impl TasksView {
         let title = self.render_field(&task, Field::Title, task.title.clone(), "", cx);
         let owner = task.assignees.join(", ");
         let owner = self.render_field(&task, Field::Owner, owner, "Nobody", cx);
-        let date = task.due_date.clone().unwrap_or_default();
-        let date = self.render_field(&task, Field::DueDate, date, "No date", cx);
+        let (this, dated) = (cx.weak_entity(), task.id.clone());
+        let date = date_menu(
+            "task-due-date",
+            task.due_date.as_deref(),
+            move |date, _, cx| {
+                let changed = this.update(cx, |this, cx| {
+                    this.change(&dated, |it| it.due_date = date, cx);
+                });
+                if let Err(error) = changed {
+                    log::debug!("the tasks closed before the date was chosen: {error}");
+                }
+            },
+        );
         let description = task.description.clone();
         let description = self.render_field(
             &task,

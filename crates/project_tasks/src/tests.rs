@@ -286,17 +286,33 @@ async fn test_details_change_one_field_at_a_time(cx: &mut TestAppContext) {
     tasks.wait_for_tasks(&["Print the case", "Order the screws"]);
     tasks.cx.dispatch_action(menu::Cancel);
     tasks.click("task-TASK-2");
-    tasks.click("field-DueDate");
-    tasks.write("tomorrow");
-    assert_eq!(tasks.task("TASK-2").due_date, None);
-    tasks.center("task-message-0");
-    tasks.click("field-DueDate");
-    tasks.write("2027-03-15");
+    tasks.change("TASK-2", |it| it.due_date = Some("2027-02-26".into()));
+    tasks.wait_until("there is a date", |view, cx| {
+        let store = view.store.read(cx);
+        store.task("TASK-2").unwrap().task.due_date.is_some()
+    });
+    tasks.click("task-due-date");
+    tasks.click("later-month");
+    tasks.click("day-2027-03-15");
     tasks.wait_until("the date is kept", |view, cx| {
         let store = view.store.read(cx);
         store
             .task("TASK-2")
             .is_some_and(|it| it.task.due_date.as_deref() == Some("2027-03-15"))
+    });
+    tasks.click("task-due-date");
+    tasks.cx.simulate_keystrokes("down left");
+    tasks.cx.dispatch_action(menu::Confirm);
+    tasks.wait_until("the arrows moved the day", |view, cx| {
+        let store = view.store.read(cx);
+        let date = &store.task("TASK-2").unwrap().task.due_date;
+        date.as_deref() == Some("2027-03-21")
+    });
+    tasks.click("task-due-date");
+    tasks.click("no-date");
+    tasks.wait_until("the date is gone", |view, cx| {
+        let store = view.store.read(cx);
+        store.task("TASK-2").unwrap().task.due_date.is_none()
     });
     tasks.click("field-Title");
     tasks.write("Order eight screws");
