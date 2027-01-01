@@ -150,6 +150,12 @@
     // the tolerance classes of ISO 965.
     "iso_threads": true,
   },
+  // Systems Engineering settings
+  "systems_engineering": {
+    // The words and symbols on the screen: "plain", "sysml_v2", or "sysml_v1".
+    // The files stay SysML v2.
+    "words": "plain",
+  },
   // Markdown preview settings
   "markdown_preview": {
     // The default font size for the markdown preview. Falls back to the UI font size if unset.

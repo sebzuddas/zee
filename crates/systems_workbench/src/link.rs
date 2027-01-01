@@ -18,7 +18,10 @@ use serde_json::json;
 use ui::prelude::*;
 use workspace::{ModalView, Workspace};
 
-use crate::system_view::{ItemKind, SystemView};
+use crate::{
+    system_view::{ItemKind, SystemView},
+    words::Words,
+};
 
 pub(crate) const KEEPER: RequirementKeeper = RequirementKeeper {
     files: systems_of,
@@ -162,6 +165,7 @@ async fn link_to_chosen(
     for path in paths {
         systems.push(open(project, path, cx).await?);
     }
+    let words = cx.update(|_, cx| Words::now(cx))?;
     let mut places = Vec::new();
     let mut choices = Vec::new();
     for (index, system) in systems.iter().enumerate() {
@@ -177,7 +181,7 @@ async fn link_to_chosen(
             let file = system.abs_path.file_name().unwrap_or_default();
             let detail = match has_several {
                 true => file.to_string_lossy().into_owned(),
-                false => item.kind.title().into(),
+                false => words.kind(item.kind).into(),
             };
             choices.push((label, detail));
             places.push((index, item.key.clone(), item.kind));
@@ -207,11 +211,14 @@ async fn link_to_chosen(
         if !named.is_empty() {
             let numbers = named.iter().map(|(name, _, value)| {
                 let value = shown_number(*value);
-                (format!("Check its {name}"), format!("Now {value}"))
+                (
+                    format!("{} its {name}", words.to_check()),
+                    format!("Now {value}"),
+                )
             });
             let only_link = ("Only link it".to_owned(), String::new());
             let choices = std::iter::once(only_link).chain(numbers).collect();
-            let chosen = choose(workspace, "What shall Zee check?", choices, cx).await?;
+            let chosen = choose(workspace, "Which number matters?", choices, cx).await?;
             let Some(chosen) = chosen else {
                 return Ok(());
             };
@@ -246,7 +253,10 @@ async fn link_to_chosen(
         }
         workspace.show_design_notice(
             match is_measured {
-                true => "Type its limits under Designs and Files, and then click Check.".into(),
+                true => format!(
+                    "Type its limits under Designs and Files, and then click {}.",
+                    words.to_check()
+                ),
                 false => format!("{} is linked.", target.name),
             },
             cx,

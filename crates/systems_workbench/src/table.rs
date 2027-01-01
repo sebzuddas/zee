@@ -13,6 +13,7 @@ use crate::{
     ExportTable,
     system_view::{Item, ItemKind, LinkKind, Method, Stage, Status, SystemView},
     systems_canvas::{Field, Page, Place, SystemsCanvas},
+    words::Words,
 };
 
 const COLUMNS: [&str; 7] = [
@@ -46,8 +47,8 @@ pub(crate) fn status_color(status: Status) -> Color {
     }
 }
 
-fn status_label(status: Status) -> Label {
-    Label::new(status.title())
+fn status_label(status: Status, words: Words) -> Label {
+    Label::new(words.status(status))
         .size(LabelSize::Small)
         .color(status_color(status))
 }
@@ -59,13 +60,14 @@ impl SystemsCanvas {
         };
         let filter = self.filter.as_ref().map(|it| it.read(cx).text(cx));
         let filter = filter.unwrap_or_default().trim().to_lowercase();
+        let words = Words::now(cx);
         let rows = view.requirements().into_iter().filter(|it| {
             let text = format!(
                 "{} {} {} {}",
                 it.key,
                 it.title.clone().unwrap_or_default(),
                 it.statement,
-                view.status(it).title()
+                words.status(view.status(it))
             );
             text.to_lowercase().contains(&filter)
         });
@@ -106,6 +108,7 @@ impl SystemsCanvas {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let filter = self.filter_editor(window, cx);
+        let words = Words::now(cx);
         let add =
             |id: &'static str, label: &'static str, kind: &'static str, text: &'static str| {
                 let button = Button::new(id, label)
@@ -123,10 +126,15 @@ impl SystemsCanvas {
             .p_2()
             .gap_2()
             .child(filter)
-            .child(add("add-need", "Need", "need", "New need"))
+            .child(add(
+                "add-need",
+                words.kind(ItemKind::Need),
+                "need",
+                "New need",
+            ))
             .child(add(
                 "add-requirement",
-                "Requirement",
+                words.kind(ItemKind::Requirement),
                 "requirement",
                 "New requirement",
             ))
@@ -134,7 +142,8 @@ impl SystemsCanvas {
                 let measured = view.requirements().into_iter();
                 let measured = measured.filter(|it| view.is_measured(&it.key));
                 let keys: Vec<_> = measured.map(|it| it.key.clone()).collect();
-                (!keys.is_empty()).then(|| self.render_check("check-all", "Check All", keys, cx))
+                let label = format!("{} All", words.to_check());
+                (!keys.is_empty()).then(|| self.render_check("check-all", label, keys, cx))
             }));
         let border = cx.theme().colors().border;
         let header = COLUMNS.into_iter().enumerate().map(|(index, name)| {
@@ -200,6 +209,7 @@ impl SystemsCanvas {
         let origins = view.sources(LinkKind::Derive, &key).join(", ");
         let criterion = view.check_of(&key).map(|it| it.statement.clone());
         let status = view.status(item);
+        let words = Words::now(cx);
         let cells = [
             small(key.clone()).color(Color::Accent).into_any_element(),
             self.render_field(
@@ -232,8 +242,8 @@ impl SystemsCanvas {
             },
             div()
                 .id("status")
-                .tooltip(Tooltip::text(status.explanation()))
-                .child(status_label(status))
+                .tooltip(Tooltip::text(words.about_status(status)))
+                .child(status_label(status, words))
                 .into_any_element(),
         ];
         let colors = cx.theme().colors();
@@ -288,6 +298,7 @@ impl SystemsCanvas {
             return div().into_any_element();
         };
         let border = cx.theme().colors().border;
+        let words = Words::now(cx);
         let rows = view.requirements().into_iter();
         let rows = rows.filter(|it| it.stage == Some(stage)).map(|item| {
             let key = item.key.clone();
@@ -304,7 +315,7 @@ impl SystemsCanvas {
                 }))
                 .child(column(0).child(small(key).color(Color::Accent)))
                 .child(column(1).child(small(item.statement.clone())))
-                .child(column(6).child(status_label(view.status(item))))
+                .child(column(6).child(status_label(view.status(item), words)))
         });
         let rows: Vec<_> = rows.collect();
         let is_empty = rows.is_empty();

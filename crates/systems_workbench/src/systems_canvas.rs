@@ -11,6 +11,7 @@ use engineering_workbench::{
     Design, DesignEvent, Discipline, MenuChoice, PlacedMenu, SelectedItem, Tool, ToolButton,
     WorkbenchCanvas, add_to_agent, choose_file,
 };
+use fs::Fs;
 use gpui::{
     Entity, FocusHandle, Focusable as _, FontWeight, ListAlignment, ListOffset, ListState,
     MouseButton, Point, Subscription, Task, TextStyleRefinement, Window,
@@ -19,12 +20,14 @@ use gpui::{
 use language::language_settings::SoftWrap;
 use markdown::Markdown;
 use serde_json::{Value, json};
+use settings::{SettingsStore, update_settings_file};
 use ui::prelude::*;
 
 use crate::{
     DISCIPLINE, DeleteItem, ExportTable, ImportMarkdown,
     diagram::{DiagramId, DiagramKind, DiagramState},
     system_view::{Block, BlockKind, ItemKind, Stage, SystemView},
+    words::Words,
 };
 
 /// How far around the visible rows others are kept ready.
@@ -111,6 +114,7 @@ pub struct SystemsCanvas {
     /// An item to scroll to when the rows are known.
     revealed: Option<SharedString>,
     pub(crate) checking: Option<Task<()>>,
+    words: Words,
     _events: Vec<Subscription>,
 }
 
@@ -226,6 +230,7 @@ impl SystemsCanvas {
         cx: &mut Context<Self>,
     ) {
         self.commit(cx);
+        let part_name = Words::now(cx).part_name();
         let (placeholder, style) = match &target {
             Target::New { block, .. } => match block {
                 NewBlock::Text(BlockKind::Paragraph, _) => ("Write, or type / to insert", None),
@@ -233,7 +238,7 @@ impl SystemsCanvas {
                 NewBlock::Text(BlockKind::List, _) => ("List", None),
                 NewBlock::Text(..) => ("Text", None),
                 NewBlock::Item(ItemKind::Need) => ("What does somebody need?", None),
-                NewBlock::Item(ItemKind::Part) => ("The name of the part", None),
+                NewBlock::Item(ItemKind::Part) => (part_name.as_str(), None),
                 NewBlock::Item(_) => ("What shall the system do or be?", None),
             },
             Target::Block { was, .. } if was.kind == BlockKind::Heading => {
@@ -796,6 +801,14 @@ impl WorkbenchCanvas for SystemsCanvas {
         let events = vec![
             cx.subscribe(&design, Self::handle_design_event),
             cx.subscribe(&project, Self::handle_project_event),
+            cx.observe_global::<SettingsStore>(|this, cx| {
+                let words = Words::now(cx);
+                if this.words != words {
+                    this.words = words;
+                    // Rows can need another height for other words.
+                    this.refresh_rows(cx);
+                }
+            }),
         ];
         Self {
             focus_handle,
@@ -813,6 +826,7 @@ impl WorkbenchCanvas for SystemsCanvas {
             menu: None,
             revealed: None,
             checking: None,
+            words: Words::now(cx),
             _events: events,
         }
     }
@@ -847,9 +861,10 @@ impl WorkbenchCanvas for SystemsCanvas {
             });
             choice.on(is_on)
         };
+        let words = Words::now(cx);
         let diagrams = [DiagramKind::Trace, DiagramKind::Structure].map(|kind| {
             let id = DiagramId { kind, of: None };
-            page(kind.title(), Page::Diagram(id))
+            page(words.diagram(kind), Page::Diagram(id))
         });
         let documents = Stage::ALL.map(|stage| page(stage.title(), Page::Document(stage)));
         vec![
@@ -870,7 +885,7 @@ impl WorkbenchCanvas for SystemsCanvas {
         ]
     }
 
-    fn end_tools(&self, _: &Context<Self>) -> Vec<Tool> {
+    fn end_tools(&self, cx: &Context<Self>) -> Vec<Tool> {
         let import = ToolButton::new(
             "import-markdown",
             IconName::FileMarkdown,
@@ -888,7 +903,28 @@ impl WorkbenchCanvas for SystemsCanvas {
             ExportTable,
         );
         let export = export.unavailable((!has_rows).then_some("There are no requirements yet."));
-        vec![Tool::Button(import), Tool::Button(export)]
+        let now = Words::now(cx);
+        let words = Words::ALL.map(|words| {
+            let choose = move |_: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                let fs = <dyn Fs>::global(cx);
+                update_settings_file(fs, cx, move |content, _| {
+                    let content = content.systems_engineering.get_or_insert_default();
+                    content.words = Some(words.0);
+                });
+            };
+            Self::choice(words.name(), cx, choose).on(words == now)
+        });
+        let words = Tool::Menu {
+            id: "words",
+            label: format!("Words: {}", now.name()).into(),
+            choices: words.into(),
+        };
+        vec![
+            words,
+            Tool::Separator,
+            Tool::Button(import),
+            Tool::Button(export),
+        ]
     }
 
     fn render_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1113,6 +1149,18 @@ mod tests {
     fn texts(view: &SystemView, stage: Stage) -> Vec<String> {
         let blocks = view.document(stage).map_or(&[][..], |it| &it.blocks);
         blocks.iter().map(|it| it.text.to_string()).collect()
+    }
+
+    fn use_words(words: settings::SystemWords, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            <SettingsStore as gpui::UpdateGlobal>::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    let content = content.systems_engineering.get_or_insert_default();
+                    content.words = Some(words);
+                });
+            });
+        });
+        cx.run_until_parked();
     }
 
     fn statement(view: &SystemView, key: &str) -> Option<String> {
@@ -1824,5 +1872,80 @@ mod tests {
         });
         system.click("validate");
         system.wait_until("it is withdrawn", |it| changes(it).is_none());
+    }
+
+    #[gpui::test]
+    async fn test_other_words_change_nothing_but_the_screen(cx: &mut TestAppContext) {
+        let Some(mut system) = open_system(cx).await else {
+            return;
+        };
+        for item in [
+            json!({ "kind": "need", "statement": "It holds." }),
+            json!({ "kind": "requirement", "statement": "Walls.", "parent": "N-1" }),
+            json!({ "kind": "part", "title": "bracket" }),
+        ] {
+            system.change("add_item", item);
+        }
+        system.wait_until("all is there", |it| it.items.len() == 3);
+        system.change("create_document", json!({ "stage": CONCEPT }));
+        system.wait_until("the document is there", |it| it.document(CONCEPT).is_some());
+        system.save().await;
+        let files = |system: &TestSystem| {
+            let folder = system.file.with_extension("system");
+            let mut files = vec![system.file.clone()];
+            files.extend(
+                std::fs::read_dir(folder)
+                    .unwrap()
+                    .map(|it| it.unwrap().path()),
+            );
+            files.sort();
+            let read = files
+                .into_iter()
+                .map(|it| (std::fs::read(&it).unwrap(), it));
+            read.collect::<Vec<_>>()
+        };
+        let before = files(&system);
+        let revision = |system: &mut TestSystem| {
+            let canvas = &system.canvas;
+            canvas.read_with(system.cx, |it, cx| it.design.read(cx).document(cx).cloned())
+        };
+        let document = format!("{:?}", revision(&mut system));
+        let table = system
+            .canvas
+            .read_with(system.cx, |it, _| csv(it.view.as_ref().unwrap()));
+        let pages = [
+            Page::Document(CONCEPT),
+            Page::Table,
+            Page::Diagram(DiagramId::TRACE),
+            Page::Diagram(DiagramId::structure(None)),
+        ];
+        for words in Words::ALL.into_iter().rev() {
+            use_words(words.0, system.cx);
+            for page in &pages {
+                system.show(page.clone());
+            }
+            let is_shown = system
+                .canvas
+                .read_with(system.cx, |it, _| it.words == words);
+            assert!(is_shown, "{words:?}");
+            let now = system
+                .canvas
+                .read_with(system.cx, |it, _| csv(it.view.as_ref().unwrap()));
+            assert_eq!(now, table);
+        }
+        assert_eq!(files(&system), before);
+        assert_eq!(format!("{:?}", revision(&mut system)), document);
+
+        // Whatever the words are, the ones of the others find the same.
+        system.show(Page::Document(Stage::SystemArchitecture));
+        system.canvas.update_in(system.cx, |canvas, window, cx| {
+            let text = NewBlock::Text(BlockKind::Paragraph, None);
+            canvas.start_block(Stage::SystemArchitecture, 0, text, window, cx);
+        });
+        system.write("/block");
+        system.enter();
+        system.write("lid");
+        system.enter();
+        system.wait_until("the part is there", |it| it.item("lid").is_some());
     }
 }

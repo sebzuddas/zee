@@ -18,6 +18,7 @@ use crate::{
     details::{section, small},
     system_view::{DesignLink, Stage, SystemView},
     systems_canvas::{Field, Place, SystemsCanvas},
+    words::Words,
 };
 
 /// Who decides something, and when.
@@ -162,12 +163,16 @@ impl SystemsCanvas {
     pub(crate) fn render_check(
         &self,
         id: &'static str,
-        label: &'static str,
+        label: impl Into<SharedString>,
         keys: Vec<SharedString>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_checking = self.checking.is_some();
-        let check = Button::new(id, if is_checking { "Checking…" } else { label })
+        let label = match is_checking {
+            true => Words::now(cx).checking().into(),
+            false => label.into(),
+        };
+        let check = Button::new(id, label)
             .style(ButtonStyle::Outlined)
             .label_size(LabelSize::Small)
             .disabled(is_checking)
@@ -342,9 +347,14 @@ impl SystemsCanvas {
             })
         };
         let marks = vec![mark("Passed", true), mark("Failed", false)];
-        let check = view
-            .is_measured(key)
-            .then(|| self.render_check("check-item", "Check", vec![key.clone()], cx));
+        let check = view.is_measured(key).then(|| {
+            self.render_check(
+                "check-item",
+                Words::now(cx).to_check(),
+                vec![key.clone()],
+                cx,
+            )
+        });
         section("Result")
             .children(result)
             .child(h_flex().gap_1().children(check).child(choice_menu(

@@ -8,7 +8,7 @@ use serde_json::Value;
 use settings::Measure;
 use ui::SharedString;
 
-use crate::diagram::SavedDiagram;
+use crate::{diagram::SavedDiagram, words::Words};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,12 +47,13 @@ pub enum ItemKind {
 }
 
 impl ItemKind {
-    pub fn title(self) -> &'static str {
+    /// As it is called in files and commands. See `Words` for the screen.
+    pub fn name(self) -> &'static str {
         match self {
-            Self::Need => "Need",
-            Self::Requirement => "Requirement",
-            Self::Part => "Part",
-            Self::Check => "Check",
+            Self::Need => "need",
+            Self::Requirement => "requirement",
+            Self::Part => "part",
+            Self::Check => "check",
         }
     }
 }
@@ -170,16 +171,12 @@ pub struct Proposal {
 
 impl Proposal {
     /// What would change, in words.
-    pub fn description(&self) -> String {
+    pub(crate) fn description(&self, words: Words) -> String {
         let text = |name: &str| self.arguments[name].as_str().unwrap_or_default();
         let key = text("key");
         match self.command.as_str() {
             "add_item" => {
-                let kind = match text("kind") {
-                    "need" => "need",
-                    "part" => "part",
-                    _ => "requirement",
-                };
+                let kind = words.proposed(text("kind"));
                 let parent = match text("parent") {
                     "" => String::new(),
                     parent => format!(" (from {parent})"),
@@ -194,7 +191,7 @@ impl Proposal {
             "set_check" => {
                 let how = [text("method"), text("criterion")];
                 let how: Vec<_> = how.into_iter().filter(|it| !it.is_empty()).collect();
-                format!("Check {key} by {}", how.join(": "))
+                format!("{} {key} by {}", words.to_check(), how.join(": "))
             }
             "delete_item" => format!("Delete {key}"),
             "link" => format!("Link {} to {}", text("from"), text("to")),
@@ -426,6 +423,7 @@ pub enum Status {
 }
 
 impl Status {
+    /// As it is written in files. See `Words` for the screen.
     pub fn title(self) -> &'static str {
         match self {
             Self::NoRequirement => "No Requirement",
@@ -436,19 +434,6 @@ impl Status {
             Self::Failed => "Failed",
             Self::Passed => "Passed",
             Self::Linked => "Linked",
-        }
-    }
-
-    pub fn explanation(self) -> &'static str {
-        match self {
-            Self::NoRequirement => "No requirement follows from this need yet.",
-            Self::NoDesign => "No part or design fulfils this requirement yet.",
-            Self::NoCheck => "Nothing says how this requirement is checked yet.",
-            Self::NotChecked => "It is linked, but not everything was checked yet.",
-            Self::OutOfDate => "Something changed since it was checked. Check it again.",
-            Self::Failed => "The last check failed.",
-            Self::Passed => "The last check passed, and nothing changed since.",
-            Self::Linked => "Everything that it needs is linked.",
         }
     }
 }

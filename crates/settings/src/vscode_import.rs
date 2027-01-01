@@ -215,6 +215,7 @@ impl VsCodeSettings {
             markdown_preview: None,
             engineering_agents: None,
             mechanical_cad: None,
+            systems_engineering: None,
             journal: None,
             language_models: None,
             line_indicator_format: None,

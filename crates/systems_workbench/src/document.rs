@@ -13,6 +13,7 @@ use crate::{
     diagram::DiagramId,
     system_view::{Block, BlockKind, Conflict, Item, ItemKind, LinkKind, Stage},
     systems_canvas::{NewBlock, SystemsCanvas, Target, heading_size, written},
+    words::Words,
 };
 
 /// Lines longer than this are hard to read.
@@ -117,20 +118,18 @@ impl SystemsCanvas {
     }
 
     fn render_missing_document(&self, stage: Stage, cx: &mut Context<Self>) -> AnyElement {
-        let about = match stage {
+        let words = Words::now(cx);
+        let about: String = match stage {
             Stage::ConceptOfOperations => {
                 "Who uses the system, for what, where, and under which limits. Its needs are where \
                  requirements come from."
+                    .into()
             }
             Stage::SystemRequirements => {
-                "What the system shall do and be, so that somebody can check it."
+                "What the system shall do and be, so that somebody can test it.".into()
             }
-            Stage::SystemArchitecture => {
-                "Which parts the system has, and what passes between them."
-            }
-            Stage::DetailedDesign => {
-                "Which designs the parts become, and why they are as they are."
-            }
+            Stage::SystemArchitecture => words.about_architecture(),
+            Stage::DetailedDesign => words.about_design(),
         };
         let items = self.view.iter().flat_map(|it| &it.items);
         let waiting = items.filter(|it| it.stage == Some(stage) && it.kind != ItemKind::Check);
@@ -288,7 +287,7 @@ impl SystemsCanvas {
             Some(Target::New {
                 block: NewBlock::Item(kind),
                 ..
-            }) => Some(kind.title()),
+            }) => Some(Words::now(cx).kind(*kind)),
             _ => None,
         };
         let label = kind.map(|it| Label::new(it).size(LabelSize::Small).color(Color::Accent));
@@ -341,7 +340,7 @@ impl SystemsCanvas {
             stage,
             index,
             text: match block.kind {
-                BlockKind::Diagram => DiagramId::read(&block.text).title().into(),
+                BlockKind::Diagram => DiagramId::read(&block.text).title(Words::now(cx)).into(),
                 _ => block.text.clone(),
             },
         };
@@ -520,7 +519,7 @@ impl SystemsCanvas {
                 .into_any_element(),
             (false, false) => Label::new(item.statement.clone()).into_any_element(),
         };
-        let links = self.links_in_words(item);
+        let links = self.links_in_words(item, Words::now(cx));
         v_flex()
             .w_full()
             .px_2()
@@ -553,7 +552,7 @@ impl SystemsCanvas {
             .into_any_element()
     }
 
-    fn links_in_words(&self, item: &Item) -> String {
+    fn links_in_words(&self, item: &Item, words: Words) -> String {
         let Some(view) = &self.view else {
             return String::new();
         };
@@ -563,12 +562,12 @@ impl SystemsCanvas {
         };
         let check = view.check_of(key).and_then(|it| it.method);
         let parts = match item.kind {
-            ItemKind::Part => vec![named("Fulfils", view.targets(LinkKind::Satisfy, key))],
+            ItemKind::Part => vec![named(words.fulfils(), view.targets(LinkKind::Satisfy, key))],
             _ => vec![
-                named("From", view.sources(LinkKind::Derive, key)),
-                named("Leads to", view.targets(LinkKind::Derive, key)),
-                named("Fulfilled by", view.sources(LinkKind::Satisfy, key)),
-                check.map(|it| format!("Checked by {}", it.title().to_lowercase())),
+                named(words.comes_from(), view.sources(LinkKind::Derive, key)),
+                named(words.leads_to(), view.targets(LinkKind::Derive, key)),
+                named(&words.fulfilled_by(), view.sources(LinkKind::Satisfy, key)),
+                check.map(|it| format!("{} {}", words.checked_by(), it.title().to_lowercase())),
             ],
         };
         let parts: Vec<_> = parts.into_iter().flatten().collect();
@@ -665,10 +664,11 @@ impl SystemsCanvas {
                 let label = format!("Turn into {label}");
                 kinds.push(Self::change_choice(label, "set_block", arguments, cx));
             }
+            let words = Words::now(cx);
             for kind in item_kinds(stage).filter(|it| *it != ItemKind::Part) {
                 let mut arguments = place.clone();
                 arguments["kind"] = json!(kind);
-                let label = format!("Turn into {}", kind.title());
+                let label = format!("Turn into {}", words.kind(kind));
                 kinds.push(Self::change_choice(label, "turn_into_item", arguments, cx));
             }
             groups.push(kinds);
@@ -699,12 +699,13 @@ impl SystemsCanvas {
             return Vec::new();
         }
         let query = query.trim().to_lowercase();
+        let words = Words::now(cx);
         let items =
-            item_kinds(stage).map(|it| (it.title().into(), Insert::New(NewBlock::Item(it))));
+            item_kinds(stage).map(|it| (words.kind(it).into(), Insert::New(NewBlock::Item(it))));
         let mut inserts: Vec<(SharedString, Insert)> = items.collect();
         inserts.push(("Table of Requirements".into(), Insert::Table));
         for id in [DiagramId::TRACE, DiagramId::structure(None)] {
-            let label = format!("{} Diagram", id.title());
+            let label = words.diagram_entry(id.kind);
             inserts.push((label.into(), Insert::Diagram(id)));
         }
         inserts.extend(
@@ -712,7 +713,14 @@ impl SystemsCanvas {
                 (label.into(), Insert::New(NewBlock::Text(kind, level)))
             }),
         );
-        inserts.retain(|(label, _)| label.to_lowercase().contains(&query));
+        inserts.retain(|(label, insert)| {
+            let others = match insert {
+                Insert::New(NewBlock::Item(kind)) => Words::aliases(*kind),
+                Insert::Diagram(id) => Words::diagram_aliases(id.kind),
+                _ => String::new(),
+            };
+            label.to_lowercase().contains(&query) || others.contains(&query)
+        });
         if let Some(view) = self.view.as_ref().filter(|_| !query.is_empty()) {
             let parts = view.items.iter().filter(|part| {
                 let mut others = view.items.iter();
@@ -720,7 +728,7 @@ impl SystemsCanvas {
             });
             let insides = parts.map(|part| {
                 let id = DiagramId::structure(Some(part.key.clone()));
-                (id.title().into(), Insert::Diagram(id))
+                (id.title(words).into(), Insert::Diagram(id))
             });
             let is_wanted =
                 |(label, _): &(SharedString, Insert)| label.to_lowercase().contains(&query);

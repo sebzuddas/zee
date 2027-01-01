@@ -2,18 +2,19 @@
 
 use engineering_workbench::{MenuChoice, choice_menu};
 use serde_json::{Value, json};
-use ui::{Divider, prelude::*};
+use ui::{Divider, Tooltip, prelude::*};
 
 use crate::{
     system_view::{Item, ItemKind, LinkKind, Proposal, Stage, SystemView},
     systems_canvas::{Field, Place, SystemsCanvas},
+    words::Words,
 };
 
 pub(crate) fn small(text: impl Into<SharedString>) -> Label {
     Label::new(text).size(LabelSize::Small)
 }
 
-pub(crate) fn section(title: &'static str) -> Div {
+pub(crate) fn section(title: impl Into<SharedString>) -> Div {
     v_flex()
         .w_full()
         .gap_0p5()
@@ -29,7 +30,7 @@ impl SystemsCanvas {
         let selected = self.selected.as_ref().and_then(|it| view.item(it));
         let item = match selected {
             Some(item) => self.render_item(item, &view, cx),
-            None => small("Click a need, requirement, or part to see what it is linked to.")
+            None => small(Words::now(cx).nothing_selected())
                 .color(Color::Muted)
                 .into_any_element(),
         };
@@ -63,6 +64,7 @@ impl SystemsCanvas {
             div().debug_selector(move || selector).child(button)
         };
         let border = cx.theme().colors().border;
+        let words = Words::now(cx);
         let cards = proposals.iter().map(|it| {
             let from = match it.why.is_empty() {
                 true => it.by.clone(),
@@ -75,7 +77,7 @@ impl SystemsCanvas {
                 .rounded_sm()
                 .border_1()
                 .border_color(border)
-                .child(small(it.description()))
+                .child(small(it.description(words)))
                 .children(it.source.clone().map(|source| {
                     Label::new(format!("“{}”", source.text))
                         .size(LabelSize::XSmall)
@@ -125,6 +127,7 @@ impl SystemsCanvas {
     }
 
     fn render_item(&self, item: &Item, view: &SystemView, cx: &mut Context<Self>) -> AnyElement {
+        let words = Words::now(cx);
         let key = &item.key;
         let stage = item.stage.map_or("", Stage::title);
         let is_part = item.kind == ItemKind::Part;
@@ -140,18 +143,27 @@ impl SystemsCanvas {
             .gap_2()
             .child(
                 h_flex()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_x_2()
                     .child(Label::new(key.clone()).color(Color::Accent))
-                    .child(small(format!("{} · {stage}", item.kind.title())).color(Color::Muted)),
+                    .child(
+                        div()
+                            .id("item-kind")
+                            .tooltip(Tooltip::text(words.about_kind(item.kind)))
+                            .child(
+                                small(format!("{} · {stage}", words.kind(item.kind)))
+                                    .color(Color::Muted),
+                            ),
+                    ),
             )
             .child(section("Name").child(title))
             .child(section(if is_part { "Description" } else { "Statement" }).child(statement));
         if is_part {
             let open: Vec<_> = self.others(view, |it| it.kind == ItemKind::Requirement);
             details = details.child(self.render_links(
-                "Fulfils",
+                words.fulfils(),
                 "fulfils",
-                "Add a requirement first.",
+                "Add a requirement first.".into(),
                 view.targets(LinkKind::Satisfy, key),
                 open,
                 |other| (LinkKind::Satisfy, key.clone(), other),
@@ -167,18 +179,18 @@ impl SystemsCanvas {
             };
             details = details
                 .child(self.render_links(
-                    "Comes From",
+                    words.comes_from(),
                     "origin",
-                    "Add a need in the Concept of Operations first.",
+                    "Add a need in the Concept of Operations first.".into(),
                     view.sources(LinkKind::Derive, key),
                     self.others(view, is_origin),
                     |other| (LinkKind::Derive, other, key.clone()),
                     cx,
                 ))
                 .child(self.render_links(
-                    "Fulfilled By",
+                    words.fulfilled_by(),
                     "part",
-                    "Add a part in the System Architecture first.",
+                    words.missing_part(),
                     view.sources(LinkKind::Satisfy, key),
                     self.others(view, |it| it.kind == ItemKind::Part),
                     |other| (LinkKind::Satisfy, other, key.clone()),
@@ -192,7 +204,7 @@ impl SystemsCanvas {
                 cx,
             );
             details = details.child(
-                section("Checked By")
+                section(words.checked_by())
                     .child(self.render_method(key, Place::Panel, view, cx))
                     .child(criterion),
             );
@@ -249,9 +261,9 @@ impl SystemsCanvas {
     /// them.
     fn render_links(
         &self,
-        title: &'static str,
+        title: impl Into<SharedString>,
         group: &'static str,
-        missing: &'static str,
+        missing: String,
         linked: Vec<SharedString>,
         candidates: Vec<Item>,
         ends: impl Fn(SharedString) -> (LinkKind, SharedString, SharedString),
@@ -270,7 +282,7 @@ impl SystemsCanvas {
                     IconName::Close,
                 )
                 .icon_size(IconSize::XSmall)
-                .tooltip(ui::Tooltip::text("Remove This Link"))
+                .tooltip(Tooltip::text("Remove This Link"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.change("unlink", removed.clone(), cx).detach();
                 }));

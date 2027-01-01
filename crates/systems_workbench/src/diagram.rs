@@ -19,6 +19,7 @@ use crate::{
     system_view::{Item, ItemKind, LinkKind, Status, SystemView},
     systems_canvas::{Field, Page, Place, SystemsCanvas, Target},
     table::status_color,
+    words::{LineStyle, Words},
 };
 
 const BOX: [f32; 2] = [210., 78.];
@@ -50,15 +51,6 @@ pub(crate) enum DiagramKind {
     Trace,
     /// Parts inside parts.
     Structure,
-}
-
-impl DiagramKind {
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Trace => "Traceability",
-            Self::Structure => "Structure",
-        }
-    }
 }
 
 /// Which diagram: its kind, and the part that it shows from inside.
@@ -106,11 +98,8 @@ impl DiagramId {
         }
     }
 
-    pub fn title(&self) -> String {
-        match &self.of {
-            Some(of) => format!("{} of {of}", self.kind.title()),
-            None => self.kind.title().into(),
-        }
+    pub fn title(&self, words: Words) -> String {
+        words.diagram_of(self.kind, self.of.as_ref())
     }
 }
 
@@ -459,7 +448,8 @@ fn curve(from: &PlacedBox, to: &PlacedBox) -> [[f32; 2]; 4] {
 pub(crate) fn meaning(
     from: &Item,
     to: &Item,
-) -> Result<(LinkKind, SharedString, SharedString), &'static str> {
+    words: Words,
+) -> Result<(LinkKind, SharedString, SharedString), String> {
     use ItemKind::{Need, Part, Requirement};
     let (one, other) = (from.key.clone(), to.key.clone());
     match (from.kind, to.kind) {
@@ -468,11 +458,11 @@ pub(crate) fn meaning(
         (Part, Requirement) => Ok((LinkKind::Satisfy, one, other)),
         (Requirement, Part) => Ok((LinkKind::Satisfy, other, one)),
         (Part, Part) => Ok((LinkKind::Connect, one, other)),
-        (Need, Part) | (Part, Need) => {
-            Err("A part fulfils requirements. Add a requirement for the need, and link that.")
+        (Need, Part) | (Part, Need) => Err(words.needs_requirement()),
+        (Need, Need) => {
+            Err("Needs do not follow from each other. Link them to requirements.".into())
         }
-        (Need, Need) => Err("Needs do not follow from each other. Link them to requirements."),
-        _ => Err("These two cannot be linked."),
+        _ => Err("These two cannot be linked.".into()),
     }
 }
 
@@ -814,11 +804,11 @@ impl SystemsCanvas {
         let Some((from, to)) = ends else {
             return;
         };
-        match meaning(from, to) {
+        let words = Words::now(cx);
+        match meaning(from, to, words) {
             Ok((LinkKind::Connect, ..)) if self.page == Page::Diagram(DiagramId::TRACE) => {
                 let design = self.design.clone();
-                let reason =
-                    "Connect parts in the Structure diagram. This one shows where they come from.";
+                let reason = words.connect_elsewhere();
                 design.update(cx, |design, cx| design.show_notice(reason, cx));
             }
             Ok((kind, from, to)) => {
@@ -876,6 +866,7 @@ impl SystemsCanvas {
         })];
         if item.is_some_and(|it| it.kind == ItemKind::Part) {
             let (opened, parent) = (key.clone(), key.clone());
+            let part = Words::now(cx).kind(ItemKind::Part);
             own.push(Self::choice(
                 "Show What Is Inside",
                 cx,
@@ -886,9 +877,11 @@ impl SystemsCanvas {
                     )
                 },
             ));
-            own.push(Self::choice("Add Part Inside", cx, move |this, _, cx| {
-                this.add_box(ItemKind::Part, Some(parent.clone()), cx)
-            }));
+            own.push(Self::choice(
+                format!("Add {part} Inside"),
+                cx,
+                move |this, _, cx| this.add_box(ItemKind::Part, Some(parent.clone()), cx),
+            ));
         }
         vec![own, self.item_choices(&key, cx)]
     }
@@ -899,11 +892,14 @@ impl SystemsCanvas {
             DiagramKind::Structure => &[ItemKind::Part],
         };
         let of = id.of.clone();
+        let words = Words::now(cx);
         let choice = |kind: &ItemKind| {
             let (kind, of) = (*kind, of.clone());
-            Self::choice(format!("Add {}", kind.title()), cx, move |this, _, cx| {
-                this.add_box(kind, of.clone(), cx)
-            })
+            Self::choice(
+                format!("Add {}", words.kind(kind)),
+                cx,
+                move |this, _, cx| this.add_box(kind, of.clone(), cx),
+            )
         };
         kinds.iter().map(choice).collect()
     }
@@ -986,6 +982,7 @@ impl SystemsCanvas {
     }
 
     pub(crate) fn render_diagram(&mut self, id: &DiagramId, cx: &mut Context<Self>) -> AnyElement {
+        let words = Words::now(cx);
         let arranged = self.arranged(id);
         let camera = self.camera(&arranged);
         let kinds: &[ItemKind] = match id.kind {
@@ -994,8 +991,8 @@ impl SystemsCanvas {
         };
         let adds = kinds.iter().map(|kind| {
             let (kind, of) = (*kind, id.of.clone());
-            let selector = format!("draw-{}", kind.title().to_lowercase());
-            let button = Button::new(SharedString::from(selector.clone()), kind.title())
+            let selector = format!("draw-{}", kind.name());
+            let button = Button::new(SharedString::from(selector.clone()), words.kind(kind))
                 .style(ButtonStyle::Outlined)
                 .label_size(LabelSize::Small)
                 .start_icon(Icon::new(IconName::Plus).size(IconSize::XSmall))
@@ -1019,7 +1016,17 @@ impl SystemsCanvas {
             .children(adds)
             .children(path)
             .child(div().flex_1())
-            .child(render_legend(id.kind, cx))
+            .child(render_legend(id.kind, words, cx))
+            .child(
+                div()
+                    .id("about-diagram")
+                    .tooltip(Tooltip::text(words.about_diagram(id.kind)))
+                    .child(
+                        Icon::new(IconName::Info)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    ),
+            )
             .child(fit);
         let drawn = match &self.diagram.drag {
             Some(Drag::Link { from, to }) => arranged.get(from).map(|it| {
@@ -1070,10 +1077,7 @@ impl SystemsCanvas {
                 .on_mouse_up_out(button, cx.listener(Self::handle_release));
         }
         let hint = is_empty.then(|| {
-            let hint = match id.kind {
-                DiagramKind::Trace => "Add a need, a requirement, or a part to begin.",
-                DiagramKind::Structure => "There are no parts here yet. Add one to begin.",
-            };
+            let hint = words.empty_diagram(id.kind);
             div()
                 .absolute()
                 .inset_0()
@@ -1109,7 +1113,7 @@ impl SystemsCanvas {
             return div().into_any_element();
         };
         let arranged = Arranged::new(&view, &id, None);
-        let title = Label::new(id.title())
+        let title = Label::new(id.title(Words::now(cx)))
             .size(LabelSize::Small)
             .color(Color::Muted);
         let content = match arranged.extent() {
@@ -1158,6 +1162,7 @@ impl SystemsCanvas {
     ) -> AnyElement {
         let selected = self.selected.clone();
         let accent = cx.theme().colors().border_focused;
+        let words = Words::now(cx);
         let mut curves: Vec<_> = arranged
             .lines
             .iter()
@@ -1168,24 +1173,36 @@ impl SystemsCanvas {
                 let width = if is_selected { 2.5 } else { 1.5 };
                 // Connections have no direction.
                 let has_arrow = it.kind != LinkKind::Connect;
-                (it.curve, line_color(it.kind, cx), width, has_arrow)
+                let style = words.line(it.kind);
+                (it.curve, line_color(it.kind, cx), width, has_arrow, style)
             })
             .collect();
-        curves.extend(drawn.map(|it| (it, accent, 2., true)));
+        let plain = LineStyle {
+            is_dashed: false,
+            points_back: false,
+        };
+        curves.extend(drawn.map(|it| (it, accent, 2., true, plain)));
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
-                for (curve, color, width, has_arrow) in curves {
+                for (curve, color, width, has_arrow, style) in curves {
                     let [from, first, second, to] =
                         curve.map(|it| bounds.origin + camera.shown(it));
                     let mut line = PathBuilder::stroke(px(width));
+                    if style.is_dashed {
+                        line = line.dash_array(&[px(6.), px(4.)]);
+                    }
                     line.move_to(from);
                     line.cubic_bezier_to(to, first, second);
                     if let Ok(line) = line.build() {
                         window.paint_path(line, color);
                     }
                     if has_arrow {
-                        paint_arrow(second, to, camera.scale, color, window);
+                        let (before, tip) = match style.points_back {
+                            true => (first, from),
+                            false => (second, to),
+                        };
+                        paint_arrow(before, tip, camera.scale, color, window);
                     }
                 }
             },
@@ -1246,6 +1263,7 @@ impl SystemsCanvas {
         is_active: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let words = Words::now(cx);
         let scale = camera.scale;
         let scaled = |it: f32| px(it * scale);
         let key = placed.key.clone();
@@ -1279,8 +1297,7 @@ impl SystemsCanvas {
                 Some(parent) => format!("Inside {parent}").into(),
                 None => item.statement.clone(),
             },
-            1 => "1 part inside".into(),
-            count => format!("{count} parts inside").into(),
+            count => words.inside(count).into(),
         };
         let content = if is_edited {
             // The editor does not get smaller with the diagram.
@@ -1296,6 +1313,11 @@ impl SystemsCanvas {
                 .child(
                     h_flex()
                         .gap(scaled(6.))
+                        .children(
+                            words
+                                .keyword(item.kind)
+                                .map(|it| div().text_size(scaled(11.)).text_color(muted).child(it)),
+                        )
                         .child(
                             div()
                                 .text_size(scaled(if is_part { 14. } else { 12. }))
@@ -1308,7 +1330,7 @@ impl SystemsCanvas {
                                 div()
                                     .text_size(scaled(11.))
                                     .text_color(status_color(status).color(cx))
-                                    .child(status.title()),
+                                    .child(words.status(status)),
                             )
                         }),
                 )
@@ -1335,7 +1357,7 @@ impl SystemsCanvas {
             .w(scaled(placed.size[0]))
             .h(scaled(placed.size[1]))
             .p(scaled(8.))
-            .rounded(scaled(5.))
+            .rounded(scaled(words.corner()))
             .border_1()
             .border_color(border)
             .bg(background)
@@ -1379,20 +1401,19 @@ fn line_color(kind: LinkKind, cx: &App) -> Hsla {
     }
 }
 
-fn render_legend(kind: DiagramKind, cx: &App) -> AnyElement {
-    let kinds: &[(LinkKind, &str)] = match kind {
-        DiagramKind::Trace => &[
-            (LinkKind::Derive, "Leads to"),
-            (LinkKind::Satisfy, "Fulfils"),
-        ],
-        DiagramKind::Structure => &[(LinkKind::Connect, "Connected")],
+fn render_legend(kind: DiagramKind, words: Words, cx: &App) -> AnyElement {
+    let kinds: &[LinkKind] = match kind {
+        DiagramKind::Trace => &[LinkKind::Derive, LinkKind::Satisfy],
+        DiagramKind::Structure => &[LinkKind::Connect],
     };
-    let entries = kinds.iter().map(|(kind, name)| {
+    let entries = kinds.iter().enumerate().map(|(index, kind)| {
         h_flex()
+            .id(("legend", index))
             .gap_1()
+            .tooltip(Tooltip::text(words.about_link(*kind)))
             .child(div().w_4().h(px(2.)).bg(line_color(*kind, cx)))
             .child(
-                Label::new(*name)
+                Label::new(words.legend(*kind))
                     .size(LabelSize::XSmall)
                     .color(Color::Muted),
             )
@@ -1568,7 +1589,11 @@ mod tests {
             json!([]),
         );
         let link = |from: &str, to: &str| {
-            let found = meaning(view.item(from).unwrap(), view.item(to).unwrap());
+            let found = meaning(
+                view.item(from).unwrap(),
+                view.item(to).unwrap(),
+                Words::ALL[0],
+            );
             found.map(|(kind, from, to)| (kind, from.to_string(), to.to_string()))
         };
         let derive = Ok((LinkKind::Derive, "N-1".into(), "R-1".into()));

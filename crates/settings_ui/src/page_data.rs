@@ -7338,9 +7338,45 @@ fn engineering_page() -> SettingsPage {
         ]
     }
 
+    fn systems_engineering_section() -> [SettingsPageItem; 2] {
+        [
+            SettingsPageItem::SectionHeader("Systems Engineering"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Words",
+                description: "The words and symbols on the screen, such as Part or Block. The files stay SysML v2.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("systems_engineering.words"),
+                    pick: |settings_content| {
+                        settings_content
+                            .systems_engineering
+                            .as_ref()?
+                            .words
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .systems_engineering
+                            .get_or_insert_default()
+                            .words = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    should_do_titlecase: Some(false),
+                    ..Default::default()
+                })),
+                files: USER,
+            }),
+        ]
+    }
+
     SettingsPage {
         title: "Engineering",
-        items: concat_sections![agents_section(), mechanical_cad_section()],
+        items: concat_sections![
+            agents_section(),
+            mechanical_cad_section(),
+            systems_engineering_section(),
+        ],
     }
 }
 

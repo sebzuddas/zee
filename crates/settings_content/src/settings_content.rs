@@ -414,6 +414,9 @@ pub struct SettingsContent {
     /// The settings for Mechanical CAD.
     pub mechanical_cad: Option<MechanicalCadSettingsContent>,
 
+    /// The settings for Systems Engineering.
+    pub systems_engineering: Option<SystemsEngineeringSettingsContent>,
+
     /// The settings for the markdown preview.
     pub markdown_preview: Option<MarkdownPreviewSettingsContent>,
 
@@ -583,7 +586,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
-        global_lsp_settings, image_viewer, markdown_preview, engineering_agents, mechanical_cad, repl, helix_mode, hide_mouse,
+        global_lsp_settings, image_viewer, markdown_preview, engineering_agents, mechanical_cad, systems_engineering, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
         node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
         title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
@@ -1680,6 +1683,43 @@ pub struct MechanicalCadSettingsContent {
     ///
     /// Default: true
     pub iso_threads: Option<bool>,
+}
+
+/// The settings for Systems Engineering.
+#[with_fallible_options]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
+pub struct SystemsEngineeringSettingsContent {
+    /// The words and symbols on the screen. The files stay SysML v2.
+    ///
+    /// Default: "plain"
+    pub words: Option<SystemWords>,
+}
+
+#[with_fallible_options]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    Default,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemWords {
+    #[default]
+    Plain,
+    /// The words of SysML v2.
+    #[strum(serialize = "SysML v2")]
+    SysmlV2,
+    /// The words of SysML 1, such as block.
+    #[strum(serialize = "SysML v1")]
+    SysmlV1,
 }
 
 #[with_fallible_options]

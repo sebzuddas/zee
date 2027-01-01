@@ -9,6 +9,7 @@ mod link;
 mod system_view;
 mod systems_canvas;
 mod table;
+mod words;
 
 use std::sync::Arc;
 
