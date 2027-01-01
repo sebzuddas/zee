@@ -1,6 +1,7 @@
 //! Designs that are open without a tab, for agents.
 
 use std::{
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -13,6 +14,7 @@ use gpui::{
     PromptLevel, Subscription, Task, WeakEntity, Window,
 };
 use project::{Project, ProjectPath};
+use serde_json::Value;
 use workspace::Workspace;
 
 use crate::{CreateDesign, Design, Discipline, Jobs, design::Opener};
@@ -255,6 +257,42 @@ pub async fn open_in_background(
             .with_context(|| format!("No workbench opens {}.", path.path.as_unix_str()))
     })?;
     open_with(project, path, opener.into(), cx).await
+}
+
+/// Changes a design that may have no tab. Then nobody would see that it has changes
+/// to save, so it is saved as well, unless it had some before.
+pub async fn run_in_background(
+    project: &Entity<Project>,
+    session: &Entity<EngineSession>,
+    abs_path: &Path,
+    command: &str,
+    arguments: Value,
+    cx: &mut AsyncApp,
+) -> Result<Value> {
+    let is_hidden_and_saved = cx.update(|cx| {
+        let project_path = project
+            .read(cx)
+            .project_path_for_absolute_path(abs_path, cx);
+        if !session.read(cx).has_unsaved_changes()
+            && let Some(path) = project_path
+        {
+            // Text with unsaved changes would be lost.
+            drop(project.update(cx, |project, cx| project.reserve_local_edit(&path, cx))?);
+        }
+        let designs = BackgroundDesigns::global(cx).read(cx);
+        let hidden = designs.of_project(project, cx);
+        let is_hidden = hidden
+            .iter()
+            .any(|it| it.read(cx).session() == Some(session));
+        anyhow::Ok(is_hidden && !session.read(cx).has_unsaved_changes())
+    })?;
+    let done = session.update(cx, |session, cx| session.run(command, arguments, cx));
+    let reply = done.await?;
+    if is_hidden_and_saved {
+        let saved = session.update(cx, |session, cx| session.save(SaveMode::Unfinished, cx));
+        saved.await?;
+    }
+    Ok(reply)
 }
 
 /// Whether a workbench opens files with this extension.

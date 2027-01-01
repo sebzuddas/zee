@@ -4406,7 +4406,12 @@ fn default_render_tab_bar_buttons(
                                 .when_some(new_document, |menu, (label, action)| {
                                     menu.action(label, action)
                                 })
-                                .action(open_file, ToggleFileFinder::default().boxed_clone());
+                                .when(kind.opens_files(), |menu| {
+                                    menu.action(
+                                        open_file,
+                                        ToggleFileFinder::default().boxed_clone(),
+                                    )
+                                });
                         }
                         menu.action("New File", NewFile.boxed_clone())
                             .action("Open File", ToggleFileFinder::default().boxed_clone())

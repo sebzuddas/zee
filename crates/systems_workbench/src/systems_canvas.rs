@@ -9,7 +9,7 @@ use editor::{Editor, EditorEvent};
 use engineering_engine::{DesignDocument, Problem};
 use engineering_workbench::{
     Design, DesignEvent, Discipline, MenuChoice, PlacedMenu, SelectedItem, Tool, ToolButton,
-    WorkbenchCanvas, add_to_agent, choose_file,
+    WorkbenchCanvas, add_task, add_to_agent, choose_file,
 };
 use fs::Fs;
 use gpui::{
@@ -638,6 +638,9 @@ impl SystemsCanvas {
             this.ask_to_delete(deleted.clone(), cx);
         });
         let mut choices = Vec::from_iter(go);
+        if item.is_some_and(|it| it.kind != ItemKind::Port) {
+            choices.push(add_task(&self.focus_handle));
+        }
         choices.push(add_to_agent(&self.focus_handle));
         choices.push(delete);
         choices

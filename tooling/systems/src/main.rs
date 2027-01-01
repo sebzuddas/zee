@@ -4,6 +4,7 @@
 //! It reads JSON-RPC requests from its input, one in each line, and answers them in
 //! order.
 
+mod breakdown;
 mod draft;
 mod evidence;
 mod files;

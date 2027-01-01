@@ -3,7 +3,7 @@
 
 use engineering_engine::HistoryStep;
 use engineering_workbench::{
-    MenuChoice, PlacedMenu, ZoomToFit, add_to_agent,
+    MenuChoice, PlacedMenu, ZoomToFit, add_task, add_to_agent,
     camera::{Camera, Plane, dot, subtract},
     link_to_requirement,
 };
@@ -108,6 +108,7 @@ impl PartCanvas {
                     vec![
                         add_to_agent(&self.focus_handle),
                         link_to_requirement(&self.focus_handle),
+                        add_task(&self.focus_handle),
                     ],
                 );
             }

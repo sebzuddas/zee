@@ -1317,6 +1317,9 @@ impl ProjectPanel {
             let linked_file = design_file.clone();
             let can_link = !is_dir
                 && engineering_workbench::can_link_file(&linked_file, self.project.read(cx), cx);
+            let task_file = design_file.clone();
+            let can_have_task =
+                !is_dir && is_local && engineering_workbench::TaskKeeper::get(cx).is_some();
             let project = self.project.clone();
             let design_path = project_path.clone();
             let this = cx.weak_entity();
@@ -1351,11 +1354,18 @@ impl ProjectPanel {
                 } else {
                     menu
                 };
-                let menu = if has_own_entries || has_designs || is_design || can_link {
-                    menu.separator()
+                let menu = if can_have_task {
+                    let workspace = self.workspace.clone();
+                    engineering_workbench::add_file_task(menu, task_file, workspace)
                 } else {
                     menu
                 };
+                let menu =
+                    if has_own_entries || has_designs || is_design || can_link || can_have_task {
+                        menu.separator()
+                    } else {
+                        menu
+                    };
                 menu.map(|menu| {
                     if is_read_only {
                         menu.when(is_markdown, |menu| {

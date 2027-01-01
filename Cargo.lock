@@ -15048,6 +15048,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "project_tasks"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "db",
+ "editor",
+ "engineering_engine",
+ "engineering_workbench",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "language",
+ "log",
+ "menu",
+ "project",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "settings",
+ "systems_workbench",
+ "tempfile",
+ "theme",
+ "theme_settings",
+ "time",
+ "ui",
+ "util",
+ "workspace",
+ "worktree",
+]
+
+[[package]]
 name = "prometheus"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23650,6 +23683,7 @@ dependencies = [
  "project_bookmarks",
  "project_panel",
  "project_symbols",
+ "project_tasks",
  "proto",
  "rayon",
  "recent_projects",

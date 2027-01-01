@@ -1252,6 +1252,8 @@ pub struct Workbench {
     pub new_document: Option<(&'static str, fn() -> Box<dyn Action>)>,
     /// Offers to make something new of two files.
     pub combine: Option<CombineFiles>,
+    /// Shows a workbench that belongs to the whole project and opens no files.
+    pub start: Option<fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>,
 }
 
 /// Takes the project, the file that a person dropped, and the one it fell on.
@@ -5459,6 +5461,34 @@ impl Workspace {
         self.open_path(path, Some(pane), true, window, cx)
     }
 
+    /// Shows the tab of a workbench that belongs to the whole project, or opens one.
+    pub fn show_workbench(
+        &mut self,
+        kind: WorkbenchKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shown) = self.active_workbench_pane().upgrade() else {
+            return;
+        };
+        let tabs = self.workbench_tabs_for(&shown);
+        let open = tabs
+            .iter()
+            .find(|tab| tab.read(cx).workbench_kind() == kind);
+        if let Some(id) = open.map(Entity::entity_id) {
+            self.activate_workbench_tab(&shown, id, window, cx);
+            if let Some(start) = registered_workbench(kind, cx).and_then(|it| it.start) {
+                start(self, window, cx);
+            }
+            return;
+        }
+        if shown.read(cx).workbench_kind() != WorkbenchKind::Picker {
+            self.open_workbench_tab(&shown, window, cx);
+        }
+        let picker = self.active_workbench_pane().upgrade().unwrap_or(shown);
+        self.choose_workbench(&picker, kind, window, cx);
+    }
+
     pub fn choose_workbench(
         &mut self,
         pane: &Entity<Pane>,
@@ -5475,6 +5505,9 @@ impl Workspace {
             cx.notify();
         });
         self.set_active_pane(pane, window, cx);
+        if let Some(start) = registered_workbench(kind, cx).and_then(|it| it.start) {
+            start(self, window, cx);
+        }
         self.serialize_workspace(window, cx);
     }
 
@@ -21140,6 +21173,7 @@ mod tests {
                         },
                         new_document: None,
                         combine: None,
+                        start: None,
                     },
                     cx,
                 )
@@ -21183,6 +21217,7 @@ mod tests {
                         open: |_, _, _, cx| Box::new(cx.new(TestItem::new)),
                         new_document: None,
                         combine: None,
+                        start: None,
                     },
                     cx,
                 );
@@ -21258,6 +21293,7 @@ mod tests {
                     open,
                     new_document: None,
                     combine: None,
+                    start: None,
                 };
                 register_workbench(WorkbenchKind::ElectricalCad, workbench, cx);
             });

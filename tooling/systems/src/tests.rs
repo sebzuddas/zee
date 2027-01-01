@@ -1247,3 +1247,108 @@ fn test_validations_from_before_levels_stay_valid() {
     // As the version without levels wrote it.
     assert!(results.contains("N-1 = \"463e760d8ed40fe1\""), "{results}");
 }
+
+#[test]
+fn test_the_work_follows_the_parts() {
+    let mut session = Session::new("");
+    let part = |title: &str, parent: Option<&str>| json!({ "kind": "part", "title": title, "parent": parent });
+    session.ask("add_item", part("controller", None));
+    session.ask("add_item", part("case", Some("controller")));
+    session.ask("add_item", part("lid", Some("controller.case")));
+    let shown = |session: &mut Session| {
+        let breakdown = session.ask("breakdown", json!({}));
+        let elements = breakdown["elements"].as_array().unwrap();
+        let elements = elements.iter().map(|it| {
+            let gone = if it["is_gone"] == true { " (gone)" } else { "" };
+            format!(
+                "{} {}{gone}",
+                it["number"].as_str().unwrap(),
+                it["title"].as_str().unwrap()
+            )
+        });
+        elements.collect::<Vec<_>>()
+    };
+    let id = |session: &mut Session, title: &str| {
+        let breakdown = session.ask("breakdown", json!({}));
+        let elements = breakdown["elements"].as_array().unwrap();
+        let found = elements.iter().find(|it| it["title"] == title).unwrap();
+        found["id"].as_str().unwrap().to_owned()
+    };
+    assert!(shown(&mut session).is_empty());
+    session.ask("generate_breakdown", json!({}));
+    let whole = [
+        "1 Project Management",
+        "2 Systems Engineering",
+        "3 controller",
+        "3.1 case",
+        "3.1.1 lid",
+        "4 Integration",
+        "5 Testing",
+    ];
+    assert_eq!(shown(&mut session), whole);
+    session.ask("undo", json!({}));
+    assert!(shown(&mut session).is_empty());
+    session.ask("redo", json!({}));
+
+    // A new part is missing until the person adds it.
+    session.ask("add_item", part("board", Some("controller")));
+    assert_eq!(
+        session.ask("breakdown", json!({}))["missing"],
+        json!(["controller.board"])
+    );
+    session.ask("generate_breakdown", json!({}));
+    assert!(shown(&mut session).contains(&"3.2 board".to_owned()));
+
+    // Names last, and follow a part that gets another name.
+    let case = id(&mut session, "case");
+    session.ask(
+        "set_title",
+        json!({ "key": "controller", "title": "regulator" }),
+    );
+    session.ask(
+        "set_title",
+        json!({ "key": "regulator.case", "title": "box" }),
+    );
+    assert_eq!(id(&mut session, "box"), case);
+    assert!(shown(&mut session).contains(&"3.1.1 lid".to_owned()));
+
+    // Own work can be split and moved, but not into itself.
+    let print = session.ask(
+        "add_element",
+        json!({ "title": "Print it", "parent": case }),
+    );
+    let print = print["id"].as_str().unwrap().to_owned();
+    session.ask(
+        "move_element",
+        json!({ "id": print, "parent": case, "index": 0 }),
+    );
+    assert!(shown(&mut session).contains(&"3.1.1 Print it".to_owned()));
+    let refused = session.refused("move_element", json!({ "id": case, "parent": print }));
+    assert!(refused.contains("below itself"), "{refused}");
+
+    // The element of a part that is deleted stays until the person decides.
+    session.ask(
+        "delete_item",
+        json!({ "key": "regulator.box.lid", "with_links": true }),
+    );
+    assert!(shown(&mut session).contains(&"3.1.2 lid (gone)".to_owned()));
+    let lid = id(&mut session, "lid");
+    session.ask("keep_element", json!({ "id": lid }));
+    assert!(shown(&mut session).contains(&"3.1.2 lid".to_owned()));
+    session.ask("remove_element", json!({ "id": case }));
+    let now = shown(&mut session);
+    assert_eq!(
+        now[2..6],
+        ["3 regulator", "3.1 Print it", "3.2 lid", "3.3 board"]
+    );
+
+    session.ask("save", json!({}));
+    assert!(
+        session
+            .file("bracket.system/wbs.toml")
+            .contains("regulator.board")
+    );
+    let mut session = session.open_again();
+    assert_eq!(shown(&mut session), now);
+    session.assert_sound();
+}

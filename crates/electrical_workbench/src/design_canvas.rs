@@ -7,8 +7,8 @@ use anyhow::{Result, anyhow};
 use engineering_engine::{DesignDocument, EngineSession, Problem, kelvin::Kelvin};
 use engineering_workbench::{
     Design, DesignEvent, Discipline, Extent, MenuChoice, PlacedMenu, Reading, SelectedItem, Tool,
-    ToolButton, Viewport, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit, add_to_agent, canvas_error,
-    link_to_requirement, middle,
+    ToolButton, Viewport, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit, add_task, add_to_agent,
+    canvas_error, link_to_requirement, middle,
 };
 use gpui::{
     Bounds, ClickEvent, DismissEvent, Entity, FocusHandle, Focusable, MouseButton, MouseMoveEvent,
@@ -320,6 +320,7 @@ impl DesignCanvas {
                     vec![vec![
                         add_to_agent(&self.focus_handle),
                         link_to_requirement(&self.focus_handle),
+                        add_task(&self.focus_handle),
                     ]],
                     position,
                     self.focus_handle.clone(),

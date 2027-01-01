@@ -12,6 +12,7 @@ use language::Capability;
 use project::{Project, ProjectEntryId, ProjectPath};
 use serde_json::Value;
 use ui::{CommonAnimationExt as _, Tooltip, prelude::*};
+use util::ResultExt as _;
 use workspace::{
     CombineFiles, Item, ItemNavHistory, OpenOptions, Pane, SaveIntent, Workspace,
     item::{DesignItem, ItemBufferKind, ItemEvent, ItemHandle, SaveOptions},
@@ -19,8 +20,9 @@ use workspace::{
 use zed_actions::agent::AddSelectionToThread;
 
 use crate::{
-    BackgroundDesigns, Design, DesignEvent, Discipline, LinkTarget, LinkToRequirement, MenuChoice,
-    PlacedMenu, Reading, RequirementKeeper, Tool, ToolButton, open_files, side_panel::SidePanel,
+    AddTask, BackgroundDesigns, Design, DesignEvent, Discipline, LinkTarget, LinkToRequirement,
+    MenuChoice, PlacedMenu, Reading, RequirementKeeper, TaskKeeper, TaskTarget, Tool, ToolButton,
+    open_files, side_panel::SidePanel,
 };
 
 const PANEL_WIDTH: Pixels = px(260.);
@@ -136,6 +138,12 @@ pub trait WorkbenchCanvas: Render + Sized {
     /// What is selected, for an agent. The engine is asked, so that the sizes are
     /// those of the design as it is now.
     fn selected_items(&mut self, cx: &mut Context<Self>) -> Task<Result<Vec<SelectedItem>>>;
+
+    /// The whole part that an item is or belongs to, with its reference. Tasks are
+    /// about those. Nothing means the whole file.
+    fn whole_part(item: &SelectedItem) -> Option<(SharedString, Value)> {
+        (!item.reference.is_null()).then(|| (item.name.clone(), item.reference.clone()))
+    }
 
     /// Selects an item again, and tells whether it still exists.
     fn show_item(&mut self, reference: Value, cx: &mut Context<Self>) -> Task<Result<bool>>;
@@ -432,6 +440,27 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
                     reading: item.reading.map(|reading| (session, reading)),
                 };
                 (keeper.link)(target, workspace, window, cx);
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn add_task(&mut self, _: &AddTask, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(TaskKeeper(add)), Some(workspace)) =
+            (TaskKeeper::get(cx), Workspace::for_window(window, cx))
+        else {
+            return;
+        };
+        let abs_path = self.design.read(cx).abs_path().to_path_buf();
+        let items = self
+            .canvas
+            .update(cx, |canvas, cx| canvas.selected_items(cx));
+        cx.spawn_in(window, async move |_, cx| {
+            // A design that cannot say what is selected still has a file.
+            let item = items.await.log_err().and_then(|it| it.into_iter().next());
+            let part = item.as_ref().and_then(C::whole_part);
+            workspace.update_in(cx, |workspace, window, cx| {
+                add(TaskTarget { abs_path, part }, workspace, window, cx);
             })
         })
         .detach_and_log_err(cx);
@@ -1536,6 +1565,7 @@ impl<C: WorkbenchCanvas> Render for WorkbenchView<C> {
             .on_action(cx.listener(Self::toggle_playback))
             .on_action(cx.listener(Self::check_design))
             .on_action(cx.listener(Self::link_to_requirement))
+            .on_action(cx.listener(Self::add_task))
             .on_action(cx.listener(|this, _: &StepHistoryBack, _, cx| this.step_history(-1, cx)))
             .on_action(cx.listener(|this, _: &StepHistoryForward, _, cx| this.step_history(1, cx)))
             .bg(cx.theme().colors().editor_background)

@@ -28,6 +28,7 @@ mod scope;
 mod search_picker;
 mod side_panel;
 mod slider;
+mod tasks;
 mod toolbar;
 mod view_cube;
 mod viewport;
@@ -53,7 +54,7 @@ pub use agent_rules::{
 pub use apply::{Applied, applied_line};
 pub use background::{
     BackgroundDesigns, creator_for, has_workbench, open_in_background, open_with_tool,
-    register_discipline, show,
+    register_discipline, run_in_background, show,
 };
 pub use background_list::{BackgroundButton, OpenAgentTimeline};
 pub use bill_of_materials::{BILL_FOLDER, BillLine, BillOfMaterials, render_bill};
@@ -80,6 +81,7 @@ pub use scope::{Plot, Scope, render_scopes};
 pub use search_picker::{SearchChoice, SearchPicker, search_picker};
 pub use side_panel::PanelButton;
 pub use slider::{SliderMove, slider};
+pub use tasks::{AddTask, TaskKeeper, TaskTarget, add_file_task, add_task};
 pub use toolbar::{MenuChoice, PlacedMenu, Tool, ToolButton, choice_menu};
 pub use view_cube::{ViewCube, render_view_cube};
 pub use viewport::{Extent, Viewport, grid_step, middle};
@@ -112,6 +114,7 @@ pub fn register<C: WorkbenchCanvas, A: Action + Default>(create: CreateDesign, c
             },
             new_document: Some(("New Design…", || Box::new(A::default()))),
             combine: C::COMBINE,
+            start: None,
         },
         cx,
     );

@@ -12,6 +12,7 @@ gaps = [
   "Running the check of a requirement. The person clicks Check.",
   "Moving, removing, and importing blocks of a document, and adding the heading of a part.",
   "Diagrams: moving boxes and pictures of them.",
+  "Tasks and the work breakdown structure: listing, adding, and changing them.",
 ]
 
 [commands]

@@ -30,7 +30,7 @@ Measured on an M1 with 16 GB of memory:
 ## Test the workbench code
 
 ```sh
-script/zee test -p engineering_materials -p engineering_heat -p engineering_engine -p engineering_workbench -p electrical_workbench -p mechanical_workbench -p circuit_workbench -p mechanism_workbench -p study_workbench -p systems_workbench
+script/zee test -p engineering_materials -p engineering_heat -p engineering_engine -p engineering_workbench -p electrical_workbench -p mechanical_workbench -p circuit_workbench -p mechanism_workbench -p study_workbench -p systems_workbench -p project_tasks
 script/zee test -p workspace -p project -p project_panel -p file_finder --lib --test integration
 ```
 
@@ -158,3 +158,11 @@ Other workbenches reach requirements through `RequirementKeeper` in `engineering
 `diagram.rs` arranges a diagram anew each time from the model and from the places in `layout.toml`, which has only the boxes that a person moved. A new kind of diagram is a `DiagramKind` in both programs, with its own arrangement in `Arranged::new`. Zee arranges the boxes itself: `elkrs`, which the SysML engine uses, is a port of ELK, whose license is the EPL-2.0.
 
 Reading the library takes about 0.2 seconds, so a thread has it ready before the next edit. An edit of a small model then takes about 0.03 seconds, and of one with 1,000 requirements about 0.4 seconds.
+
+## Tasks
+
+`project_tasks` is the Tasks workbench. It is not called `tasks`, because Zed has crates for running commands with names like that. `task_store.rs` owns the tasks of a project and everything that changes them. It reads a file again right before it writes it, merges what something else changed in other fields, and refuses if the same field changed. `task_file.rs` changes only the lines of a file that differ, so that unknown fields and comments stay. Keep it that way: Backlog.md and people edit the same files.
+
+`comments.rs` finds `TODO` and `FIXME`. It looks for the words first and parses only the files that have them, because a project can have thousands. Files that git ignores are left out.
+
+The work breakdown structure belongs to the system model, so `zee-systems` keeps it, in `breakdown.rs`. Other workbenches add tasks through `TaskKeeper` in `engineering_workbench`. A canvas says with `whole_part` which part the selection belongs to.

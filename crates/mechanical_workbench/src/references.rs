@@ -325,6 +325,17 @@ impl Part {
     }
 }
 
+/// The body that a reference is, or is on.
+pub(crate) fn body_of(reference: &Value) -> Option<(SharedString, Value)> {
+    let name = match Reference::deserialize(reference).ok()? {
+        Reference::Face { body, .. } | Reference::Edge { body, .. } => body,
+        Reference::Body { name } => name,
+        Reference::Plane { .. } | Reference::Curve { .. } => return None,
+    };
+    let body = Reference::Body { name: name.clone() };
+    Some((name, serde_json::to_value(body).ok()?))
+}
+
 impl PartCanvas {
     pub(crate) fn describe_selection(
         &mut self,

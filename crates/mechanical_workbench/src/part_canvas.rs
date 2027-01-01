@@ -1331,6 +1331,10 @@ impl WorkbenchCanvas for PartCanvas {
         self.tools.needs_panel() || self.is_sculpting() || self.renders.is_open()
     }
 
+    fn whole_part(item: &SelectedItem) -> Option<(SharedString, Value)> {
+        crate::references::body_of(&item.reference)
+    }
+
     fn selected_items(&mut self, cx: &mut Context<Self>) -> Task<Result<Vec<SelectedItem>>> {
         self.describe_selection(cx)
     }

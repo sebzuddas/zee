@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use simulator_kit::{Command, Problem, Result, read, write};
 
 use crate::{
+    breakdown::Breakdown,
     draft::{Draft, PROPOSABLE, Proposal, read_diagrams},
     evidence::{DesignFiles, Evidence, LinkName},
     files::{Disk, Files, fingerprint, read_file, remove, write_whole},
@@ -468,6 +469,37 @@ impl System {
             "read_model" => return self.read_model(),
             "read_document" => return Ok(self.document(read::<Staged>(params)?.stage)),
             "trace" => return self.trace(&read::<Keyed>(params)?.key),
+            "breakdown" => {
+                let Version { files, model } = &self.now;
+                return write(Breakdown::read(files)?.view(model));
+            }
+            "generate_breakdown" => self.change(|it| {
+                it.change_breakdown(|it, model| {
+                    it.generate(model);
+                    Ok(())
+                })
+            })?,
+            "add_element" => {
+                let add = read(params)?;
+                let added = self.change(|it| it.change_breakdown(|it, _| it.add(add)));
+                return Ok(json!({ "id": added? }));
+            }
+            "set_element_title" => {
+                let set = read(params)?;
+                self.change(|it| it.change_breakdown(|it, _| it.set_title(&set)))?;
+            }
+            "move_element" => {
+                let to = read(params)?;
+                self.change(|it| it.change_breakdown(|it, _| it.move_to(to)))?;
+            }
+            "remove_element" => {
+                let id = read(params)?;
+                self.change(|it| it.change_breakdown(|it, _| it.remove(&id)))?;
+            }
+            "keep_element" => {
+                let id = read(params)?;
+                self.change(|it| it.change_breakdown(|it, _| it.keep(&id)))?;
+            }
             "save" => self.save()?,
             "reopen" => self.reopen(read::<Flag>(params)?.is_on)?,
             "recover" => self.recover(read::<Flag>(params)?.is_on)?,

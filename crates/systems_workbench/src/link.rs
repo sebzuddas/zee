@@ -3,10 +3,10 @@
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use anyhow::{Context as _, Result};
-use engineering_engine::{EngineSession, SaveMode};
+use engineering_engine::EngineSession;
 use engineering_workbench::{
-    BackgroundDesigns, LinkTarget, RequirementKeeper, SearchChoice, SearchPicker, numbers_in,
-    open_in_background, search_picker, shown_number,
+    LinkTarget, RequirementKeeper, SearchChoice, SearchPicker, numbers_in, open_in_background,
+    run_in_background, search_picker, shown_number,
 };
 use futures::channel::oneshot;
 use gpui::{
@@ -244,7 +244,15 @@ async fn link_to_chosen(
         "reference": target.reference.map(|it| it.to_string()),
         "measure": measure,
     });
-    add_link(project, &system, link, cx).await?;
+    run_in_background(
+        project,
+        &system.session,
+        &system.abs_path,
+        "link_design",
+        link,
+        cx,
+    )
+    .await?;
     workspace.update_in(cx, |workspace, window, cx| {
         if is_measured {
             // The limits are typed there.
@@ -298,40 +306,6 @@ fn number_name(pointer: &str) -> String {
         Some(unit) => format!("{name} ({unit})"),
         None => name,
     }
-}
-
-async fn add_link(
-    project: &Entity<Project>,
-    system: &OpenSystem,
-    link: serde_json::Value,
-    cx: &mut AsyncApp,
-) -> Result<()> {
-    let session = &system.session;
-    let is_hidden_and_saved = cx.update(|cx| {
-        let path = project
-            .read(cx)
-            .project_path_for_absolute_path(&system.abs_path, cx);
-        if !session.read(cx).has_unsaved_changes()
-            && let Some(path) = path
-        {
-            // Text with unsaved changes would be lost.
-            drop(project.update(cx, |project, cx| project.reserve_local_edit(&path, cx))?);
-        }
-        let designs = BackgroundDesigns::global(cx).read(cx);
-        let hidden = designs.of_project(project, cx);
-        let is_hidden = hidden
-            .iter()
-            .any(|it| it.read(cx).session() == Some(session));
-        anyhow::Ok(is_hidden && !session.read(cx).has_unsaved_changes())
-    })?;
-    let linked = session.update(cx, |session, cx| session.run("link_design", link, cx));
-    linked.await?;
-    if is_hidden_and_saved {
-        // Nobody would see that a system without a tab has changes to save.
-        let saved = session.update(cx, |session, cx| session.save(SaveMode::Unfinished, cx));
-        saved.await?;
-    }
-    Ok(())
 }
 
 fn show(

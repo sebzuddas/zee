@@ -185,7 +185,7 @@ const WORKBENCH_GROUPS: &[WorkbenchGroup] = &[
     WorkbenchGroup {
         title: "Systems",
         key: "systems",
-        kinds: &[WorkbenchKind::SystemsEngineering],
+        kinds: &[WorkbenchKind::SystemsEngineering, WorkbenchKind::Tasks],
         topics: &[],
     },
     WorkbenchGroup {
@@ -279,6 +279,7 @@ pub enum WorkbenchKind {
     PropellerDesign,
     HeatTransfer,
     SystemsEngineering,
+    Tasks,
     Picker,
 }
 
@@ -295,6 +296,7 @@ impl WorkbenchKind {
             Self::PropellerDesign => "Propeller Design",
             Self::HeatTransfer => "Heat Transfer",
             Self::SystemsEngineering => "Systems Engineering",
+            Self::Tasks => "Tasks",
             Self::Picker => "New Tab",
         }
     }
@@ -311,6 +313,7 @@ impl WorkbenchKind {
             Self::PropellerDesign => "propeller-design",
             Self::HeatTransfer => "heat-transfer",
             Self::SystemsEngineering => "systems-engineering",
+            Self::Tasks => "tasks",
             Self::Picker => "picker",
         }
     }
@@ -327,6 +330,7 @@ impl WorkbenchKind {
             "propeller-design" => Self::PropellerDesign,
             "heat-transfer" => Self::HeatTransfer,
             "systems-engineering" => Self::SystemsEngineering,
+            "tasks" => Self::Tasks,
             _ => Self::Picker,
         }
     }
@@ -365,7 +369,7 @@ impl WorkbenchKind {
     /// The files that an engineering engine opens.
     pub(crate) fn extensions(self) -> &'static [&'static str] {
         match self {
-            Self::Programming | Self::Picker => &[],
+            Self::Programming | Self::Tasks | Self::Picker => &[],
             Self::ElectricalCad => &["kicad_sch", "kicad_pcb"],
             Self::MechanicalCad => &["sc", "step", "stp"],
             Self::ElectronicsSimulation => &["circuit"],
@@ -381,7 +385,7 @@ impl WorkbenchKind {
     /// What the menus call a file of the workbench.
     pub(crate) fn document(self) -> &'static str {
         match self {
-            Self::Programming | Self::Picker => "Project",
+            Self::Programming | Self::Tasks | Self::Picker => "Project",
             Self::ElectricalCad => "KiCad",
             Self::MechanicalCad => "Part",
             Self::ElectronicsSimulation => "Circuit",
@@ -392,6 +396,11 @@ impl WorkbenchKind {
             Self::HeatTransfer => "Heat Estimate",
             Self::SystemsEngineering => "System",
         }
+    }
+
+    /// Whether it shows files, and not something of the whole project.
+    pub(crate) fn opens_files(self) -> bool {
+        self != Self::Tasks
     }
 
     /// Whether an engineering engine opens the files, instead of an editor.
@@ -621,6 +630,7 @@ pub(crate) fn render_empty(
                     WorkbenchKind::PropellerDesign => "Open a propeller, or start a new design.",
                     WorkbenchKind::HeatTransfer => "Open a heat estimate, or start a new design.",
                     WorkbenchKind::SystemsEngineering => "Open a system, or start a new one.",
+                    WorkbenchKind::Tasks => "See what there is to do in this project.",
                     _ => "Open a project file or start an untitled file.",
                 })
                 .color(Color::Muted),
@@ -628,13 +638,13 @@ pub(crate) fn render_empty(
             .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        Button::new("workbench-open-file", "Open File…")
-                            .tab_index(0isize)
-                            .style(ButtonStyle::Outlined)
-                            .on_click({
-                                let pane = pane.clone();
-                                move |_, window, cx| {
+                    .when(kind.opens_files(), |row| {
+                        let pane = pane.clone();
+                        row.child(
+                            Button::new("workbench-open-file", "Open File…")
+                                .tab_index(0isize)
+                                .style(ButtonStyle::Outlined)
+                                .on_click(move |_, window, cx| {
                                     if let Some(pane) = pane.upgrade() {
                                         window.focus(&pane.focus_handle(cx), cx);
                                         window.dispatch_action(
@@ -642,9 +652,9 @@ pub(crate) fn render_empty(
                                             cx,
                                         );
                                     }
-                                }
-                            }),
-                    )
+                                }),
+                        )
+                    })
                     .when_some(new_document, |row, (label, action)| {
                         let pane = pane.clone();
                         row.child(

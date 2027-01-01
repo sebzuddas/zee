@@ -8,6 +8,7 @@ use serde_json::Value;
 use simulator_kit::{Result, read};
 
 use crate::{
+    breakdown::Breakdown,
     evidence::{DesignFiles, DesignLink, Evidence, RecordResult, Validate, without_nulls},
     files::{Files, LAYOUT, PROPOSALS, page_name},
     model::{Engine, Item, Kind, LinkKind, Method, Model, NewRequirement, Stage, one_paragraph},
@@ -658,6 +659,10 @@ impl<'a> Draft<'a> {
             it.rename(renamed);
             Ok(())
         })?;
+        self.change_breakdown(|it, _| {
+            it.rename(renamed);
+            Ok(())
+        })?;
         self.rename_in_diagrams(renamed)?;
         Ok(new)
     }
@@ -778,6 +783,16 @@ impl<'a> Draft<'a> {
         let mut evidence = Evidence::read(&self.files)?;
         evidence.record(record, &self.model, self.folder, designs)?;
         evidence.write(&mut self.files)
+    }
+
+    pub fn change_breakdown<T>(
+        &mut self,
+        change: impl FnOnce(&mut Breakdown, &Model) -> Result<T>,
+    ) -> Result<T> {
+        let mut breakdown = Breakdown::read(&self.files)?;
+        let changed = change(&mut breakdown, &self.model)?;
+        breakdown.write(&mut self.files)?;
+        Ok(changed)
     }
 
     pub fn validate(&mut self, by: Validate) -> Result<()> {

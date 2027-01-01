@@ -14261,6 +14261,13 @@ async fn test_files_are_linked_to_requirements(cx: &mut gpui::TestAppContext) {
     });
     assert!(offers("notes.txt", cx));
     assert!(!offers("system.sysml", cx));
+    let offers_task = |cx: &mut VisualTestContext| {
+        offers("notes.txt", cx);
+        cx.debug_bounds("MENU_ITEM-Add Task…").is_some()
+    };
+    assert!(!offers_task(cx), "nothing keeps tasks yet");
+    cx.update(|_, cx| engineering_workbench::TaskKeeper(|_, _, _, _| {}).register(cx));
+    assert!(offers_task(cx));
 }
 
 #[gpui::test]
@@ -14330,6 +14337,7 @@ async fn test_a_project_file_lists_designs(cx: &mut gpui::TestAppContext) {
                 open: |_, _, _, cx| Box::new(cx.new(workspace::item::test::TestItem::new)),
                 new_document: None,
                 combine: None,
+                start: None,
             },
             cx,
         )

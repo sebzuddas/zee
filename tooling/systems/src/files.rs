@@ -17,6 +17,7 @@ use crate::model::Stage;
 pub const LAYOUT: &str = "layout.toml";
 pub const PROPOSALS: &str = "proposals.toml";
 pub const RESULTS: &str = "results.toml";
+pub const BREAKDOWN: &str = "wbs.toml";
 
 pub fn page_name(stage: Stage) -> &'static str {
     match stage {
@@ -101,7 +102,7 @@ impl Disk {
 
     fn names() -> impl Iterator<Item = &'static str> {
         let pages = Stage::ALL.into_iter().map(page_name);
-        pages.chain([LAYOUT, RESULTS, PROPOSALS])
+        pages.chain([LAYOUT, RESULTS, PROPOSALS, BREAKDOWN])
     }
 
     fn stamps_now(&self) -> Vec<Option<Stamp>> {

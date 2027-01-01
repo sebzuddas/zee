@@ -13,7 +13,8 @@ use serde_json::{Map, Value, json};
 use ui::{Checkbox, ContextMenu, PopoverMenu, ToggleState, Tooltip, prelude::*};
 
 use crate::{
-    Design, FieldEditor, PlacedMenu, SliderMove, add_to_agent, editable_value, link_to_requirement,
+    Design, FieldEditor, PlacedMenu, SliderMove, add_task, add_to_agent, editable_value,
+    link_to_requirement,
     scope::{SCOPE_HEIGHT, Scope, ScopeCursor},
     slider,
 };
@@ -185,6 +186,7 @@ pub trait LiveCanvas: Sized + 'static {
             vec![vec![
                 add_to_agent(&focus_handle),
                 link_to_requirement(&focus_handle),
+                add_task(&focus_handle),
             ]],
             position,
             focus_handle,
