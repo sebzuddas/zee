@@ -16,7 +16,7 @@ pub(crate) struct Words(pub SystemWords);
 impl Settings for Words {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         let content = content.systems_engineering.clone().unwrap_or_default();
-        Self(content.words.unwrap_or_default())
+        Self(content.language.unwrap_or_default())
     }
 }
 

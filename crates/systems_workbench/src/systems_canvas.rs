@@ -909,14 +909,14 @@ impl WorkbenchCanvas for SystemsCanvas {
                 let fs = <dyn Fs>::global(cx);
                 update_settings_file(fs, cx, move |content, _| {
                     let content = content.systems_engineering.get_or_insert_default();
-                    content.words = Some(words.0);
+                    content.language = Some(words.0);
                 });
             };
             Self::choice(words.name(), cx, choose).on(words == now)
         });
         let words = Tool::Menu {
-            id: "words",
-            label: format!("Words: {}", now.name()).into(),
+            id: "language",
+            label: format!("Language: {}", now.name()).into(),
             choices: words.into(),
         };
         vec![
@@ -1156,7 +1156,7 @@ mod tests {
             <SettingsStore as gpui::UpdateGlobal>::update_global(cx, |store, cx| {
                 store.update_user_settings(cx, |content| {
                     let content = content.systems_engineering.get_or_insert_default();
-                    content.words = Some(words);
+                    content.language = Some(words);
                 });
             });
         });

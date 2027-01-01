@@ -7342,23 +7342,23 @@ fn engineering_page() -> SettingsPage {
         [
             SettingsPageItem::SectionHeader("Systems Engineering"),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Words",
-                description: "The words and symbols on the screen, such as Part or Block. The files stay SysML v2.",
+                title: "Language",
+                description: "The language of the words and symbols on the screen, such as Part or Block. The files stay SysML v2.",
                 field: Box::new(SettingField {
                     organization_override: None,
-                    json_path: Some("systems_engineering.words"),
+                    json_path: Some("systems_engineering.language"),
                     pick: |settings_content| {
                         settings_content
                             .systems_engineering
                             .as_ref()?
-                            .words
+                            .language
                             .as_ref()
                     },
                     write: |settings_content, value, _| {
                         settings_content
                             .systems_engineering
                             .get_or_insert_default()
-                            .words = value;
+                            .language = value;
                     },
                 }),
                 metadata: Some(Box::new(SettingsFieldMetadata {

@@ -152,9 +152,9 @@
   },
   // Systems Engineering settings
   "systems_engineering": {
-    // The words and symbols on the screen: "plain", "sysml_v2", or "sysml_v1".
+    // The language of the words and symbols on the screen: "plain", "sysml_v2", or "sysml_v1".
     // The files stay SysML v2.
-    "words": "plain",
+    "language": "plain",
   },
   // Markdown preview settings
   "markdown_preview": {

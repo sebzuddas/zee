@@ -1689,10 +1689,10 @@ pub struct MechanicalCadSettingsContent {
 #[with_fallible_options]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
 pub struct SystemsEngineeringSettingsContent {
-    /// The words and symbols on the screen. The files stay SysML v2.
+    /// The language of the words and symbols on the screen. The files stay SysML v2.
     ///
     /// Default: "plain"
-    pub words: Option<SystemWords>,
+    pub language: Option<SystemWords>,
 }
 
 #[with_fallible_options]
