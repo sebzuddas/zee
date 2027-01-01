@@ -5,8 +5,9 @@ use serde_json::{Value, json};
 use ui::{Divider, Tooltip, prelude::*};
 
 use crate::{
+    diagram::DiagramId,
     system_view::{Item, ItemKind, LinkKind, Proposal, Stage, SystemView},
-    systems_canvas::{Field, Place, SystemsCanvas},
+    systems_canvas::{Field, Page, Place, SystemsCanvas},
     words::Words,
 };
 
@@ -130,7 +131,7 @@ impl SystemsCanvas {
         let words = Words::now(cx);
         let key = &item.key;
         let stage = item.stage.map_or("", Stage::title);
-        let is_part = item.kind == ItemKind::Part;
+        let is_named = item.kind.is_named();
         let title = item.title.clone().unwrap_or_default();
         let field = |field, text: SharedString, hint, cx: &mut Context<Self>| {
             self.render_field(key, field, Place::Panel, text, hint, cx)
@@ -157,8 +158,42 @@ impl SystemsCanvas {
                     ),
             )
             .child(section("Name").child(title))
-            .child(section(if is_part { "Description" } else { "Statement" }).child(statement));
-        if is_part {
+            .child(section(if is_named { "Description" } else { "Statement" }).child(statement));
+        if item.kind == ItemKind::Port || item.kind == ItemKind::Interface {
+            let ends = view.ends(key).into_iter();
+            let mut joined: Vec<_> = ends.flat_map(|(from, to)| [from, to]).cloned().collect();
+            let links = view.links.iter();
+            let links = links.filter(|it| it.from == *key || it.to == *key);
+            joined.extend(links.map(|link| {
+                let other = if link.from == *key {
+                    &link.to
+                } else {
+                    &link.from
+                };
+                link.interface.as_ref().unwrap_or(other).clone()
+            }));
+            let hint = joined.is_empty().then(|| {
+                small("Drag from it to another port in the diagram.").color(Color::Placeholder)
+            });
+            let parent = item.parent.clone();
+            details = details
+                .children(
+                    parent.map(|it| section("Belongs To").child(self.chips([it], "owner", cx))),
+                )
+                .child(
+                    section("Joins")
+                        .child(self.chips(joined, "joined", cx))
+                        .children(hint),
+                );
+        }
+        if item.kind.is_built() {
+            let about = view.items.iter();
+            let about = about.filter(|it| it.about.as_ref() == Some(key));
+            let about: Vec<_> = about.map(|it| it.key.clone()).collect();
+            if !about.is_empty() {
+                let chips = self.chips(about, "about", cx);
+                details = details.child(section("Requirements About It").child(chips));
+            }
             let open: Vec<_> = self.others(view, |it| it.kind == ItemKind::Requirement);
             details = details.child(self.render_links(
                 words.fulfils(),
@@ -170,7 +205,28 @@ impl SystemsCanvas {
                 cx,
             ));
         }
+        if item.kind == ItemKind::Part {
+            let ports = view.items.iter().filter(|it| it.kind == ItemKind::Port);
+            let ports = ports.filter(|it| it.parent.as_ref() == Some(key));
+            let ports: Vec<_> = ports.map(|it| it.key.clone()).collect();
+            let (owner, page) = (key.clone(), DiagramId::showing(item, view));
+            let add = Button::new("add-port", "Port")
+                .label_size(LabelSize::Small)
+                .start_icon(Icon::new(IconName::Plus).size(IconSize::XSmall))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // Its name is typed beside it.
+                    this.show_page(Page::Diagram(page.clone()), cx);
+                    this.add_box(ItemKind::Port, Some(owner.clone()), cx);
+                }));
+            let add = div().debug_selector(|| "add-port".into()).child(add);
+            details = details.child(
+                section("Ports")
+                    .child(self.chips(ports, "port", cx))
+                    .child(h_flex().child(add)),
+            );
+        }
         if item.kind == ItemKind::Requirement {
+            details = details.child(self.render_about(item, view, cx));
             let affected = view.affected(key);
             let is_origin = |it: &Item| {
                 let is_kind = matches!(it.kind, ItemKind::Need | ItemKind::Requirement);
@@ -192,10 +248,12 @@ impl SystemsCanvas {
                     "part",
                     words.missing_part(),
                     view.sources(LinkKind::Satisfy, key),
-                    self.others(view, |it| it.kind == ItemKind::Part),
+                    self.others(view, |it| it.kind.is_built()),
                     |other| (LinkKind::Satisfy, other, key.clone()),
                     cx,
                 ));
+        }
+        if !is_named && item.kind != ItemKind::Check {
             let criterion = view.check_of(key).map(|it| it.statement.clone());
             let criterion = field(
                 Field::Criterion,
@@ -212,21 +270,42 @@ impl SystemsCanvas {
         if matches!(item.kind, ItemKind::Part | ItemKind::Requirement) {
             details = details.child(self.render_designs(key, view, cx));
         }
-        if item.kind == ItemKind::Requirement {
+        if !is_named && item.kind != ItemKind::Check {
             details = details.child(self.render_result(key, view, cx));
         }
         let affected = view.affected(key);
-        if !is_part && !affected.is_empty() {
-            let chips = affected
-                .into_iter()
-                .map(|it| self.render_chip(it, "affected", cx));
-            details = details.child(
-                section("A Change Affects").child(h_flex().flex_wrap().gap_1().children(chips)),
-            );
+        if !is_named && !affected.is_empty() {
+            let chips = self.chips(affected, "affected", cx);
+            details = details.child(section("A Change Affects").child(chips));
         }
         details
             .child(self.render_delete(key, view, cx))
             .into_any_element()
+    }
+
+    /// Chooses the part or interface that a requirement is about.
+    fn render_about(&self, item: &Item, view: &SystemView, cx: &mut Context<Self>) -> Div {
+        const WHOLE: &str = "The Whole System";
+        let choice = |label: SharedString, about: Option<&SharedString>| {
+            let arguments = json!({ "key": item.key, "about": about });
+            let choice = Self::change_choice(label, "set_about", arguments, cx);
+            choice.on(item.about.as_ref() == about)
+        };
+        let built = view.items.iter().filter(|it| it.kind.is_built());
+        let mut choices = vec![choice(WHOLE.into(), None)];
+        choices.extend(built.map(|it| choice(it.key.clone(), Some(&it.key))));
+        let about = item.about.clone().unwrap_or(WHOLE.into());
+        section("About").child(h_flex().child(choice_menu("about", about, choices)))
+    }
+
+    fn chips(
+        &self,
+        keys: impl IntoIterator<Item = SharedString>,
+        group: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let chips = keys.into_iter().map(|it| self.render_chip(it, group, cx));
+        h_flex().flex_wrap().gap_1().children(chips)
     }
 
     fn others(&self, view: &SystemView, is_wanted: impl Fn(&Item) -> bool) -> Vec<Item> {
@@ -235,7 +314,7 @@ impl SystemsCanvas {
     }
 
     /// An item that a click shows.
-    fn render_chip(
+    pub(crate) fn render_chip(
         &self,
         key: SharedString,
         group: &'static str,

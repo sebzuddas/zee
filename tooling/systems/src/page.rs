@@ -6,7 +6,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 use simulator_kit::Result;
 
-use crate::model::{Item, Model, Stage, one_paragraph};
+use crate::model::{Item, Kind, Model, Stage, one_paragraph};
 
 const MARK: &str = "<!-- zee:";
 const MARK_END: &str = "-->";
@@ -36,6 +36,9 @@ pub struct Block {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
+    /// The part or interface that the section below a heading is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
     #[serde(skip)]
     range: Range<usize>,
 }
@@ -48,7 +51,17 @@ impl Block {
             level: (kind == BlockKind::Heading).then_some(level),
             text: text.trim().into(),
             item: None,
+            part: None,
             range: 0..0,
+        }
+    }
+
+    /// A heading over the requirements of a part.
+    pub fn of_part(part: &Item, level: Option<usize>) -> Self {
+        let name = part.title.as_ref().unwrap_or(&part.key);
+        Self {
+            part: Some(part.key.clone()),
+            ..Self::new(BlockKind::Heading, level, name)
         }
     }
 
@@ -64,7 +77,11 @@ impl Block {
         match self.kind {
             BlockKind::Heading => {
                 let signs = "#".repeat(self.level.unwrap_or(2));
-                format!("{signs} {}", one_paragraph(text))
+                let line = format!("{signs} {}", one_paragraph(text));
+                match &self.part {
+                    Some(part) => format!("{line} {MARK}part {part} {MARK_END}"),
+                    None => line,
+                }
             }
             BlockKind::Item => {
                 let key = self.item.as_deref().unwrap_or_default();
@@ -115,6 +132,13 @@ fn read_line(line: &str) -> Option<Block> {
                 Block {
                     item: Some(key.into()),
                     ..Block::new(BlockKind::Item, None, text)
+                }
+            }
+            Some(("part", key)) => {
+                let (level, text) = heading(text)?;
+                Block {
+                    part: Some(key.into()),
+                    ..Block::new(BlockKind::Heading, Some(level), text)
                 }
             }
             // Its text says which kind of diagram it is, and of what.
@@ -230,11 +254,50 @@ pub fn replaced(text: &str, index: usize, block: &Block) -> Result<String> {
     Ok(text)
 }
 
-/// Moves a block so that it has another number afterwards.
+/// What a block at this place is about: the nearest heading over it that stands for a
+/// part, unless another heading has ended that section.
+pub fn about(blocks: &[Block], index: usize) -> Option<&String> {
+    let mut level = usize::MAX;
+    for block in blocks.iter().take(index).rev() {
+        let Some(own) = block.level.filter(|it| *it < level) else {
+            continue;
+        };
+        if block.part.is_some() {
+            return block.part.as_ref();
+        }
+        level = own;
+    }
+    None
+}
+
+/// The number of the first block after the section of a heading.
+fn section_end(blocks: &[Block], heading: usize) -> usize {
+    let level = blocks.get(heading).and_then(|it| it.level).unwrap_or(0);
+    let rest = blocks.iter().enumerate().skip(heading + 1);
+    let mut next = rest.filter(|(_, it)| it.level.is_some_and(|it| it <= level));
+    next.next().map_or(blocks.len(), |(index, _)| index)
+}
+
+/// Moves a block so that it has another number afterwards. The heading of a part takes
+/// its section along, because that says what the requirements in it are about.
 pub fn moved(text: &str, from: usize, to: usize) -> Result<String> {
-    let range = block_at(text, from)?.range;
+    let block = block_at(text, from)?;
+    let mut range = block.range;
+    let mut rest = removed(text, from)?;
+    if block.part.is_some() {
+        let all = blocks(text);
+        let end = section_end(&all, from);
+        if (from..end).contains(&to) {
+            return Ok(text.into());
+        }
+        if let Some(last) = all.get(end - 1) {
+            range.end = last.range.end;
+        }
+        for _ in from + 1..end {
+            rest = removed(&rest, from)?;
+        }
+    }
     let markdown = text[range].to_owned();
-    let rest = removed(text, from)?;
     let next = blocks(&rest).into_iter().nth(to);
     Ok(match next {
         Some(next) => {
@@ -245,9 +308,35 @@ pub fn moved(text: &str, from: usize, to: usize) -> Result<String> {
     })
 }
 
+/// Adds an item below the heading of the part that it is about, which is made if there
+/// is none. What is about the whole system comes before those headings.
+pub fn with_new_item(text: &str, item: &Item, about: Option<&Item>) -> String {
+    let all = blocks(text);
+    let Some(about) = about else {
+        let first = all.iter().find(|it| it.part.is_some());
+        let (before, after) = text.split_at(first.map_or(text.len(), |it| it.range.start));
+        let before = with_general_item(before, item);
+        return match after.is_empty() {
+            true => before,
+            false => format!("{}\n\n{after}", before.trim_end()),
+        };
+    };
+    let block = Block::of_item(item);
+    let is_about = |it: &Block| it.part.as_ref() == Some(&about.key);
+    let Some(heading) = all.iter().position(is_about) else {
+        let text = inserted(text, None, &Block::of_part(about, None));
+        return inserted(&text, None, &block);
+    };
+    // The sections of parts inside this one can be in its own.
+    let inner = all.iter().enumerate().skip(heading + 1);
+    let mut inner = inner.filter(|(_, it)| it.part.is_some());
+    let inner = inner.next().map_or(all.len(), |(index, _)| index);
+    inserted(text, Some(inner.min(section_end(&all, heading))), &block)
+}
+
 /// Adds an item at the end: to the items or the empty section there, or else under
 /// the heading for new ones.
-pub fn with_new_item(text: &str, item: &Item) -> String {
+fn with_general_item(text: &str, item: &Item) -> String {
     let all = blocks(text);
     let is_new = |it: &Block| it.kind == BlockKind::Heading && it.text == NEW_ITEMS;
     let block = Block::of_item(item);
@@ -275,9 +364,14 @@ pub fn with_statement(text: &str, item: &Item) -> String {
     text
 }
 
+/// Takes items out. The headings of parts stay as plain ones, with what is below them.
 pub fn without_items(text: &str, keys: &[String]) -> Result<String> {
     let mut text = text.to_owned();
-    for (index, block) in blocks(&text).into_iter().enumerate().rev() {
+    for (index, mut block) in blocks(&text).into_iter().enumerate().rev() {
+        if block.part.as_ref().is_some_and(|it| keys.contains(it)) {
+            block.part = None;
+            text = replaced(&text, index, &block)?;
+        }
         if block.item.is_some_and(|it| keys.contains(&it)) {
             text = removed(&text, index)?;
         }
@@ -291,6 +385,13 @@ pub fn with_key(text: &str, key: &str, new: &str) -> Result<String> {
     for (index, mut block) in blocks(&text).into_iter().enumerate() {
         if block.item.as_deref() == Some(key) {
             block.item = Some(new.into());
+            text = replaced(&text, index, &block)?;
+        } else if block.part.as_deref() == Some(key) {
+            let name = |key: &str| key.rsplit('.').next().unwrap_or(key).to_owned();
+            if block.text == name(key) {
+                block.text = name(new);
+            }
+            block.part = Some(new.into());
             text = replaced(&text, index, &block)?;
         }
     }
@@ -316,8 +417,9 @@ pub fn without_empty_section(text: &str) -> Result<String> {
 
 /// The sections follow the NASA Systems Engineering Handbook, which is free to use, in
 /// shorter form: appendix S for the concept of operations, section 4.2 for the kinds of
-/// requirements, 4.3 for the architecture, and 4.4 for the design. Where the items of
-/// the model go is last, because new ones are added at the end.
+/// requirements, 4.3 for the architecture, 4.4 for the design, and 5.2 to 5.4 for
+/// integration, verification, and validation. Where the items of the model go is last,
+/// because new ones are added at the end.
 pub fn template(stage: Stage, model: &Model) -> String {
     let sections: &[(&str, &str)] = match stage {
         Stage::ConceptOfOperations => &[
@@ -426,6 +528,82 @@ pub fn template(stage: Stage, model: &Model) -> String {
             ),
             ("Parts", ""),
         ],
+        Stage::ComponentTests => &[
+            (
+                "Scope",
+                "Which parts are tested on their own, and in which version?",
+            ),
+            (
+                "Setup",
+                "Which equipment, fixtures, and conditions does each test need?",
+            ),
+            (
+                "Procedure",
+                "What is done step by step, and which values are recorded?",
+            ),
+            (
+                "Deviations",
+                "What did not go as planned, and what follows from it?",
+            ),
+            ("Checks", ""),
+        ],
+        Stage::Integration => &[
+            (
+                "Order of Assembly",
+                "Which parts are put together first, and what has to be ready before?",
+            ),
+            (
+                "Interfaces",
+                "How is it shown that the parts fit and work together at each interface?",
+            ),
+            (
+                "Setup",
+                "Which equipment, tools, and stand-ins for missing parts are needed?",
+            ),
+            (
+                "Deviations",
+                "What did not go as planned, and what follows from it?",
+            ),
+            ("Checks", ""),
+        ],
+        Stage::SystemVerification => &[
+            (
+                "Scope",
+                "Which version of the whole system is verified, and against which requirements?",
+            ),
+            (
+                "Environment",
+                "Under which conditions is it verified, and how close are they to real use?",
+            ),
+            (
+                "Procedure",
+                "What is done step by step, and when has a requirement passed?",
+            ),
+            (
+                "Deviations",
+                "Which requirements are not met, and who accepts that?",
+            ),
+            ("Checks", ""),
+        ],
+        Stage::Validation => &[
+            (
+                "Scope",
+                "Who uses the system in this validation, where, and for which scenarios?",
+            ),
+            (
+                "Scenarios",
+                "Which operational scenarios of the concept of operations are tried, and how?",
+            ),
+            (
+                "Findings",
+                "Does the system do what its users need? What surprised them?",
+            ),
+            (
+                "Acceptance",
+                "Who accepts the system, and under which conditions?",
+            ),
+            ("Checks", ""),
+        ],
     };
     let mut text = inserted(
         "",
@@ -439,8 +617,32 @@ pub fn template(stage: Stage, model: &Model) -> String {
             text = inserted(&text, None, &Block::new(BlockKind::Paragraph, None, &hint));
         }
     }
-    for item in model.items.iter().filter(|it| it.stage == Some(stage)) {
-        text = inserted(&text, None, &Block::of_item(item));
+    if !stage.is_left() {
+        // Checks can change their stage, so they are not written down one by one.
+        return inserted(&text, None, &Block::new(BlockKind::Table, None, ""));
+    }
+    with_items_of(text, stage, model, None)
+}
+
+/// Adds what the model has for a stage, except for one item.
+pub fn with_items_of(
+    mut text: String,
+    stage: Stage,
+    model: &Model,
+    except: Option<&str>,
+) -> String {
+    let is_shown = |kind: Kind| kind.is_requirement() || kind == Kind::Part;
+    let items = model.items.iter();
+    let items = items.filter(|it| it.stage == Some(stage) && is_shown(it.kind));
+    for item in items.filter(|it| Some(it.key.as_str()) != except) {
+        let about = item.about.as_ref().and_then(|it| model.item(it).ok());
+        text = match about {
+            Some(_) => with_new_item(&text, item, about),
+            None => match blocks(&text).iter().find(|it| it.part.is_some()) {
+                Some(_) => with_new_item(&text, item, None),
+                None => inserted(&text, None, &Block::of_item(item)),
+            },
+        };
     }
     text
 }

@@ -17,15 +17,36 @@ pub enum Stage {
     SystemRequirements,
     SystemArchitecture,
     DetailedDesign,
+    ComponentTests,
+    Integration,
+    SystemVerification,
+    Validation,
 }
 
 impl Stage {
-    pub const ALL: [Self; 4] = [
+    /// Down the left side of the V, and up the right one.
+    pub const ALL: [Self; 8] = [
         Self::ConceptOfOperations,
         Self::SystemRequirements,
         Self::SystemArchitecture,
         Self::DetailedDesign,
+        Self::ComponentTests,
+        Self::Integration,
+        Self::SystemVerification,
+        Self::Validation,
     ];
+
+    /// Each stage that says what to build, with the one that says how that is tested.
+    pub const PAIRS: [(Self, Self); 4] = [
+        (Self::ConceptOfOperations, Self::Validation),
+        (Self::SystemRequirements, Self::SystemVerification),
+        (Self::SystemArchitecture, Self::Integration),
+        (Self::DetailedDesign, Self::ComponentTests),
+    ];
+
+    pub fn is_left(self) -> bool {
+        Self::PAIRS.iter().any(|(left, _)| *left == self)
+    }
 
     pub fn title(self) -> &'static str {
         match self {
@@ -33,6 +54,10 @@ impl Stage {
             Self::SystemRequirements => "System Requirements",
             Self::SystemArchitecture => "System Architecture",
             Self::DetailedDesign => "Detailed Design",
+            Self::ComponentTests => "Component Tests",
+            Self::Integration => "Integration",
+            Self::SystemVerification => "System Verification",
+            Self::Validation => "Validation",
         }
     }
 }
@@ -43,6 +68,10 @@ pub enum ItemKind {
     Need,
     Requirement,
     Part,
+    /// Where a part can be connected.
+    Port,
+    /// What joins two ports.
+    Interface,
     Check,
 }
 
@@ -53,8 +82,25 @@ impl ItemKind {
             Self::Need => "need",
             Self::Requirement => "requirement",
             Self::Part => "part",
+            Self::Port => "port",
+            Self::Interface => "interface",
             Self::Check => "check",
         }
+    }
+
+    /// Whether requirements can be about it, and it can fulfil them.
+    pub fn is_built(self) -> bool {
+        matches!(self, Self::Part | Self::Interface)
+    }
+
+    /// Whether it has blocks in documents.
+    pub fn is_documented(self) -> bool {
+        matches!(self, Self::Need | Self::Requirement | Self::Part)
+    }
+
+    /// Whether it goes by its name. The others have a letter and a number.
+    pub fn is_named(self) -> bool {
+        matches!(self, Self::Part | Self::Port | Self::Interface)
     }
 }
 
@@ -105,8 +151,11 @@ pub struct Item {
     pub title: Option<SharedString>,
     pub statement: SharedString,
     pub method: Option<Method>,
-    /// The part that this part is inside of.
+    /// The part that this part or port belongs to.
     pub parent: Option<SharedString>,
+    /// The part or interface that a requirement is about. Without it, the whole system.
+    #[serde(default)]
+    pub about: Option<SharedString>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -114,6 +163,31 @@ pub struct Link {
     pub kind: LinkKind,
     pub from: SharedString,
     pub to: SharedString,
+    /// The interface that it is, if it is one.
+    #[serde(default)]
+    pub interface: Option<SharedString>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum GapKind {
+    /// A requirement that follows from nothing.
+    NoSource,
+    /// A need or requirement that nothing fulfils or follows from.
+    Unfulfilled,
+    /// A part that no requirement asks for.
+    Unasked,
+}
+
+impl GapKind {
+    pub const ALL: [Self; 3] = [Self::NoSource, Self::Unfulfilled, Self::Unasked];
+}
+
+/// Something that may be missing. It is a hint and not an error.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Gap {
+    pub key: SharedString,
+    pub kind: GapKind,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -134,6 +208,9 @@ pub struct Block {
     pub level: Option<usize>,
     pub text: SharedString,
     pub item: Option<SharedString>,
+    /// The part whose requirements are below this heading.
+    #[serde(default)]
+    pub part: Option<SharedString>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,10 +254,16 @@ impl Proposal {
         match self.command.as_str() {
             "add_item" => {
                 let kind = words.proposed(text("kind"));
-                let parent = match text("parent") {
-                    "" => String::new(),
-                    parent => format!(" (from {parent})"),
+                let parent = match (text("parent"), text("kind")) {
+                    ("", _) => String::new(),
+                    (parent, "part" | "port") => format!(" (in {parent})"),
+                    (parent, _) => format!(" (from {parent})"),
                 };
+                let about = match text("about") {
+                    "" => String::new(),
+                    about => format!(" about {about}"),
+                };
+                let parent = about + &parent;
                 match text("statement") {
                     "" => format!("Add {kind} {key}{parent}"),
                     statement => format!("Add {kind} {key}{parent}: {statement}"),
@@ -193,6 +276,16 @@ impl Proposal {
                 let how: Vec<_> = how.into_iter().filter(|it| !it.is_empty()).collect();
                 format!("{} {key} by {}", words.to_check(), how.join(": "))
             }
+            "set_about" => match text("about") {
+                "" => format!("Make {key} about the whole system"),
+                about => format!("Make {key} about {about}"),
+            },
+            "add_interface" => format!(
+                "Add {} {key} between {} and {}",
+                words.proposed("interface"),
+                text("from"),
+                text("to")
+            ),
             "delete_item" => format!("Delete {key}"),
             "link" => format!("Link {} to {}", text("from"), text("to")),
             "unlink" => format!("Remove the link from {} to {}", text("from"), text("to")),
@@ -256,6 +349,8 @@ pub struct Evidence {
 pub struct SystemView {
     pub items: Vec<Item>,
     pub links: Vec<Link>,
+    #[serde(default)]
+    pub gaps: Vec<Gap>,
     pub documents: Vec<Document>,
     pub conflicts: Vec<Conflict>,
     pub proposals: Vec<Proposal>,
@@ -336,14 +431,20 @@ impl SystemView {
     /// What is linked to an item, and what is inside a part. It goes when the item
     /// goes.
     pub fn losses(&self, key: &str) -> Vec<SharedString> {
-        let links = self.links.iter().filter_map(|it| match () {
-            () if it.from == key => Some(it.to.clone()),
-            () if it.to == key => Some(it.from.clone()),
-            () => None,
+        let is_gone = |it: &str| is_in(it, key);
+        let links = self.links.iter().filter_map(|it| {
+            let other = match (is_gone(&it.from), is_gone(&it.to)) {
+                (true, false) => &it.to,
+                (false, true) => &it.from,
+                _ => return None,
+            };
+            Some(it.interface.as_ref().unwrap_or(other).clone())
         });
-        let inside = format!("{key}.");
-        let parts = self.items.iter().map(|it| it.key.clone());
-        let parts = parts.filter(|it| it.starts_with(&inside));
+        let parts = self.items.iter().filter(|it| {
+            let is_about = it.about.as_deref().is_some_and(is_gone);
+            it.key != key && (is_about || is_gone(&it.key))
+        });
+        let parts = parts.map(|it| it.key.clone());
         let mut losses = Vec::new();
         let designs = self.designs_of(key);
         let designs = designs.map(|it| format!("{} in {}", it.name, it.file).into());
@@ -356,22 +457,33 @@ impl SystemView {
     }
 
     pub fn status(&self, item: &Item) -> Status {
+        let has_own = |key: &str| self.result_of(key).is_some() || self.check_of(key).is_some();
         match item.kind {
+            // Somebody can try a need itself, besides what follows from it.
+            ItemKind::Need if has_own(&item.key) => self.status_of_result(&item.key),
             ItemKind::Need if self.targets(LinkKind::Derive, &item.key).is_empty() => {
                 Status::NoRequirement
             }
             ItemKind::Need => self.status_of_need(&item.key),
             ItemKind::Requirement => self.status_of_requirement(&item.key),
-            ItemKind::Part | ItemKind::Check => Status::Linked,
+            ItemKind::Part | ItemKind::Port | ItemKind::Interface | ItemKind::Check => {
+                Status::Linked
+            }
+        }
+    }
+
+    fn status_of_result(&self, key: &str) -> Status {
+        match self.result_of(key) {
+            Some(result) if !result.changes.is_empty() => Status::OutOfDate,
+            Some(CheckResult { passed: true, .. }) => Status::Passed,
+            Some(_) => Status::Failed,
+            None => Status::NotChecked,
         }
     }
 
     fn status_of_requirement(&self, key: &str) -> Status {
-        match self.result_of(key) {
-            Some(result) if !result.changes.is_empty() => return Status::OutOfDate,
-            Some(CheckResult { passed: true, .. }) => return Status::Passed,
-            Some(_) => return Status::Failed,
-            None => {}
+        if self.result_of(key).is_some() {
+            return self.status_of_result(key);
         }
         let has_design = !self.sources(LinkKind::Satisfy, key).is_empty()
             || self.designs_of(key).next().is_some();
@@ -407,6 +519,90 @@ impl SystemView {
         items.sort_by_key(|it| Stage::ALL.iter().position(|stage| Some(*stage) == it.stage));
         items
     }
+}
+
+impl SystemView {
+    /// The stage that says whether a need or a requirement is met. The engine puts
+    /// checks there by the same rule.
+    pub fn tested_at(&self, item: &Item) -> Option<Stage> {
+        match item.kind {
+            ItemKind::Need => Some(Stage::Validation),
+            ItemKind::Requirement => {
+                let about = item.about.as_ref().and_then(|it| self.item(it));
+                Some(match about {
+                    None => Stage::SystemVerification,
+                    Some(about) => {
+                        let mut items = self.items.iter();
+                        let has_parts = items.any(|it| {
+                            it.kind == ItemKind::Part && it.parent.as_ref() == Some(&about.key)
+                        });
+                        match about.kind == ItemKind::Interface || has_parts {
+                            true => Stage::Integration,
+                            false => Stage::ComponentTests,
+                        }
+                    }
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The needs and requirements that a stage is about: those that it has, or those
+    /// that are tested there.
+    pub fn requirements_at(&self, stage: Stage) -> Vec<&Item> {
+        let mut items = self.requirements();
+        items.retain(|it| match stage.is_left() {
+            true => it.stage == Some(stage),
+            false => self.tested_at(it) == Some(stage),
+        });
+        items
+    }
+
+    /// The two ports that an interface joins.
+    pub fn ends(&self, interface: &str) -> Option<(&SharedString, &SharedString)> {
+        let mut links = self.links.iter();
+        let link = links.find(|it| it.interface.as_deref() == Some(interface))?;
+        Some((&link.from, &link.to))
+    }
+
+    pub fn gap_of(&self, key: &str, kind: GapKind) -> bool {
+        self.gaps.iter().any(|it| it.key == key && it.kind == kind)
+    }
+
+    /// Whether an item belongs to a part or to something inside of it. Everything
+    /// belongs to the whole system.
+    pub fn is_at_level(&self, item: &Item, level: Option<&str>) -> bool {
+        let Some(level) = level else {
+            return true;
+        };
+        let is_inside = |key: &str| match self.ends(key) {
+            Some((from, to)) => is_in(from, level) || is_in(to, level),
+            None => is_in(key, level),
+        };
+        let is_required = |key: &str| {
+            let about = self.item(key).and_then(|it| it.about.as_deref());
+            about.is_some_and(is_inside)
+                || self
+                    .sources(LinkKind::Satisfy, key)
+                    .iter()
+                    .any(|it| is_inside(it))
+        };
+        match item.kind {
+            ItemKind::Part | ItemKind::Port | ItemKind::Interface => is_inside(&item.key),
+            ItemKind::Requirement => is_required(&item.key),
+            ItemKind::Need => self.affected(&item.key).iter().any(|it| is_required(it)),
+            ItemKind::Check => {
+                let checked = self.targets(LinkKind::Verify, &item.key);
+                checked.iter().any(|it| is_required(it))
+            }
+        }
+    }
+}
+
+/// Whether a key is that of a part or of something inside of it.
+pub(crate) fn is_in(key: &str, part: &str) -> bool {
+    let rest = key.strip_prefix(part);
+    rest.is_some_and(|it| it.is_empty() || it.starts_with('.'))
 }
 
 /// How far a need or a requirement is on the way to a checked design.

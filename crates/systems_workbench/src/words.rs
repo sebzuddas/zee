@@ -7,7 +7,7 @@ use ui::SharedString;
 
 use crate::{
     diagram::DiagramKind,
-    system_view::{ItemKind, LinkKind, Status},
+    system_view::{GapKind, ItemKind, LinkKind, Status},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, RegisterSetting)]
@@ -34,6 +34,7 @@ struct Vocabulary {
     need: &'static str,
     part: &'static str,
     parts: &'static str,
+    interface: &'static str,
     check: &'static str,
     /// What the button that checks says.
     to_check: &'static str,
@@ -52,6 +53,7 @@ const PLAIN: Vocabulary = Vocabulary {
     need: "Need",
     part: "Part",
     parts: "Parts",
+    interface: "Interface",
     check: "Check",
     to_check: "Check",
     checked: "Checked",
@@ -69,6 +71,7 @@ const SYSML_V2: Vocabulary = Vocabulary {
     need: "Requirement (Need)",
     part: "Part",
     parts: "Parts",
+    interface: "Interface",
     check: "Verification",
     to_check: "Verify",
     checked: "Verified",
@@ -86,6 +89,7 @@ const SYSML_V1: Vocabulary = Vocabulary {
     need: "Requirement (Need)",
     part: "Block",
     parts: "Blocks",
+    interface: "Connector",
     check: "Test Case",
     to_check: "Verify",
     checked: "Verified",
@@ -126,6 +130,8 @@ impl Words {
             ItemKind::Need => self.vocabulary().need,
             ItemKind::Requirement => "Requirement",
             ItemKind::Part => self.vocabulary().part,
+            ItemKind::Port => "Port",
+            ItemKind::Interface => self.vocabulary().interface,
             ItemKind::Check => self.vocabulary().check,
         }
     }
@@ -149,6 +155,9 @@ impl Words {
             (_, ItemKind::Need | ItemKind::Requirement) => Some("«requirement»"),
             (SystemWords::SysmlV2, ItemKind::Part) => Some("«part»"),
             (SystemWords::SysmlV1, ItemKind::Part) => Some("«block»"),
+            (_, ItemKind::Port) => Some("«port»"),
+            (SystemWords::SysmlV2, ItemKind::Interface) => Some("«interface»"),
+            (SystemWords::SysmlV1, ItemKind::Interface) => Some("«connector»"),
             (SystemWords::SysmlV2, ItemKind::Check) => Some("«verification»"),
             (SystemWords::SysmlV1, ItemKind::Check) => Some("«testCase»"),
         }
@@ -226,6 +235,12 @@ impl Words {
                  several times, and this is one particular part."
             }
             (_, ItemKind::Part) => "SysML v2: part",
+            (_, ItemKind::Port) => "SysML v2: port",
+            (SystemWords::SysmlV1, ItemKind::Interface) => {
+                "SysML v2: interface. Only close to a connector: it has a name, and \
+                 requirements can be about it."
+            }
+            (_, ItemKind::Interface) => "SysML v2: interface",
             (_, ItemKind::Check) => "SysML v2: verification",
         }
     }
@@ -388,11 +403,44 @@ impl Words {
         format!("Connect {parts} in the {structure}. This one shows where they come from.")
     }
 
+    /// A number of things of one kind.
+    pub fn count(self, kind: ItemKind, count: usize) -> String {
+        match (kind, count) {
+            (_, 1) => format!("1 {}", self.noun(kind)),
+            _ => format!("{count} {}s", self.noun(kind)),
+        }
+    }
+
+    pub fn gap(self, kind: GapKind) -> String {
+        let fulfils = self.fulfils().to_lowercase();
+        match kind {
+            GapKind::NoSource => "Requirements without a source".into(),
+            GapKind::Unfulfilled => format!("Nothing {fulfils} these"),
+            GapKind::Unasked => format!("No requirement asks for these {}", self.parts()),
+        }
+    }
+
+    pub fn about_below(self, part: &str) -> String {
+        format!("Requirements below are about {part}")
+    }
+
+    pub fn about_component_tests(self) -> String {
+        let part = self.noun(ItemKind::Part);
+        format!("How each {part} is tested by itself, before it is put together with others.")
+    }
+
+    pub fn about_integration(self) -> String {
+        let parts = self.parts();
+        format!("In which order the {parts} are put together, and how they are tested together.")
+    }
+
     /// How a proposal calls what it adds, by the name of the kind in the file.
     pub fn proposed(self, kind: &str) -> String {
         match kind {
             "need" => self.noun(ItemKind::Need),
             "part" => self.noun(ItemKind::Part),
+            "port" => self.noun(ItemKind::Port),
+            "interface" => self.noun(ItemKind::Interface),
             _ => self.noun(ItemKind::Requirement),
         }
     }
@@ -414,12 +462,14 @@ mod tests {
             ("link", include_str!("link.rs")),
             ("systems_canvas", include_str!("systems_canvas.rs")),
             ("table", include_str!("table.rs")),
+            ("vee", include_str!("vee.rs")),
         ];
         let vocabularies = [&PLAIN, &SYSML_V2, &SYSML_V1];
         let words = vocabularies.iter().flat_map(|it| {
             [
                 it.part,
                 it.parts,
+                it.interface,
                 it.check,
                 it.to_check,
                 it.checked,

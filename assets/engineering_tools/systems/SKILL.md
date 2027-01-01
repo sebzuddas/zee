@@ -1,7 +1,7 @@
 # Systems Engineering
 
-For the system model of a project (`.sysml`): needs (N-), requirements (R-), parts, and checks (V-),
-with a document for each stage. The person sees every change at once.
+For the system model of a project (`.sysml`): needs (N-), requirements (R-), parts with ports and
+interfaces, and checks (V-), with a document for each stage. The person sees every change at once.
 
 ## When a model exists
 For a change to a design, read only what matters: find the requirements about it in `read_model`, and
@@ -14,6 +14,10 @@ Work down the V, one stage at a time:
 2. `system_requirements`: what it shall do, each with a way to check it.
 3. `system_architecture`: the parts, and which requirements each one fulfils.
 4. `detailed_design`: which designs the parts become.
+
+Then up the right side, as soon as the partner at the left exists: `component_tests`, `integration`,
+`system_verification`, and `validation`. They say how to test. Propose checks for them with
+`set_check`; Zee puts each check at the right stage.
 
 For each stage: `create_document`, replace the questions of the template with `write_block`, and
 `propose` the needs, requirements, or parts. Then **stop**. Ask the person to read it, to accept or
@@ -33,6 +37,14 @@ also start at any stage.
 
 The reply has the names of the new items, such as N-1. Later changes can refer to them before the
 person accepts them.
+
+## Levels
+- A requirement is about the whole system, or about one part or interface: `about` in `add_item`, or
+  `set_about`. Derive it (`parent`) from the requirement one level up.
+- Ports are where parts meet: `add_item` with kind `port` and the part as `parent`. `add_interface`
+  joins two of them.
+- `gaps` in `read_model` has hints: `no_source`, `unfulfilled`, and `unasked`. Tell the person about
+  those that matter. Do not invent requirements only to close them.
 
 ## Writing requirements
 - One sentence with "shall", about one thing that somebody can check. Say what, not how.

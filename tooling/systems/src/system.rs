@@ -79,6 +79,8 @@ struct AddBlock {
     text: String,
     /// Shows this item of the model.
     item: Option<String>,
+    /// Makes a heading for the requirements of this part.
+    part: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -115,6 +117,9 @@ struct MoveBlock {
     stage: Stage,
     from: usize,
     to: usize,
+    /// Whether it may change what a requirement is about.
+    #[serde(default)]
+    with_about: bool,
 }
 
 #[derive(Deserialize)]
@@ -371,6 +376,7 @@ impl System {
             "name": self.name,
             "items": self.now.model.items,
             "links": self.now.model.links,
+            "gaps": self.now.model.gaps(),
             "documents": documents,
             "conflicts": self.conflicts(),
             "proposals": self.proposals()?,
@@ -386,6 +392,7 @@ impl System {
             "evidence": evidence,
             "items": self.now.model.items,
             "links": self.now.model.links,
+            "gaps": self.now.model.gaps(),
             "documents": self.pages().map(|(stage, _)| stage).collect::<Vec<_>>(),
             "proposals": self.proposals()?,
             "errors": self.now.model.errors,
@@ -478,6 +485,14 @@ impl System {
                 let set = read(params)?;
                 return self.change(|it| it.set_title(&set)).and_then(key);
             }
+            "set_about" => {
+                let set = read(params)?;
+                self.change(|it| it.set_about(&set))?;
+            }
+            "add_interface" => {
+                let add = read(params)?;
+                return self.change(|it| it.add_interface(&add)).and_then(key);
+            }
             "set_check" => {
                 let set = read(params)?;
                 return self.change(|it| it.set_check(&set)).and_then(key);
@@ -547,7 +562,12 @@ impl System {
                     level,
                     text,
                     item,
+                    part,
                 } = read(params)?;
+                if let Some(part) = part {
+                    self.change(|it| it.add_part_heading(stage, index, level, &part))?;
+                    return Ok(json!({}));
+                }
                 self.change(|it| match (&item, kind) {
                     (Some(key), _) => it.show_item(stage, index, key),
                     (None, BlockKind::Item) => Err("Which item shall it show?".into()),
@@ -578,8 +598,25 @@ impl System {
                 return added.and_then(key);
             }
             "move_block" => {
-                let MoveBlock { stage, from, to } = read(params)?;
-                self.change(|it| it.move_block(stage, from, to))?;
+                let MoveBlock {
+                    stage,
+                    from,
+                    to,
+                    with_about,
+                } = read(params)?;
+                let mut asks = None;
+                let moved = self.change(|it| {
+                    asks = it.move_block(stage, from, to, with_about)?;
+                    match &asks {
+                        Some(asks) => Err(asks.clone()),
+                        None => Ok(()),
+                    }
+                });
+                // Nothing has changed if the person has to decide first.
+                return match asks {
+                    Some(asks) => Ok(json!({ "asks": asks })),
+                    None => moved.map(|()| json!({})),
+                };
             }
             "remove_block" => {
                 let PlacedBlock { stage, index, was } = read(params)?;
@@ -677,8 +714,12 @@ fn commands() -> Vec<Command> {
         Command::new(
             "read_model",
             "Read the Model",
-            "Gives all needs (N-), requirements (R-), parts, and checks (V-), the links between \
-             them, the documents that exist, and what is proposed. `evidence` has the designs that \
+            "Gives all needs (N-), requirements (R-), parts, ports, interfaces, and checks (V-), \
+             the links between them, the documents that exist, and what is proposed. `about` is \
+             the part or interface that a requirement is about; without it, that is the whole \
+             system. The `stage` of a check follows from that. `gaps` has hints at what may be \
+             missing: requirements with `no_source`, needs and requirements that are \
+             `unfulfilled`, and parts that are `unasked` for. `evidence` has the designs that \
              items are linked to, the results of checks, and the stages that the person validated. \
              `changes` in it says what is different since, so that the result does not count any \
              more.",
@@ -732,10 +773,10 @@ fn commands() -> Vec<Command> {
         Command::new(
             "propose",
             "Propose Changes",
-            "Proposes changes of needs, requirements, parts, checks, and links. The person \
+            "Proposes changes of needs, requirements, parts, ports, interfaces, checks, and links. The person \
              accepts or rejects them. New items get their names at once, so that later changes \
              can refer to them. Links are `derive` from an origin to what follows from it, \
-             `satisfy` from a part to a requirement, and `verify` from a check to a requirement.",
+             `satisfy` from a part or interface to a requirement, and `verify` from a check to a requirement.",
             json!({
                 "by": { "type": "string", "description": "Your name, for example Codex." },
                 "why": { "type": "string" },
@@ -747,8 +788,12 @@ fn commands() -> Vec<Command> {
                             "command": { "type": "string", "enum": PROPOSABLE },
                             "arguments": {
                                 "type": "object",
-                                "description": "add_item: kind (need, requirement, part), \
-                                                statement, title, stage, parent. set_statement: \
+                                "description": "add_item: kind (need, requirement, part, \
+                                                port), statement, title, stage, parent, and \
+                                                about (the part or interface that a requirement \
+                                                is about). add_interface: from and to (two \
+                                                ports), title, statement. set_about: key, about \
+                                                (nothing for the whole system). set_statement: \
                                                 key, statement. set_title: key, title. set_check: \
                                                 key, method (test, analysis, inspection, \
                                                 demonstration), criterion. link and unlink: kind, \

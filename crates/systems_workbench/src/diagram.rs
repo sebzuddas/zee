@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use ui::{Tooltip, prelude::*};
 
 use crate::{
-    system_view::{Item, ItemKind, LinkKind, Status, SystemView},
+    system_view::{Item, ItemKind, LinkKind, Status, SystemView, is_in},
     systems_canvas::{Field, Page, Place, SystemsCanvas, Target},
     table::status_color,
     words::{LineStyle, Words},
@@ -40,6 +40,8 @@ const WHEEL_LINE: Pixels = px(20.);
 const SCROLL_PER_ZOOM: f32 = 200.;
 /// How close to a line a click has to be.
 const REACH: f32 = 7.;
+/// The side of the square that is a port.
+const PORT: f32 = 12.;
 /// A press that moves less than this is a click.
 const STILL: f32 = 4.;
 const CURVE_STEPS: usize = 24;
@@ -74,9 +76,23 @@ impl DiagramId {
     }
 
     /// The diagram that has an item, and where a part can be moved.
-    pub fn showing(item: &Item) -> Self {
+    pub fn showing(item: &Item, view: &SystemView) -> Self {
+        let around = |key: &str| key.rsplit_once('.').map(|(around, _)| around.to_owned());
         match item.kind {
             ItemKind::Part => Self::structure(item.parent.clone()),
+            // A port is at the edge of its part.
+            ItemKind::Port => {
+                let part = item.parent.as_deref().and_then(around);
+                Self::structure(part.map(Into::into))
+            }
+            ItemKind::Interface => {
+                let ends = view.ends(&item.key);
+                let shared = ends.and_then(|(from, to)| {
+                    let parts = std::iter::successors(around(from), |it| around(it));
+                    parts.skip(1).find(|part| is_in(to, part))
+                });
+                Self::structure(shared.map(Into::into))
+            }
             _ => Self::TRACE,
         }
     }
@@ -137,11 +153,22 @@ impl PlacedBox {
     }
 }
 
+/// A port at the edge of the box of its part.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlacedPort {
+    pub key: SharedString,
+    /// Its middle.
+    at: [f32; 2],
+    /// The way out of the box.
+    out: [f32; 2],
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Line {
     pub kind: LinkKind,
     pub from: SharedString,
     pub to: SharedString,
+    pub interface: Option<SharedString>,
     /// From one box to the other, with the two points that bend it.
     curve: [[f32; 2]; 4],
 }
@@ -188,6 +215,7 @@ fn distance_to_segment(at: [f32; 2], from: [f32; 2], to: [f32; 2]) -> f32 {
 pub(crate) struct Arranged {
     /// A box comes before what is inside of it.
     pub boxes: Vec<PlacedBox>,
+    pub ports: Vec<PlacedPort>,
     pub lines: Vec<Line>,
     /// Whether parts are shown without the parts around them.
     is_flat: bool,
@@ -210,13 +238,36 @@ impl Arranged {
                 boxes
             }
         };
-        let lines = lines(view, id.kind, &boxes);
+        let ports = match id.kind {
+            DiagramKind::Trace => Vec::new(),
+            DiagramKind::Structure => ports(view, &boxes),
+        };
+        let lines = lines(view, id.kind, &boxes, &ports);
         let is_flat = id.kind == DiagramKind::Trace;
         Self {
             boxes,
+            ports,
             lines,
             is_flat,
         }
+    }
+
+    fn port(&self, key: &str) -> Option<&PlacedPort> {
+        self.ports.iter().find(|it| it.key == key)
+    }
+
+    fn port_at(&self, at: [f32; 2], reach: f32) -> Option<&PlacedPort> {
+        let reach = reach.max(PORT / 2.);
+        let is_near = |it: &&PlacedPort| (0..2).all(|axis| (it.at[axis] - at[axis]).abs() <= reach);
+        self.ports.iter().rev().find(is_near)
+    }
+
+    /// Whether an item is drawn, as a box, a port, or a line.
+    fn has(&self, key: &str) -> bool {
+        let mut lines = self.lines.iter();
+        self.get(key).is_some()
+            || self.port(key).is_some()
+            || lines.any(|it| it.interface.as_deref() == Some(key))
     }
 
     pub fn get(&self, key: &str) -> Option<&PlacedBox> {
@@ -258,7 +309,12 @@ fn trace(view: &SystemView, place: &SavedPlace) -> Vec<PlacedBox> {
     let items: Vec<_> = view
         .items
         .iter()
-        .filter(|it| it.kind != ItemKind::Check)
+        .filter(|it| match it.kind {
+            ItemKind::Check | ItemKind::Port => false,
+            // Others are in the structure and would only be in the way here.
+            ItemKind::Interface => !view.targets(LinkKind::Satisfy, &it.key).is_empty(),
+            _ => true,
+        })
         .collect();
     let mut columns: HashMap<&str, usize> = items
         .iter()
@@ -282,7 +338,7 @@ fn trace(view: &SystemView, place: &SavedPlace) -> Vec<PlacedBox> {
             break;
         }
     }
-    let is_part = |it: &&&Item| it.kind == ItemKind::Part;
+    let is_part = |it: &&&Item| it.kind.is_built();
     let requirements = items.iter().filter(|it| !is_part(it));
     let last = requirements
         .filter_map(|it| columns.get(it.key.as_ref()))
@@ -395,44 +451,134 @@ fn inside(
     needed
 }
 
-fn lines(view: &SystemView, kind: DiagramKind, boxes: &[PlacedBox]) -> Vec<Line> {
-    let by_key: HashMap<&str, &PlacedBox> = boxes.iter().map(|it| (it.key.as_ref(), it)).collect();
-    // A part that is not drawn is inside one that is.
-    let shown = |key: &str| {
-        let mut key = key;
-        loop {
-            if let Some(found) = by_key.get(key) {
-                return Some(*found);
-            }
-            key = key.rsplit_once('.')?.0;
+type BoxesByKey<'a> = HashMap<&'a str, &'a PlacedBox>;
+
+/// The box of a part or port. One that is not drawn is inside one that is.
+fn box_around<'a>(boxes: &BoxesByKey<'a>, key: &str) -> Option<&'a PlacedBox> {
+    let mut key = key;
+    loop {
+        if let Some(found) = boxes.get(key) {
+            return Some(*found);
         }
-    };
+        key = key.rsplit_once('.')?.0;
+    }
+}
+
+/// The ports of all boxes, each at the side that faces what it is joined to.
+fn ports(view: &SystemView, boxes: &[PlacedBox]) -> Vec<PlacedPort> {
+    let by_key: BoxesByKey = boxes.iter().map(|it| (it.key.as_ref(), it)).collect();
+    let mut placed = Vec::new();
+    for owner in boxes {
+        let mut sides: [Vec<(f32, &SharedString)>; 4] = Default::default();
+        let ports = view.items.iter().filter(|it| it.kind == ItemKind::Port);
+        for port in ports.filter(|it| it.parent.as_ref() == Some(&owner.key)) {
+            let mut others = view.links.iter().filter_map(|it| match () {
+                () if it.kind != LinkKind::Connect => None,
+                () if it.from == port.key => box_around(&by_key, &it.to),
+                () if it.to == port.key => box_around(&by_key, &it.from),
+                () => None,
+            });
+            let other = others.find(|it| it.key != owner.key);
+            let (side, along) = match other {
+                Some(other) => {
+                    let axis = facing(owner, other);
+                    let is_after = other.middle()[axis] >= owner.middle()[axis];
+                    (axis * 2 + usize::from(is_after), other.middle()[1 - axis])
+                }
+                // At the left, away from the handle that links the whole part.
+                None => (0, f32::MAX),
+            };
+            if let Some(side) = sides.get_mut(side) {
+                side.push((along, &port.key));
+            }
+        }
+        for (side, mut ports) in sides.into_iter().enumerate() {
+            ports.sort_by(|(one, _), (other, _)| one.total_cmp(other));
+            let (axis, is_after) = (side / 2, side % 2 == 1);
+            let count = ports.len() as f32 + 1.;
+            for (index, (_, key)) in ports.into_iter().enumerate() {
+                let mut at = owner.at;
+                let mut out = [0., 0.];
+                out[axis] = if is_after { 1. } else { -1. };
+                at[axis] += if is_after { owner.size[axis] } else { 0. };
+                at[1 - axis] += owner.size[1 - axis] * (index as f32 + 1.) / count;
+                placed.push(PlacedPort {
+                    key: key.clone(),
+                    at,
+                    out,
+                });
+            }
+        }
+    }
+    placed
+}
+
+fn lines(
+    view: &SystemView,
+    kind: DiagramKind,
+    boxes: &[PlacedBox],
+    ports: &[PlacedPort],
+) -> Vec<Line> {
+    let by_key: BoxesByKey = boxes.iter().map(|it| (it.key.as_ref(), it)).collect();
+    let port = |key: &str| ports.iter().find(|it| it.key == key);
     let links = view.links.iter().filter(|it| match kind {
         DiagramKind::Trace => matches!(it.kind, LinkKind::Derive | LinkKind::Satisfy),
         DiagramKind::Structure => it.kind == LinkKind::Connect,
     });
     let lines = links.filter_map(|link| {
-        let (from, to) = (shown(&link.from)?, shown(&link.to)?);
+        let (from, to) = (
+            box_around(&by_key, &link.from)?,
+            box_around(&by_key, &link.to)?,
+        );
         let curve = (from.key != to.key).then(|| curve(from, to))?;
+        let curve = joined(curve, port(&link.from), port(&link.to));
         Some(Line {
             kind: link.kind,
             from: link.from.clone(),
             to: link.to.clone(),
+            interface: link.interface.clone(),
             curve,
         })
     });
     lines.collect()
 }
 
-/// Between the sides of two boxes that face each other.
-fn curve(from: &PlacedBox, to: &PlacedBox) -> [[f32; 2]; 4] {
-    let (start, end) = (from.middle(), to.middle());
+/// Moves the ends of a line between two boxes to their ports.
+fn joined(
+    curve: [[f32; 2]; 4],
+    from: Option<&PlacedPort>,
+    to: Option<&PlacedPort>,
+) -> [[f32; 2]; 4] {
+    let [mut start, mut first, mut second, mut end] = curve;
+    let bent = |port: &PlacedPort, other: [f32; 2]| {
+        let distance = (other[0] - port.at[0]).hypot(other[1] - port.at[1]);
+        let bend = (distance / 2.).max(20.);
+        [
+            port.at[0] + port.out[0] * bend,
+            port.at[1] + port.out[1] * bend,
+        ]
+    };
+    start = from.map_or(start, |it| it.at);
+    end = to.map_or(end, |it| it.at);
+    first = from.map_or(first, |it| bent(it, end));
+    second = to.map_or(second, |it| bent(it, start));
+    [start, first, second, end]
+}
+
+/// The axis along which two boxes are apart.
+fn facing(from: &PlacedBox, to: &PlacedBox) -> usize {
     let gap = |axis: usize| {
         let one = to.at[axis] - (from.at[axis] + from.size[axis]);
         let other = from.at[axis] - (to.at[axis] + to.size[axis]);
         one.max(other)
     };
-    let axis = usize::from(gap(1) > gap(0));
+    usize::from(gap(1) > gap(0))
+}
+
+/// Between the sides of two boxes that face each other.
+fn curve(from: &PlacedBox, to: &PlacedBox) -> [[f32; 2]; 4] {
+    let (start, end) = (from.middle(), to.middle());
+    let axis = facing(from, to);
     let sign = if end[axis] >= start[axis] { 1. } else { -1. };
     let (mut from_side, mut to_side) = (start, end);
     from_side[axis] += sign * from.size[axis] / 2.;
@@ -450,15 +596,16 @@ pub(crate) fn meaning(
     to: &Item,
     words: Words,
 ) -> Result<(LinkKind, SharedString, SharedString), String> {
-    use ItemKind::{Need, Part, Requirement};
+    use ItemKind::{Interface, Need, Part, Port, Requirement};
     let (one, other) = (from.key.clone(), to.key.clone());
     match (from.kind, to.kind) {
         (Need | Requirement, Requirement) => Ok((LinkKind::Derive, one, other)),
         (Requirement, Need) => Ok((LinkKind::Derive, other, one)),
-        (Part, Requirement) => Ok((LinkKind::Satisfy, one, other)),
-        (Requirement, Part) => Ok((LinkKind::Satisfy, other, one)),
-        (Part, Part) => Ok((LinkKind::Connect, one, other)),
-        (Need, Part) | (Part, Need) => Err(words.needs_requirement()),
+        (Part | Interface, Requirement) => Ok((LinkKind::Satisfy, one, other)),
+        (Requirement, Part | Interface) => Ok((LinkKind::Satisfy, other, one)),
+        (Part, Part) | (Port, Port) => Ok((LinkKind::Connect, one, other)),
+        (Port, Part) | (Part, Port) => Err("Drag from a port to another port to join them.".into()),
+        (Need, Part | Interface) | (Part | Interface, Need) => Err(words.needs_requirement()),
         (Need, Need) => {
             Err("Needs do not follow from each other. Link them to requirements.".into())
         }
@@ -590,7 +737,7 @@ impl SystemsCanvas {
     pub(crate) fn reveal_box(&mut self, id: &DiagramId, key: &str) -> bool {
         let arranged = self.arranged(id);
         let Some(shown) = arranged.get(key) else {
-            return false;
+            return arranged.has(key);
         };
         let size = self.diagram.bounds.get().size;
         if let Some(camera) = &mut self.diagram.camera {
@@ -665,7 +812,25 @@ impl SystemsCanvas {
             return;
         }
         let at = self.place_at(event.position, &camera);
+        if let Some(port) = arranged.port_at(at, REACH / camera.scale) {
+            let key = port.key.clone();
+            self.select(Some(key.clone()), cx);
+            if event.click_count == 2 {
+                self.edit_box(&key, window, cx);
+            } else {
+                self.diagram.drag = Some(Drag::Link { from: key, to: at });
+            }
+            return cx.notify();
+        }
         let pressed = arranged.at(at);
+        // A box that holds others is behind the lines between them.
+        if pressed.is_none_or(|it| it.is_open)
+            && let Some(line) = arranged.line_at(at, REACH / camera.scale)
+            && line.interface.is_some()
+        {
+            self.select(line.interface.clone(), cx);
+            return;
+        }
         self.select(pressed.map(|it| it.key.clone()), cx);
         self.diagram.drag = Some(match pressed {
             Some(pressed) => Drag::Box {
@@ -690,7 +855,7 @@ impl SystemsCanvas {
             return;
         };
         let (field, text) = match item.kind {
-            ItemKind::Part => (Field::Title, item.title.unwrap_or_default()),
+            it if it.is_named() => (Field::Title, item.title.unwrap_or_default()),
             _ => (Field::Statement, item.statement),
         };
         let target = Target::Field {
@@ -757,7 +922,9 @@ impl SystemsCanvas {
                 key, at: Some(at), ..
             }) => self.drop_box(&id, &arranged, key, at, cx),
             Some(Drag::Link { from, to }) => {
-                let target = arranged.at(to).map(|it| it.key.clone());
+                let reach = self.diagram.camera.map_or(REACH, |it| REACH / it.scale);
+                let port = arranged.port_at(to, reach).map(|it| it.key.clone());
+                let target = port.or_else(|| arranged.at(to).map(|it| it.key.clone()));
                 if let Some(to) = target.filter(|it| *it != from) {
                     self.link_boxes(&from, &to, cx);
                 }
@@ -805,7 +972,25 @@ impl SystemsCanvas {
             return;
         };
         let words = Words::now(cx);
+        let are_ports = from.kind == ItemKind::Port && to.kind == ItemKind::Port;
+        // A port is only pressed to select it, or to join it to another one.
+        let is_own = (from.kind == ItemKind::Port && from.parent.as_ref() == Some(&to.key))
+            || (to.kind == ItemKind::Port && to.parent.as_ref() == Some(&from.key));
+        if is_own {
+            return;
+        }
         match meaning(from, to, words) {
+            Ok((_, from, to)) if are_ports => {
+                let added = self.change("add_interface", json!({ "from": from, "to": to }), cx);
+                cx.spawn(async move |this, cx| {
+                    let Some(reply) = added.await else {
+                        return Ok(());
+                    };
+                    let key = reply["key"].as_str().unwrap_or_default().to_owned();
+                    this.update(cx, |this, cx| this.reveal(key.into(), cx))
+                })
+                .detach_and_log_err(cx);
+            }
             Ok((LinkKind::Connect, ..)) if self.page == Page::Diagram(DiagramId::TRACE) => {
                 let design = self.design.clone();
                 let reason = words.connect_elsewhere();
@@ -834,12 +1019,24 @@ impl SystemsCanvas {
         let arranged = self.arranged(&id);
         let camera = self.camera(&arranged);
         let at = self.place_at(event.position, &camera);
+        if let Some(port) = arranged.port_at(at, REACH / camera.scale) {
+            let key = port.key.clone();
+            self.select(Some(key.clone()), cx);
+            let groups = vec![
+                vec![self.edit_choice(&key, cx)],
+                self.item_choices(&key, cx),
+            ];
+            return self.open_menu(groups, event.position, window, cx);
+        }
         let line = arranged.line_at(at, REACH / camera.scale);
         // A box that holds others is behind the lines between them.
         let pressed = arranged.at(at).filter(|it| line.is_none() || !it.is_open);
         let groups = if let Some(pressed) = pressed {
             self.select(Some(pressed.key.clone()), cx);
             self.box_choices(pressed, cx)
+        } else if let Some(interface) = line.and_then(|it| it.interface.clone()) {
+            self.select(Some(interface.clone()), cx);
+            vec![self.item_choices(&interface, cx)]
         } else if let Some(line) = line {
             let arguments = json!({ "kind": line.kind, "from": line.from, "to": line.to });
             let label = format!("Remove the Link from {} to {}", line.from, line.to);
@@ -857,15 +1054,19 @@ impl SystemsCanvas {
         self.open_menu(groups, event.position, window, cx);
     }
 
+    fn edit_choice(&self, key: &SharedString, cx: &Context<Self>) -> MenuChoice {
+        let edited = key.clone();
+        Self::choice("Edit", cx, move |this, window, cx| {
+            this.edit_box(&edited, window, cx)
+        })
+    }
+
     fn box_choices(&self, pressed: &PlacedBox, cx: &Context<Self>) -> Vec<Vec<MenuChoice>> {
         let key = pressed.key.clone();
         let item = self.view.as_ref().and_then(|it| it.item(&key));
-        let edited = key.clone();
-        let mut own = vec![Self::choice("Edit", cx, move |this, window, cx| {
-            this.edit_box(&edited, window, cx)
-        })];
+        let mut own = vec![self.edit_choice(&key, cx)];
         if item.is_some_and(|it| it.kind == ItemKind::Part) {
-            let (opened, parent) = (key.clone(), key.clone());
+            let (opened, parent, owner) = (key.clone(), key.clone(), key.clone());
             let part = Words::now(cx).kind(ItemKind::Part);
             own.push(Self::choice(
                 "Show What Is Inside",
@@ -882,6 +1083,11 @@ impl SystemsCanvas {
                 cx,
                 move |this, _, cx| this.add_box(ItemKind::Part, Some(parent.clone()), cx),
             ));
+            if matches!(&self.page, Page::Diagram(it) if it.kind == DiagramKind::Structure) {
+                own.push(Self::choice("Add Port", cx, move |this, _, cx| {
+                    this.add_box(ItemKind::Port, Some(owner.clone()), cx)
+                }));
+            }
         }
         vec![own, self.item_choices(&key, cx)]
     }
@@ -911,14 +1117,15 @@ impl SystemsCanvas {
         cx: &mut Context<Self>,
     ) {
         let text = match kind {
-            ItemKind::Part => self.free_part_name(parent.as_deref()),
+            ItemKind::Part => self.free_name("part", parent.as_deref()),
+            ItemKind::Port => self.free_name("port", parent.as_deref()),
             ItemKind::Need => "New need".into(),
             _ => "New requirement".into(),
         };
         let mut arguments = json!({ "kind": kind });
-        let field = match kind {
-            ItemKind::Part => Field::Title,
-            _ => Field::Statement,
+        let field = match kind.is_named() {
+            true => Field::Title,
+            false => Field::Statement,
         };
         let name = if field == Field::Title {
             "title"
@@ -932,7 +1139,7 @@ impl SystemsCanvas {
         self.add_and_edit(arguments, field, text, cx);
     }
 
-    fn free_part_name(&self, parent: Option<&str>) -> String {
+    fn free_name(&self, word: &str, parent: Option<&str>) -> String {
         let is_free = |name: &str| {
             let key = match parent {
                 Some(parent) => format!("{parent}.{name}"),
@@ -941,7 +1148,7 @@ impl SystemsCanvas {
             self.view.as_ref().is_none_or(|it| it.item(&key).is_none())
         };
         // The word alone means something else in SysML.
-        let mut names = (1..).map(|it| format!("part{it}"));
+        let mut names = (1..).map(|it| format!("{word}{it}"));
         names.find(|it| is_free(it)).unwrap_or_default()
     }
 
@@ -1029,6 +1236,10 @@ impl SystemsCanvas {
             )
             .child(fit);
         let drawn = match &self.diagram.drag {
+            Some(Drag::Link { from, to }) if arranged.port(from).is_some() => {
+                let port = arranged.port(from);
+                port.map(|it| joined([it.at, it.at, *to, *to], Some(it), None))
+            }
             Some(Drag::Link { from, to }) => arranged.get(from).map(|it| {
                 let end = PlacedBox {
                     key: SharedString::default(),
@@ -1091,6 +1302,7 @@ impl SystemsCanvas {
             .children(self.render_boxes(&arranged, camera, true, true, cx))
             .child(self.render_lines(&arranged, camera, drawn, cx))
             .children(self.render_boxes(&arranged, camera, false, true, cx))
+            .children(self.render_ports(&arranged, camera, true, cx))
             .children(hint);
         v_flex()
             .size_full()
@@ -1130,6 +1342,7 @@ impl SystemsCanvas {
                     .children(self.render_boxes(&arranged, camera, true, false, cx))
                     .child(self.render_lines(&arranged, camera, None, cx))
                     .children(self.render_boxes(&arranged, camera, false, false, cx))
+                    .children(self.render_ports(&arranged, camera, false, cx))
             }
             None => div().p_4().child(
                 Label::new("Nothing to show yet. Click to open the diagram.").color(Color::Muted),
@@ -1167,9 +1380,9 @@ impl SystemsCanvas {
             .lines
             .iter()
             .map(|it| {
-                let is_selected = selected
-                    .as_ref()
-                    .is_some_and(|key| it.from == *key || it.to == *key);
+                let is_selected = selected.as_ref().is_some_and(|key| {
+                    it.from == *key || it.to == *key || it.interface.as_ref() == Some(key)
+                });
                 let width = if is_selected { 2.5 } else { 1.5 };
                 // Connections have no direction.
                 let has_arrow = it.kind != LinkKind::Connect;
@@ -1212,6 +1425,75 @@ impl SystemsCanvas {
         .into_any_element()
     }
 
+    fn render_ports(
+        &self,
+        arranged: &Arranged,
+        camera: Camera,
+        is_active: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        /// Room for the name of a port.
+        const NAME: [f32; 2] = [90., 15.];
+        let scaled = |it: f32| px(it * camera.scale);
+        let mut shown = Vec::new();
+        for port in &arranged.ports {
+            let key = port.key.clone();
+            let item = self.view.as_ref().and_then(|it| it.item(&key));
+            let Some(item) = item else {
+                continue;
+            };
+            let is_edited = is_active && self.is_editing_field(&key, Field::Title, Place::Diagram);
+            let is_selected = is_active && self.selected.as_ref() == Some(&key);
+            let colors = cx.theme().colors();
+            let color = match is_selected {
+                true => colors.border_focused,
+                false => colors.text_accent,
+            };
+            let (background, muted) = (colors.editor_background, colors.text_muted);
+            let corner = camera.shown(port.at.map(|it| it - PORT / 2.));
+            let selector = format!("port-{key}");
+            shown.push(
+                div()
+                    .when(is_active, |it| it.debug_selector(move || selector))
+                    .absolute()
+                    .left(corner.x)
+                    .top(corner.y)
+                    .size(scaled(PORT))
+                    .border_1()
+                    .border_color(color)
+                    .bg(if is_selected { color } else { background })
+                    .into_any_element(),
+            );
+            // Above its line, which leaves from the middle.
+            let left = match port.out[0] < 0. {
+                true => port.at[0] - PORT - NAME[0],
+                false => port.at[0] + PORT,
+            };
+            let top = match port.out[1] < 0. {
+                true => port.at[1] - PORT - NAME[1],
+                false => port.at[1] + port.out[1] * PORT - port.out[0].abs() * (NAME[1] + 1.),
+            };
+            let corner = camera.shown([left, top]);
+            let name = div().absolute().left(corner.x).top(corner.y);
+            shown.push(if is_edited {
+                name.w(px(160.))
+                    .bg(background)
+                    .child(self.render_editor(cx))
+                    .into_any_element()
+            } else {
+                name.w(scaled(NAME[0]))
+                    .text_size(scaled(11.))
+                    .line_height(scaled(NAME[1]))
+                    .text_color(muted)
+                    .truncate()
+                    .when(port.out[0] < 0., |it| it.text_right())
+                    .child(item.title.clone().unwrap_or(key))
+                    .into_any_element()
+            });
+        }
+        shown
+    }
+
     /// The open boxes lie behind the lines, and the others before them.
     fn render_boxes(
         &self,
@@ -1240,8 +1522,13 @@ impl SystemsCanvas {
             if is_active && !is_visible {
                 continue;
             }
+            // Ports can be where the handle would be.
+            let has_ports = arranged.ports.iter().any(|it| {
+                it.out[0] > 0. && it.key.rsplit_once('.').map(|(it, _)| it) == Some(&placed.key)
+            });
             boxes.push(self.render_box(
                 placed,
+                has_ports,
                 item,
                 &view,
                 camera,
@@ -1256,6 +1543,7 @@ impl SystemsCanvas {
     fn render_box(
         &self,
         placed: &PlacedBox,
+        has_ports: bool,
         item: &Item,
         view: &SystemView,
         camera: Camera,
@@ -1267,7 +1555,7 @@ impl SystemsCanvas {
         let scale = camera.scale;
         let scaled = |it: f32| px(it * scale);
         let key = placed.key.clone();
-        let is_part = item.kind == ItemKind::Part;
+        let is_part = item.kind.is_named();
         let field = if is_part {
             Field::Title
         } else {
@@ -1370,7 +1658,10 @@ impl SystemsCanvas {
                     .debug_selector(move || handle_selector)
                     .absolute()
                     .right(px(-7.))
-                    .top(scaled(placed.size[1] / 2.) - px(7.))
+                    .top(match has_ports {
+                        true => px(-7.),
+                        false => scaled(placed.size[1] / 2.) - px(7.),
+                    })
                     .size(px(14.))
                     .rounded_full()
                     .border_2()
@@ -1575,6 +1866,61 @@ mod tests {
         // Another diagram of the same parts has its own places.
         let trace = Arranged::new(&view, &DiagramId::TRACE, None);
         assert!(trace.get("case.base").unwrap().at[0] < 900.);
+    }
+
+    #[test]
+    fn test_ports_are_at_the_side_of_what_they_join() {
+        let view = view(
+            json!([
+                { "key": "case", "kind": "part" },
+                { "key": "case.lid", "kind": "part", "parent": "case" },
+                { "key": "case.lid.slot", "kind": "port", "parent": "case.lid" },
+                { "key": "board", "kind": "part" },
+                { "key": "board.edge", "kind": "port", "parent": "board" },
+                { "key": "board.spare", "kind": "port", "parent": "board" },
+                { "key": "fit", "kind": "interface" },
+            ]),
+            json!([{
+                "kind": "connect", "from": "board.edge", "to": "case.lid.slot",
+                "interface": "fit",
+            }]),
+            json!([]),
+        );
+        let id = DiagramId::structure(None);
+        let arranged = Arranged::new(&view, &id, None);
+        let board = arranged.get("board").unwrap();
+        let (edge, slot) = (
+            arranged.port("board.edge").unwrap(),
+            arranged.port("case.lid.slot").unwrap(),
+        );
+        assert_eq!(edge.at[0], board.at[0]);
+        assert_eq!((edge.out, slot.out), ([-1., 0.], [1., 0.]));
+        let [line] = arranged.lines.as_slice() else {
+            panic!("{:?}", arranged.lines);
+        };
+        assert_eq!((line.curve[0], line.curve[3]), (edge.at, slot.at));
+        // Two at one side do not cover each other.
+        let spare = arranged.port("board.spare").unwrap();
+        assert!((spare.at[1] - edge.at[1]).abs() > PORT);
+        assert_eq!(arranged.port_at(edge.at, 1.).unwrap().key, "board.edge");
+
+        // A port moves to the other side with its part.
+        let moved = Arranged::new(&view, &id, Some(("board", [-900., 0.])));
+        assert_eq!(moved.port("board.edge").unwrap().out, [1., 0.]);
+
+        // Ports and what only joins them are not in the trace.
+        let trace = Arranged::new(&view, &DiagramId::TRACE, None);
+        assert_eq!(trace.boxes.len(), 3);
+        assert!(trace.ports.is_empty());
+        for (key, of) in [
+            ("case.lid.slot", Some("case")),
+            ("board.edge", None),
+            ("fit", None),
+        ] {
+            let shown = DiagramId::showing(view.item(key).unwrap(), &view);
+            assert_eq!(shown, DiagramId::structure(of.map(Into::into)), "{key}");
+            assert!(Arranged::new(&view, &shown, None).has(key), "{key}");
+        }
     }
 
     #[test]

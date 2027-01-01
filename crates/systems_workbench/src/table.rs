@@ -16,9 +16,10 @@ use crate::{
     words::Words,
 };
 
-const COLUMNS: [&str; 7] = [
+const COLUMNS: [&str; 8] = [
     "Name",
     "Statement",
+    "About",
     "From",
     "Stage",
     "Method",
@@ -26,15 +27,16 @@ const COLUMNS: [&str; 7] = [
     "Status",
 ];
 
-fn column(index: usize) -> Div {
+fn column(name: &str) -> Div {
     let cell = div().px_2().py_1().min_w_0().overflow_hidden();
-    match index {
-        0 => cell.flex_none().w(rems(4.5)),
-        1 => cell.flex_grow(3.).flex_basis(px(0.)),
-        2 => cell.flex_none().w(rems(5.)),
-        3 => cell.flex_none().w(rems(9.)),
-        4 => cell.flex_none().w(rems(8.)),
-        5 => cell.flex_grow(2.).flex_basis(px(0.)),
+    match name {
+        "Name" => cell.flex_none().w(rems(4.5)),
+        "Statement" => cell.flex_grow(3.).flex_basis(px(0.)),
+        "About" => cell.flex_none().w(rems(7.)),
+        "From" => cell.flex_none().w(rems(5.)),
+        "Stage" => cell.flex_none().w(rems(9.)),
+        "Method" => cell.flex_none().w(rems(8.)),
+        "Passes If" => cell.flex_grow(2.).flex_basis(px(0.)),
         _ => cell.flex_none().w(rems(7.5)),
     }
 }
@@ -53,6 +55,14 @@ fn status_label(status: Status, words: Words) -> Label {
         .color(status_color(status))
 }
 
+/// The columns that say something about this system.
+fn columns(view: Option<&SystemView>) -> impl Iterator<Item = &'static str> {
+    let has_about = view.is_some_and(|it| it.items.iter().any(|it| it.about.is_some()));
+    COLUMNS
+        .into_iter()
+        .filter(move |it| *it != "About" || has_about)
+}
+
 impl SystemsCanvas {
     pub(crate) fn table_rows(&self, cx: &App) -> Vec<Item> {
         let Some(view) = &self.view else {
@@ -61,12 +71,15 @@ impl SystemsCanvas {
         let filter = self.filter.as_ref().map(|it| it.read(cx).text(cx));
         let filter = filter.unwrap_or_default().trim().to_lowercase();
         let words = Words::now(cx);
-        let rows = view.requirements().into_iter().filter(|it| {
+        let level = self.level.as_deref();
+        let rows = view.requirements().into_iter();
+        let rows = rows.filter(|it| view.is_at_level(it, level)).filter(|it| {
             let text = format!(
-                "{} {} {} {}",
+                "{} {} {} {} {}",
                 it.key,
                 it.title.clone().unwrap_or_default(),
                 it.statement,
+                it.about.clone().unwrap_or_default(),
                 words.status(view.status(it))
             );
             text.to_lowercase().contains(&filter)
@@ -126,6 +139,7 @@ impl SystemsCanvas {
             .p_2()
             .gap_2()
             .child(filter)
+            .children(self.render_level(cx))
             .child(add(
                 "add-need",
                 words.kind(ItemKind::Need),
@@ -146,8 +160,8 @@ impl SystemsCanvas {
                 (!keys.is_empty()).then(|| self.render_check("check-all", label, keys, cx))
             }));
         let border = cx.theme().colors().border;
-        let header = COLUMNS.into_iter().enumerate().map(|(index, name)| {
-            column(index).child(Label::new(name).size(LabelSize::Small).color(Color::Muted))
+        let header = columns(self.view.as_deref()).map(|name| {
+            column(name).child(Label::new(name).size(LabelSize::Small).color(Color::Muted))
         });
         let header = h_flex()
             .flex_none()
@@ -163,7 +177,7 @@ impl SystemsCanvas {
                 .is_some_and(|it| it.requirements().is_empty())
             {
                 true => "Add a need or a requirement here, or write it in a document.",
-                false => "Nothing matches the filter.",
+                false => "Nothing matches the filter and the level.",
             };
             let hint = Label::new(hint).color(Color::Muted);
             div().p_4().child(hint).into_any_element()
@@ -191,7 +205,11 @@ impl SystemsCanvas {
     }
 
     fn add_row(&mut self, kind: &'static str, text: &'static str, cx: &mut Context<Self>) {
-        let added = self.change("add_item", json!({ "kind": kind, "statement": text }), cx);
+        let mut arguments = json!({ "kind": kind, "statement": text });
+        if kind == "requirement" && self.level.is_some() {
+            arguments["about"] = json!(self.level);
+        }
+        let added = self.change("add_item", arguments, cx);
         cx.spawn(async move |this, cx| {
             let Some(reply) = added.await else {
                 return Ok(());
@@ -220,26 +238,20 @@ impl SystemsCanvas {
                 "Statement",
                 cx,
             ),
+            small(item.about.clone().unwrap_or_default()).into_any_element(),
             small(origins.into()).into_any_element(),
             small(item.stage.map_or("", Stage::title).into())
                 .color(Color::Muted)
                 .into_any_element(),
-            // A need is met when its requirements are.
-            match item.kind {
-                ItemKind::Need => div().into_any_element(),
-                _ => self.render_method(&key, Place::Table, view, cx),
-            },
-            match item.kind {
-                ItemKind::Need => div().into_any_element(),
-                _ => self.render_field(
-                    &key,
-                    Field::Criterion,
-                    Place::Table,
-                    criterion.unwrap_or_default(),
-                    "",
-                    cx,
-                ),
-            },
+            self.render_method(&key, Place::Table, view, cx),
+            self.render_field(
+                &key,
+                Field::Criterion,
+                Place::Table,
+                criterion.unwrap_or_default(),
+                "",
+                cx,
+            ),
             div()
                 .id("status")
                 .tooltip(Tooltip::text(words.about_status(status)))
@@ -268,10 +280,11 @@ impl SystemsCanvas {
                 }),
             )
             .children(
-                cells
+                COLUMNS
                     .into_iter()
-                    .enumerate()
-                    .map(|(index, cell)| column(index).child(cell)),
+                    .zip(cells)
+                    .filter(|(name, _)| columns(Some(view)).any(|it| it == *name))
+                    .map(|(name, cell)| column(name).child(cell)),
             )
             .into_any_element()
     }
@@ -292,15 +305,14 @@ impl SystemsCanvas {
         choice_menu(id, method.map_or("Choose", Method::title), choices.into())
     }
 
-    /// The requirements of one stage inside its document.
+    /// The requirements of one stage inside its document, or what it tests.
     pub(crate) fn render_stage_table(&self, stage: Stage, cx: &mut Context<Self>) -> AnyElement {
         let Some(view) = self.view.clone() else {
             return div().into_any_element();
         };
         let border = cx.theme().colors().border;
         let words = Words::now(cx);
-        let rows = view.requirements().into_iter();
-        let rows = rows.filter(|it| it.stage == Some(stage)).map(|item| {
+        let rows = view.requirements_at(stage).into_iter().map(|item| {
             let key = item.key.clone();
             let small = |text: SharedString| Label::new(text).size(LabelSize::Small);
             h_flex()
@@ -313,9 +325,16 @@ impl SystemsCanvas {
                     let key = key.clone();
                     move |this, _, _, cx| this.select(Some(key.clone()), cx)
                 }))
-                .child(column(0).child(small(key).color(Color::Accent)))
-                .child(column(1).child(small(item.statement.clone())))
-                .child(column(6).child(status_label(view.status(item), words)))
+                .child(column("Name").child(small(key.clone()).color(Color::Accent)))
+                .child(column("Statement").child(small(item.statement.clone())))
+                .when(!stage.is_left(), |row| {
+                    let check = view.check_of(&key);
+                    let method = check.and_then(|it| it.method).map_or("", Method::title);
+                    let criterion = check.map(|it| it.statement.clone()).unwrap_or_default();
+                    row.child(column("Method").child(small(method.into())))
+                        .child(column("Passes If").child(small(criterion)))
+                })
+                .child(column("Status").child(status_label(view.status(item), words)))
         });
         let rows: Vec<_> = rows.collect();
         let is_empty = rows.is_empty();
@@ -325,7 +344,10 @@ impl SystemsCanvas {
             .border_color(border)
             .children(rows)
             .when(is_empty, |table| {
-                let hint = "This stage has no needs or requirements yet.";
+                let hint = match stage.is_left() {
+                    true => "This stage has no needs or requirements yet.",
+                    false => "There is nothing to test at this stage yet.",
+                };
                 table.child(Label::new(hint).size(LabelSize::Small).color(Color::Muted))
             })
             .into_any_element()
@@ -373,6 +395,7 @@ pub(crate) fn csv(view: &SystemView) -> String {
         let cells = [
             item.key.to_string(),
             item.statement.to_string(),
+            item.about.clone().unwrap_or_default().to_string(),
             view.sources(LinkKind::Derive, &item.key).join(" "),
             item.stage.map_or("", Stage::title).into(),
             check

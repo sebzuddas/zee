@@ -10,7 +10,7 @@ purpose = "Keeps the needs, requirements, and architecture of a project in one S
 gaps = [
   "Accepting or rejecting proposals, validating a stage, and marking results. The person decides about those.",
   "Running the check of a requirement. The person clicks Check.",
-  "Moving, removing, and importing blocks of a document.",
+  "Moving, removing, and importing blocks of a document, and adding the heading of a part.",
   "Diagrams: moving boxes and pictures of them.",
 ]
 

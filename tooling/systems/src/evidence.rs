@@ -12,7 +12,7 @@ use simulator_kit::Result;
 
 use crate::{
     files::{Files, RESULTS, Stamp, hash},
-    model::{Item, Kind, LinkKind, Model, Stage},
+    model::{Item, LinkKind, Model, Stage},
     page,
 };
 
@@ -242,7 +242,7 @@ fn checked(evidence: &Evidence, model: &Model, key: &str) -> String {
 fn origins<'a>(model: &'a Model, key: &'a str) -> impl Iterator<Item = &'a String> {
     model.links_of(key).filter_map(move |it| match it.kind {
         LinkKind::Derive if it.to == key => Some(&it.from),
-        LinkKind::Satisfy if it.from == key => Some(&it.to),
+        LinkKind::Satisfy | LinkKind::Verify if it.from == key => Some(&it.to),
         _ => None,
     })
 }
@@ -252,19 +252,46 @@ fn said(model: &Model, item: &Item) -> String {
     let checks: Vec<_> = checks.map(|it| (&it.statement, it.method)).collect();
     let mut origins: Vec<_> = origins(model, &item.key).collect();
     origins.sort();
-    let said = json!([item.kind, item.title, item.statement, checks, origins]);
-    hash(said.to_string().as_bytes())
+    let mut said = vec![json!([
+        item.kind,
+        item.title,
+        item.statement,
+        checks,
+        origins
+    ])];
+    // Validations from before there were these stay valid.
+    said.extend(item.about.as_ref().map(|it| json!(it)));
+    said.extend(item.method.map(|it| json!(it)));
+    let said = match said.as_slice() {
+        [only] => only.to_string(),
+        said => json!(said).to_string(),
+    };
+    hash(said.as_bytes())
 }
 
 /// What a person sees when they validate a stage.
-fn seen(files: &Files, model: &Model, stage: Stage) -> (String, BTreeMap<String, String>) {
+fn seen(
+    evidence: &Evidence,
+    files: &Files,
+    model: &Model,
+    stage: Stage,
+) -> (String, BTreeMap<String, String>) {
     let blocks = page::blocks(files.page(stage).map_or("", |it| it));
     let text = blocks.iter().filter(|it| it.item.is_none());
     let text: Vec<_> = text.map(|it| it.text.trim()).collect();
     let items = model.items.iter();
-    let items = items.filter(|it| it.stage == Some(stage) && it.kind != Kind::Check);
+    let items = items.filter(|it| it.stage == Some(stage));
     let mut next: Vec<_> = items.map(|it| it.key.clone()).collect();
     let mut items = BTreeMap::new();
+    if !stage.is_left() {
+        // Whoever validates a stage of checks has also seen how they went.
+        for key in &next {
+            for result in evidence.results_of(model, key) {
+                let name = format!("the result of {}", result.item);
+                items.insert(name, result.passed.to_string());
+            }
+        }
+    }
     while let Some(key) = next.pop() {
         let Ok(item) = model.item(&key) else {
             continue;
@@ -290,6 +317,17 @@ impl Evidence {
         let text = toml::to_string(self).map_err(|error| error.to_string())?;
         files.set(RESULTS, text);
         Ok(())
+    }
+
+    /// The results for what a check is about.
+    fn results_of<'a>(
+        &'a self,
+        model: &'a Model,
+        check: &'a str,
+    ) -> impl Iterator<Item = &'a CheckResult> {
+        let verified = model.links_of(check);
+        let verified = verified.filter(move |it| it.kind == LinkKind::Verify && it.from == check);
+        verified.filter_map(|it| self.results.iter().find(|result| result.item == it.to))
     }
 
     /// Adds a link, or replaces the one to the same thing.
@@ -336,8 +374,8 @@ impl Evidence {
         designs: &mut DesignFiles,
     ) -> Result<()> {
         let item = model.item(&record.item)?;
-        if item.kind != Kind::Requirement {
-            return Err(format!("{} is not a requirement.", record.item));
+        if !item.kind.is_requirement() {
+            return Err(format!("{} is not a need or a requirement.", record.item));
         }
         let mut files = BTreeMap::new();
         for link in self.designs.iter().filter(|it| it.item == record.item) {
@@ -362,7 +400,7 @@ impl Evidence {
 
     pub fn validate(&mut self, by: Validate, files: &Files, model: &Model) -> Result<()> {
         let Validate { stage, by, at } = by;
-        let (text, items) = seen(files, model, stage);
+        let (text, items) = seen(self, files, model, stage);
         if files.page(stage).is_none() && items.is_empty() {
             let stage = stage.title();
             return Err(format!("The {stage} has nothing to validate yet."));
@@ -439,7 +477,7 @@ impl Evidence {
         });
         let results: Vec<_> = results.collect();
         let validations = self.validations.iter().map(|it| {
-            let (text, items) = seen(files, model, it.stage);
+            let (text, items) = seen(self, files, model, it.stage);
             let mut changes = Vec::new();
             if text != it.text {
                 changes.push("the text".to_owned());

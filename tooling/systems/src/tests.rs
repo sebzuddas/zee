@@ -941,3 +941,309 @@ fn test_agents_cannot_decide() {
     let view = session.ask("view", json!({}));
     assert_eq!(view["evidence"]["designs"][0]["name"], "The wall");
 }
+
+/// A controller with a board and a bracket in it, and what each has to do.
+fn controller() -> Session {
+    let mut session = Session::new("");
+    let steps = [
+        (
+            "create_document",
+            json!({ "stage": "concept_of_operations" }),
+        ),
+        ("create_document", json!({ "stage": "system_requirements" })),
+        (
+            "add_item",
+            json!({ "kind": "need", "statement": "The board stays in place." }),
+        ),
+        (
+            "add_item",
+            json!({ "kind": "requirement", "statement": "It runs from 24 V.", "parent": "N-1" }),
+        ),
+        ("add_item", json!({ "kind": "part", "title": "Case" })),
+        (
+            "add_item",
+            json!({ "kind": "part", "title": "Front rail", "parent": "Case" }),
+        ),
+        ("add_item", json!({ "kind": "part", "title": "Main board" })),
+        (
+            "add_item",
+            json!({ "kind": "port", "title": "edge", "parent": "Main board" }),
+        ),
+        (
+            "add_item",
+            json!({ "kind": "port", "title": "slot", "parent": "Case.Front rail" }),
+        ),
+        (
+            "add_interface",
+            json!({ "from": "Main board.edge", "to": "Case.Front rail.slot" }),
+        ),
+        (
+            "add_item",
+            json!({
+                "kind": "requirement", "statement": "Walls shall be 2 mm thick.",
+                "parent": "R-1", "about": "Case.Front rail",
+            }),
+        ),
+        (
+            "add_item",
+            json!({
+                "kind": "requirement", "statement": "The case shall hold the board.",
+                "parent": "R-1", "about": "Case",
+            }),
+        ),
+        (
+            "add_item",
+            json!({
+                "kind": "requirement", "statement": "The board shall slide in by hand.",
+                "parent": "R-1", "about": "Main board to Front rail",
+            }),
+        ),
+    ];
+    for (method, params) in steps {
+        let done = session.try_ask(method, params.clone());
+        done.unwrap_or_else(|error| panic!("{method} {params}: {error}"));
+        session.assert_sound();
+    }
+    session
+}
+
+#[test]
+fn test_checks_are_beside_the_level_that_they_check() {
+    let mut session = controller();
+    for key in ["N-1", "R-1", "R-2", "R-3", "R-4"] {
+        session.ask("set_check", json!({ "key": key, "method": "test" }));
+    }
+    let places = [
+        ("V-1", "validation"),
+        ("V-2", "system_verification"),
+        ("V-3", "component_tests"),
+        ("V-4", "integration"),
+        ("V-5", "integration"),
+    ];
+    for (key, stage) in places {
+        assert_eq!(session.item(key)["stage"], stage, "{key}");
+    }
+    let trace = session.ask("trace", json!({ "key": "V-3" }));
+    assert_eq!(trace["comes_from"], json!(["R-2", "R-1", "N-1"]));
+    let view = session.ask("view", json!({}));
+    let links = view["links"].as_array().unwrap().iter();
+    let interfaces: Vec<_> = links.filter(|it| it["kind"] == "connect").collect();
+    assert_eq!(
+        interfaces,
+        [&json!({
+            "kind": "connect", "from": "Main board.edge", "to": "Case.Front rail.slot",
+            "interface": "Main board to Front rail",
+        })]
+    );
+
+    session.ask(
+        "add_item",
+        json!({ "kind": "part", "title": "lip", "parent": "Case.Front rail" }),
+    );
+    assert_eq!(session.item("V-3")["stage"], "integration");
+    session.ask("undo", json!({}));
+    session.ask("set_about", json!({ "key": "R-2", "about": null }));
+    assert_eq!(session.item("V-3")["stage"], "system_verification");
+    session.ask("undo", json!({}));
+
+    session.ask("create_document", json!({ "stage": "component_tests" }));
+    let last = session.blocks("component_tests").pop().unwrap();
+    assert_eq!(last["kind"], "table");
+    let refused = session.refused(
+        "add_item",
+        json!({ "kind": "requirement", "statement": "It shall fit.", "stage": "integration" }),
+    );
+    assert!(refused.contains("Nothing else belongs there"), "{refused}");
+
+    session.ask("save", json!({}));
+    if let Some(folder) = env::var_os("ZEE_SYSTEMS_KEEP") {
+        fs::copy(
+            session.path("bracket.sysml"),
+            Path::new(&folder).join("controller.sysml"),
+        )
+        .unwrap();
+    }
+    let before = session.ask("view", json!({}));
+    let mut session = session.open_again();
+    assert_eq!(session.ask("view", json!({}))["items"], before["items"]);
+}
+
+#[test]
+fn test_parts_keep_their_requirements_and_ports_when_renamed_or_deleted() {
+    let mut session = controller();
+    session.ask(
+        "link",
+        json!({ "kind": "satisfy", "from": "Main board to Front rail", "to": "R-4" }),
+    );
+    session.ask("set_title", json!({ "key": "Case", "title": "Housing" }));
+    assert_eq!(session.item("R-2")["about"], "Housing.Front rail");
+    assert_eq!(session.item("R-3")["about"], "Housing");
+    assert_eq!(
+        session.item("Housing.Front rail.slot")["parent"],
+        "Housing.Front rail"
+    );
+    let heads = |session: &mut Session| -> Vec<_> {
+        let blocks = session.blocks("system_requirements").into_iter();
+        let blocks = blocks.filter(|it| it["part"] != Value::Null);
+        blocks
+            .map(|it| (it["part"].clone(), it["text"].clone()))
+            .collect()
+    };
+    assert!(heads(&mut session).contains(&(json!("Housing"), json!("Housing"))));
+    session.ask(
+        "set_title",
+        json!({ "key": "Main board to Front rail", "title": "Rail fit" }),
+    );
+    assert_eq!(session.item("R-4")["about"], "Rail fit");
+    session.assert_sound();
+
+    let refused = session.refused("delete_item", json!({ "key": "Main board" }));
+    assert!(refused.contains("Rail fit"), "{refused}");
+    let refused = session.refused("delete_item", json!({ "key": "Housing" }));
+    assert!(refused.contains("R-3 and Housing"), "{refused}");
+    session.ask(
+        "delete_item",
+        json!({ "key": "Housing", "with_links": true }),
+    );
+    session.assert_sound();
+    for key in ["R-2", "R-3", "R-4"] {
+        assert_eq!(session.item(key)["about"], Value::Null, "{key}");
+        assert!(session.index_of("system_requirements", key).is_some());
+    }
+    assert_eq!(session.item("Rail fit"), Value::Null);
+    assert_eq!(heads(&mut session), []);
+    session.ask("undo", json!({}));
+    assert_eq!(session.item("R-3")["about"], "Housing");
+}
+
+#[test]
+fn test_a_heading_says_what_requirements_are_about() {
+    let mut session = controller();
+    let stage = "system_requirements";
+    let over = |session: &mut Session, key: &str| {
+        let index = session.index_of(stage, key).unwrap();
+        let blocks = session.blocks(stage);
+        let mut above = blocks[..index].iter().rev();
+        above.find(|it| it["kind"] == "heading").unwrap()["part"].clone()
+    };
+    assert_eq!(over(&mut session, "R-1"), Value::Null);
+    assert_eq!(over(&mut session, "R-3"), "Case");
+    session.ask(
+        "add_item",
+        json!({ "kind": "requirement", "statement": "It is for everything." }),
+    );
+    assert_eq!(over(&mut session, "R-5"), Value::Null);
+
+    let index = session.index_of(stage, "R-3").unwrap();
+    session.ask(
+        "add_item",
+        json!({ "kind": "requirement", "statement": "It is blue.", "block": index }),
+    );
+    assert_eq!(session.item("R-6")["about"], "Case");
+
+    let (from, to) = (session.index_of(stage, "R-5").unwrap(), index);
+    let before = session.ask("view", json!({}));
+    let asked = session.ask(
+        "move_block",
+        json!({ "stage": stage, "from": from, "to": to }),
+    );
+    assert_eq!(asked["asks"], "R-5 would then be about Case.");
+    assert_eq!(session.ask("view", json!({})), before);
+    session.ask(
+        "move_block",
+        json!({ "stage": stage, "from": from, "to": to, "with_about": true }),
+    );
+    assert_eq!(session.item("R-5")["about"], "Case");
+    assert_eq!(over(&mut session, "R-5"), "Case");
+
+    session.ask("set_about", json!({ "key": "R-5", "about": "Main board" }));
+    assert_eq!(over(&mut session, "R-5"), "Main board");
+    session.ask("set_about", json!({ "key": "R-5" }));
+    assert_eq!(over(&mut session, "R-5"), Value::Null);
+
+    let blocks = session.blocks(stage);
+    let heading = blocks.iter().position(|it| it["part"] == "Case").unwrap();
+    session.ask(
+        "move_block",
+        json!({ "stage": stage, "from": heading, "to": 0 }),
+    );
+    assert_eq!(over(&mut session, "R-3"), "Case");
+    assert_eq!(over(&mut session, "R-6"), "Case");
+    let refused = session.refused(
+        "add_block",
+        json!({ "stage": stage, "kind": "heading", "part": "Case" }),
+    );
+    assert!(refused.contains("already"), "{refused}");
+    session.assert_sound();
+}
+
+#[test]
+fn test_hints_at_what_is_missing() {
+    let mut session = controller();
+    let gaps = |session: &mut Session| {
+        let gaps = session.ask("read_model", json!({}))["gaps"].clone();
+        let gaps = gaps.as_array().unwrap().clone().into_iter();
+        let gaps = gaps.map(|it| format!("{} {}", it["key"], it["kind"]).replace('"', ""));
+        gaps.collect::<Vec<_>>()
+    };
+    // A requirement about how the board fits in the case asks for both of them.
+    let unfulfilled = ["R-2 unfulfilled", "R-3 unfulfilled", "R-4 unfulfilled"];
+    assert_eq!(gaps(&mut session), unfulfilled);
+    session.ask("add_item", json!({ "kind": "part", "title": "Display" }));
+    assert_eq!(
+        gaps(&mut session),
+        [&unfulfilled[..], &["Display unasked"]].concat()
+    );
+    session.ask("delete_item", json!({ "key": "Display" }));
+    session.ask(
+        "link",
+        json!({ "kind": "satisfy", "from": "Main board", "to": "R-4" }),
+    );
+    session.ask(
+        "add_item",
+        json!({ "kind": "requirement", "statement": "It is blue." }),
+    );
+    assert_eq!(
+        gaps(&mut session),
+        [
+            "R-2 unfulfilled",
+            "R-3 unfulfilled",
+            "R-5 no_source",
+            "R-5 unfulfilled"
+        ]
+    );
+}
+
+#[test]
+fn test_agents_can_propose_levels_and_interfaces() {
+    let mut session = Session::new("");
+    let changes = json!([
+        { "command": "add_item", "arguments": { "kind": "part", "title": "Case" } },
+        { "command": "add_item", "arguments": { "kind": "part", "title": "Board" } },
+        { "command": "add_item", "arguments": { "kind": "port", "title": "rail", "parent": "Case" } },
+        { "command": "add_item", "arguments": { "kind": "port", "title": "edge", "parent": "Board" } },
+        { "command": "add_interface", "arguments": { "from": "Board.edge", "to": "Case.rail" } },
+        { "command": "add_item", "arguments": {
+            "kind": "requirement", "statement": "The board shall slide in.", "about": "Board to Case",
+        } },
+        { "command": "set_about", "arguments": { "key": "R-1", "about": "Case" } },
+    ]);
+    let proposed = session.ask("propose", json!({ "by": "Codex", "changes": changes }));
+    assert_eq!(proposed["names"][4], "Board to Case");
+    session.ask("accept", json!({ "ids": [1, 2, 3, 4, 5, 6, 7] }));
+    assert_eq!(session.item("R-1")["about"], "Case");
+    session.assert_sound();
+}
+
+#[test]
+fn test_validations_from_before_levels_stay_valid() {
+    let mut session = Session::new("");
+    let need = json!({ "kind": "need", "statement": "test need 1" });
+    session.ask("add_item", need);
+    let now = json!({ "stage": "concept_of_operations", "by": "Me", "at": "Now" });
+    session.ask("validate", now);
+    session.ask("save", json!({}));
+    let results = session.file("bracket.system/results.toml");
+    // As the version without levels wrote it.
+    assert!(results.contains("N-1 = \"463e760d8ed40fe1\""), "{results}");
+}

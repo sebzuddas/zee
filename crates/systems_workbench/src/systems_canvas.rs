@@ -35,6 +35,8 @@ const OVERDRAW: Pixels = px(600.);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Page {
+    /// All stages at once.
+    Vee,
     Document(Stage),
     Table,
     Diagram(DiagramId),
@@ -100,6 +102,8 @@ pub struct SystemsCanvas {
     pub(crate) view: Option<Arc<SystemView>>,
     pub(crate) page: Page,
     pub(crate) selected: Option<SharedString>,
+    /// The part that the V and the table are about, or nothing for the whole system.
+    pub(crate) level: Option<SharedString>,
     pub(crate) editing: Option<Editing>,
     /// Text to open for typing with the next frame: one that was refused, so that it is
     /// not lost, or one of an item that is not in the view yet.
@@ -164,8 +168,11 @@ impl SystemsCanvas {
         let (Some(key), Some(view)) = (&self.revealed, self.view.clone()) else {
             return;
         };
-        if view.item(key).is_none() {
+        let Some(item) = view.item(key) else {
             return;
+        };
+        if !view.is_at_level(item, self.level.as_deref()) {
+            self.level = None;
         }
         let place = |stage: Stage| {
             let document = view.document(stage)?;
@@ -174,12 +181,11 @@ impl SystemsCanvas {
         };
         let shown = match &self.page {
             Page::Document(stage) => place(*stage).map(|index| (self.page.clone(), index)),
-            Page::Table => None,
+            Page::Vee | Page::Table => None,
             Page::Diagram(id) => {
                 let (id, key) = (id.clone(), key.clone());
                 if !self.reveal_box(&id, &key) {
-                    let other = view.item(&key).map(DiagramId::showing);
-                    self.show_page(Page::Diagram(other.unwrap_or(DiagramId::TRACE)), cx);
+                    self.show_page(Page::Diagram(DiagramId::showing(item, &view)), cx);
                 }
                 self.revealed = None;
                 return;
@@ -197,6 +203,8 @@ impl SystemsCanvas {
         if let Some((page, index)) = shown {
             self.show_page(page, cx);
             self.rows.scroll_to_reveal_item(index);
+        } else if self.page == Page::Vee {
+            self.show_page(Page::Diagram(DiagramId::showing(item, &view)), cx);
         }
         self.revealed = None;
     }
@@ -205,7 +213,7 @@ impl SystemsCanvas {
         match &self.page {
             Page::Document(stage) => self.document_rows(*stage).len(),
             Page::Table => self.table_rows(cx).len(),
-            Page::Diagram(_) => 0,
+            Page::Vee | Page::Diagram(_) => 0,
         }
     }
 
@@ -604,11 +612,14 @@ impl SystemsCanvas {
     pub(crate) fn item_choices(&self, key: &SharedString, cx: &Context<Self>) -> Vec<MenuChoice> {
         let item = self.view.as_ref().and_then(|it| it.item(key));
         let document = item.and_then(|it| it.stage).map(Page::Document);
-        let table = item.filter(|it| it.kind != ItemKind::Part);
+        let document = document.filter(|_| item.is_some_and(|it| it.kind.is_documented()));
+        let table = item.filter(|it| !it.kind.is_named());
         let table = table.map(|_| Page::Table);
-        let diagram = item.map(|it| Page::Diagram(DiagramId::showing(it)));
+        let view = self.view.as_ref();
+        let diagram = item.zip(view);
+        let diagram = diagram.map(|(it, view)| Page::Diagram(DiagramId::showing(it, view)));
         let others = match &self.page {
-            Page::Document(_) => [("Go to Table", table), ("Go to Diagram", diagram)],
+            Page::Vee | Page::Document(_) => [("Go to Table", table), ("Go to Diagram", diagram)],
             Page::Table => [("Go to Document", document), ("Go to Diagram", diagram)],
             Page::Diagram(_) => [("Go to Document", document), ("Go to Table", table)],
         };
@@ -658,7 +669,7 @@ impl SystemsCanvas {
     fn import_markdown(&mut self, _: &ImportMarkdown, _: &mut Window, cx: &mut Context<Self>) {
         let stage = match self.page {
             Page::Document(stage) => stage,
-            Page::Table | Page::Diagram(_) => Stage::SystemRequirements,
+            Page::Vee | Page::Table | Page::Diagram(_) => Stage::SystemRequirements,
         };
         let folder = self.design.read(cx).project_folder(cx);
         let chosen = choose_file(folder.as_deref(), "Import", cx);
@@ -697,6 +708,7 @@ impl SystemsCanvas {
                 return Ok(());
             };
             let notice = match reply["proposed"].as_u64().unwrap_or(0) {
+                0 if !stage.is_left() => "The text is in the document.".into(),
                 0 => "The text is in the document. It seems to have no requirements.".into(),
                 1 => "Found 1 requirement. Accept or reject it at the right.".into(),
                 count => format!("Found {count} requirements. Accept or reject them at the right."),
@@ -725,6 +737,9 @@ impl SystemsCanvas {
         if self.selected.as_ref().is_some_and(is_gone) {
             self.selected = None;
             self.deleting = None;
+        }
+        if self.level.as_ref().is_some_and(is_gone) {
+            self.level = None;
         }
         if let Some(editing) = &mut self.editing {
             editing.target = Self::follow_blocks(editing.target.clone(), &view);
@@ -814,8 +829,9 @@ impl WorkbenchCanvas for SystemsCanvas {
             focus_handle,
             design,
             view: None,
-            page: Page::Document(Stage::ConceptOfOperations),
+            page: Page::Vee,
             selected: None,
+            level: None,
             editing: None,
             waiting: None,
             deleting: None,
@@ -866,11 +882,25 @@ impl WorkbenchCanvas for SystemsCanvas {
             let id = DiagramId { kind, of: None };
             page(words.diagram(kind), Page::Diagram(id))
         });
-        let documents = Stage::ALL.map(|stage| page(stage.title(), Page::Document(stage)));
+        let document = |stage: Stage| page(stage.title(), Page::Document(stage));
+        let shown = match self.page {
+            Page::Document(stage) if !stage.is_left() => stage.title(),
+            _ => "Tests",
+        };
         vec![
             Tool::Switch {
+                id: "vee",
+                choices: vec![page("V-Model", Page::Vee)],
+            },
+            Tool::Separator,
+            Tool::Switch {
                 id: "documents",
-                choices: documents.into(),
+                choices: Stage::PAIRS.map(|(left, _)| document(left)).into(),
+            },
+            Tool::Menu {
+                id: "tests",
+                label: shown.into(),
+                choices: Stage::PAIRS.map(|(_, right)| document(right)).into(),
             },
             Tool::Separator,
             Tool::Switch {
@@ -983,6 +1013,7 @@ impl Render for SystemsCanvas {
             self.edit(target, &text, window, cx);
         }
         let page = match self.page.clone() {
+            Page::Vee => self.render_vee(cx),
             Page::Document(stage) => self.render_document(stage, cx),
             Page::Table => self.render_table(window, cx),
             Page::Diagram(id) => self.render_diagram(&id, cx),
@@ -1020,6 +1051,7 @@ mod tests {
         document::DocumentRow,
         system_view::{LinkKind, Status},
         table::csv,
+        vee::Progress,
     };
 
     const CONCEPT: Stage = Stage::ConceptOfOperations;
@@ -1218,6 +1250,7 @@ mod tests {
             cx,
         };
         system.wait_until("the system is shown", |_| true);
+        system.show(Page::Document(CONCEPT));
         Some(system)
     }
 
@@ -1405,7 +1438,7 @@ mod tests {
         system.canvas.read_with(system.cx, |canvas, _| {
             let table = csv(canvas.view.as_ref().unwrap());
             assert!(
-                table.contains("R-1,\"Walls, 2 mm.\",N-1,System Requirements"),
+                table.contains("R-1,\"Walls, 2 mm.\",,N-1,System Requirements"),
                 "{table}"
             );
         });
@@ -1874,6 +1907,223 @@ mod tests {
         system.wait_until("it is withdrawn", |it| changes(it).is_none());
     }
 
+    /// A board in a case, with a requirement for each level.
+    fn add_controller(system: &mut TestSystem) {
+        for (command, arguments) in [
+            ("add_item", json!({ "kind": "part", "title": "case" })),
+            (
+                "add_item",
+                json!({ "kind": "part", "title": "rail", "parent": "case" }),
+            ),
+            ("add_item", json!({ "kind": "part", "title": "board" })),
+            (
+                "add_item",
+                json!({ "kind": "need", "statement": "It is safe to touch." }),
+            ),
+            (
+                "add_item",
+                json!({ "kind": "requirement", "statement": "It is closed.", "parent": "N-1" }),
+            ),
+            (
+                "add_item",
+                json!({
+                    "kind": "requirement", "statement": "The rail is 2 mm thick.",
+                    "parent": "R-1", "about": "case.rail",
+                }),
+            ),
+            (
+                "link",
+                json!({ "kind": "satisfy", "from": "case.rail", "to": "R-2" }),
+            ),
+            (
+                "set_check",
+                json!({ "key": "R-2", "criterion": "A caliper shows it." }),
+            ),
+        ] {
+            system.change(command, arguments);
+        }
+        system.wait_until("the controller is there", |it| {
+            it.check_of("R-2").is_some() && it.items.len() == 7
+        });
+    }
+
+    #[gpui::test]
+    async fn test_the_v_shows_how_far_each_stage_is(cx: &mut TestAppContext) {
+        let Some(mut system) = open_system(cx).await else {
+            return;
+        };
+        add_controller(&mut system);
+        system.show(Page::Vee);
+        let progress = |system: &mut TestSystem, stage| {
+            system.canvas.read_with(system.cx, |canvas, _| {
+                let view = canvas.view.as_ref().unwrap();
+                let progress = Progress::new(view, stage, canvas.level.as_deref());
+                (progress.needs + progress.requirements, progress.done)
+            })
+        };
+        assert_eq!(progress(&mut system, CONCEPT), (1, 1));
+        assert_eq!(progress(&mut system, REQUIREMENTS), (2, 2));
+        assert_eq!(progress(&mut system, Stage::ComponentTests), (1, 0));
+        assert_eq!(progress(&mut system, Stage::SystemVerification), (1, 0));
+        let passed = json!({
+            "item": "R-2", "passed": true, "note": "", "by": "A", "at": "today",
+        });
+        system.change("record_result", passed);
+        system.wait_until("it passes", |it| it.result_of("R-2").is_some());
+        assert_eq!(progress(&mut system, Stage::ComponentTests), (1, 1));
+
+        // Only the board has nothing that asks for it, and the hint leads there.
+        system.click("gap-board");
+        let (page, selected) = system.canvas.read_with(system.cx, |canvas, _| {
+            (canvas.page.clone(), canvas.selected.clone())
+        });
+        assert_eq!(page, Page::Diagram(DiagramId::structure(None)));
+        assert_eq!(selected.as_deref(), Some("board"));
+
+        system.show(Page::Vee);
+        let rows = |system: &mut TestSystem| {
+            let canvas = &system.canvas;
+            canvas.read_with(system.cx, |canvas, cx| {
+                let rows = canvas.table_rows(cx).into_iter();
+                rows.map(|it| it.key.to_string()).collect::<Vec<_>>()
+            })
+        };
+        let set_level = |system: &mut TestSystem, level: &str| {
+            system.canvas.update(system.cx, |canvas, cx| {
+                canvas.set_level(Some(level.to_owned().into()), cx)
+            });
+            system.cx.run_until_parked();
+        };
+        set_level(&mut system, "case");
+        assert_eq!(rows(&mut system), ["N-1", "R-2"]);
+        assert_eq!(progress(&mut system, Stage::SystemVerification), (0, 0));
+        assert!(system.cx.debug_bounds("gap-board").is_none());
+        set_level(&mut system, "board");
+        assert!(rows(&mut system).is_empty());
+
+        // What is added at a level is about it, and stays visible.
+        system.show(Page::Table);
+        system.click("add-requirement");
+        system.wait_for_typing("New requirement");
+        assert_eq!(rows(&mut system), ["R-3"]);
+        system.cx.dispatch_action(menu::Cancel);
+        system.canvas.read_with(system.cx, |canvas, _| {
+            let item = canvas.view.as_ref().unwrap().item("R-3").unwrap();
+            assert_eq!(item.about.as_deref(), Some("board"));
+        });
+        system.show(Page::Vee);
+        system.click("stage-componenttests");
+        let page = system
+            .canvas
+            .read_with(system.cx, |canvas, _| canvas.page.clone());
+        assert_eq!(page, Page::Document(Stage::ComponentTests));
+        assert!(system.cx.debug_bounds("start-template").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_a_line_between_ports_is_an_interface(cx: &mut TestAppContext) {
+        let Some(mut system) = open_system(cx).await else {
+            return;
+        };
+        for title in ["board", "case"] {
+            system.change("add_item", json!({ "kind": "part", "title": title }));
+        }
+        system.wait_until("both parts are there", |it| it.items.len() == 2);
+        system.show(Page::Diagram(DiagramId::structure(None)));
+        for (part, port) in [("box-board", "edge"), ("box-case", "slot")] {
+            let corner = system.cx.debug_bounds(part).unwrap().origin;
+            let inside = corner + gpui::point(px(30.), px(10.));
+            system.cx.simulate_click(inside, Modifiers::default());
+            system.click("add-port");
+            system.wait_for_typing("port1");
+            system.write(port);
+            system.enter();
+            let key = format!("{}.{port}", &part[4..]);
+            system.wait_until("the port has its name", |it| it.item(&key).is_some());
+        }
+        let (from, to) = (
+            system.center("port-board.edge"),
+            system.center("port-case.slot"),
+        );
+        system.drag(from, to);
+        system.wait_until("the line is an interface", |it| {
+            it.ends("board to case")
+                .is_some_and(|(from, to)| from == "board.edge" && to == "case.slot")
+        });
+        let requirement = json!({
+            "kind": "requirement", "statement": "It slides in.", "about": "board to case",
+        });
+        system.change("add_item", requirement);
+        system.wait_until("the requirement is there", |it| it.item("R-1").is_some());
+        system.canvas.read_with(system.cx, |canvas, _| {
+            let view = canvas.view.as_ref().unwrap();
+            let item = view.item("R-1").unwrap();
+            assert_eq!(view.tested_at(item), Some(Stage::Integration));
+            assert!(view.is_at_level(item, Some("case")));
+            let losses = view.losses("case");
+            assert!(losses.contains(&"board to case".into()), "{losses:?}");
+        });
+        system.undo();
+        system.undo();
+        system.wait_until("the ports are still there", |it| {
+            it.links.is_empty() && it.item("case.slot").is_some()
+        });
+    }
+
+    #[gpui::test]
+    async fn test_a_section_says_what_requirements_are_about(cx: &mut TestAppContext) {
+        let Some(mut system) = open_system(cx).await else {
+            return;
+        };
+        system.change("add_item", json!({ "kind": "part", "title": "case" }));
+        let text = json!({
+            "stage": REQUIREMENTS, "index": 0, "kind": "paragraph", "text": "All of it.",
+        });
+        system.change("add_block", text);
+        system.wait_until("the text is there", |it| texts(it, REQUIREMENTS).len() == 1);
+        system.show(Page::Document(REQUIREMENTS));
+        system.click("document-end");
+        system.write("/heading for case");
+        system.enter();
+        system.wait_until("the heading is there", |it| {
+            let blocks = &it.document(REQUIREMENTS).unwrap().blocks;
+            blocks.last().unwrap().part.as_deref() == Some("case")
+        });
+        system.click("document-end");
+        system.write("/requirement");
+        system.enter();
+        system.write("It is closed.");
+        system.enter();
+        let about = |it: &SystemView| it.item("R-1").map(|it| it.about.clone());
+        system.wait_until("the requirement is about the part", |it| {
+            about(it) == Some(Some("case".into()))
+        });
+        system.cx.dispatch_action(menu::Cancel);
+
+        for (answer, expected) in [("Cancel", Some("case")), ("Move", None)] {
+            let (from, to) = (system.center("handle-2"), system.center("block-0"));
+            system.drag(from, to);
+            for _ in 0..500 {
+                system.cx.run_until_parked();
+                if system.cx.has_pending_prompt() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            system.canvas.read_with(system.cx, |canvas, _| {
+                let view = canvas.view.as_ref().unwrap();
+                assert_eq!(about(view), Some(Some("case".into())));
+            });
+            system.cx.simulate_prompt_answer(answer);
+            system.wait_until("the answer is followed", |it| {
+                about(it) == Some(expected.map(Into::into))
+            });
+        }
+        system.wait_until("the block is at its new place", |it| {
+            texts(it, REQUIREMENTS).first().map(String::as_str) == Some("It is closed.")
+        });
+    }
+
     #[gpui::test]
     async fn test_other_words_change_nothing_but_the_screen(cx: &mut TestAppContext) {
         let Some(mut system) = open_system(cx).await else {
@@ -1914,7 +2164,9 @@ mod tests {
             .canvas
             .read_with(system.cx, |it, _| csv(it.view.as_ref().unwrap()));
         let pages = [
+            Page::Vee,
             Page::Document(CONCEPT),
+            Page::Document(Stage::Integration),
             Page::Table,
             Page::Diagram(DiagramId::TRACE),
             Page::Diagram(DiagramId::structure(None)),

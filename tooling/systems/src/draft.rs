@@ -105,8 +105,11 @@ pub struct AddItem {
     pub statement: String,
     pub title: Option<String>,
     pub stage: Option<Stage>,
-    /// What a requirement follows from, or the part that a part belongs to.
+    /// What a requirement follows from, or the part that a part or port belongs to.
     pub parent: Option<String>,
+    /// The part or interface that a requirement is about. Without it, the heading over
+    /// its block decides.
+    pub about: Option<String>,
     /// Where it goes in the document of its stage.
     pub block: Option<usize>,
     /// Reserved by a proposal.
@@ -125,6 +128,27 @@ pub struct SetStatement {
 pub struct SetTitle {
     pub key: String,
     pub title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetAbout {
+    pub key: String,
+    /// Nothing for the whole system.
+    pub about: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddInterface {
+    /// The two ports.
+    pub from: String,
+    pub to: String,
+    pub title: Option<String>,
+    #[serde(default)]
+    pub statement: String,
+    /// Reserved by a proposal.
+    pub key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -154,8 +178,10 @@ pub struct DeleteItem {
 }
 
 /// What can be proposed.
-pub const PROPOSABLE: [&str; 8] = [
+pub const PROPOSABLE: [&str; 10] = [
     "add_item",
+    "add_interface",
+    "set_about",
     "set_statement",
     "set_title",
     "set_check",
@@ -184,10 +210,13 @@ fn said(item: &Item) -> impl PartialEq + '_ {
         title,
         statement,
         parent,
+        about,
         method,
         ..
     } = item;
-    (key, *kind, *stage, title, statement, parent, *method)
+    // The stage of a check follows from other items.
+    let stage = stage.filter(|_| *kind != Kind::Check);
+    (key, *kind, stage, title, statement, parent, about, *method)
 }
 
 impl<'a> Draft<'a> {
@@ -265,7 +294,7 @@ impl<'a> Draft<'a> {
 
     /// A short name that nothing has or had.
     fn next_name(&mut self, kind: Kind) -> Result<String> {
-        let letter = kind.letter().ok_or("Parts need a name.")?;
+        let letter = kind.letter().ok_or("This needs a name.")?;
         let mut layout = self.layout()?;
         let number = |name: &str| -> Option<u32> {
             name.strip_prefix(letter)?.strip_prefix('-')?.parse().ok()
@@ -387,10 +416,17 @@ impl<'a> Draft<'a> {
         let usual = match add.kind {
             Kind::Need => Stage::ConceptOfOperations,
             Kind::Requirement => Stage::SystemRequirements,
-            Kind::Part => Stage::SystemArchitecture,
+            Kind::Part | Kind::Port => Stage::SystemArchitecture,
             Kind::Check => return Err("A check is added with `set_check`.".into()),
+            Kind::Interface => return Err("An interface needs `add_interface`.".into()),
         };
         let stage = add.stage.unwrap_or(usual);
+        if !stage.is_left() {
+            let stage = stage.title();
+            return Err(format!(
+                "The {stage} has checks. Nothing else belongs there."
+            ));
+        }
         let is_first = stage == Stage::ConceptOfOperations;
         match add.kind {
             Kind::Need if !is_first => Err("Needs belong to the concept of operations.".into()),
@@ -418,9 +454,17 @@ impl<'a> Draft<'a> {
                 return Err(format!("{key} is there twice."));
             }
             let title = add.title.clone().filter(|it| !it.trim().is_empty());
+            let stage = Self::stage_for(add)?;
+            let over = add.block.and_then(|index| {
+                let blocks = page::blocks(self.files.page(stage)?);
+                page::about(&blocks, index).cloned()
+            });
+            let about = add.about.clone().or(over);
+            let about = about.filter(|_| add.kind == Kind::Requirement);
             new.push(NewRequirement {
                 key: key.clone(),
-                stage: Self::stage_for(add)?,
+                stage,
+                about,
                 title,
                 statement: add.statement.clone(),
                 origin: add.parent.clone(),
@@ -449,8 +493,73 @@ impl<'a> Draft<'a> {
             (true, Some(index)) => self.change_page(stage, |text| {
                 Ok(page::inserted(text, Some(index), &Block::of_item(&item)))
             }),
-            (true, None) => self.change_page(stage, |text| Ok(page::with_new_item(text, &item))),
+            (true, None) => self.show_in_section(stage, &item),
         }
+    }
+
+    fn show_in_section(&mut self, stage: Stage, item: &Item) -> Result<()> {
+        let about = item.about.as_ref();
+        let about = about.and_then(|it| self.model.item(it).ok().cloned());
+        self.change_page(stage, |text| {
+            Ok(page::with_new_item(text, item, about.as_ref()))
+        })
+    }
+
+    /// Says what a requirement is about, and moves it below the heading for that.
+    pub fn set_about(&mut self, SetAbout { key, about }: &SetAbout) -> Result<()> {
+        let text = self
+            .model
+            .set_about(&self.files.model, key, about.as_deref())?;
+        self.edit(text, std::slice::from_ref(key))?;
+        let item = self.model.item(key)?.clone();
+        let Some((stage, page)) = item.stage.and_then(|it| Some((it, self.files.page(it)?))) else {
+            return Ok(());
+        };
+        let blocks = page::blocks(page);
+        let shown = blocks.iter().position(|it| it.item.as_ref() == Some(key));
+        match shown {
+            Some(index) if page::about(&blocks, index) != about.as_ref() => {
+                self.change_page(stage, |text| page::removed(text, index))?;
+                self.show_in_section(stage, &item)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn add_interface(&mut self, add: &AddInterface) -> Result<String> {
+        let key = self.interface_name(add)?;
+        let text = &self.files.model;
+        let AddInterface {
+            from,
+            to,
+            statement,
+            ..
+        } = add;
+        let text = self.model.add_interface(text, &key, from, to, statement)?;
+        self.edit(text, &[key.clone(), from.clone(), to.clone()])?;
+        Ok(key)
+    }
+
+    /// The wanted name, or one that says which parts it joins.
+    fn interface_name(&mut self, add: &AddInterface) -> Result<String> {
+        let title = add.title.as_deref().map(str::trim);
+        let wanted = add.key.as_deref().or(title.filter(|it| !it.is_empty()));
+        if let Some(wanted) = wanted {
+            return self.free_name(Kind::Interface, Some(wanted));
+        }
+        let owner = |key: &str| {
+            let path = key.rsplit_once('.').map_or(key, |(owner, _)| owner);
+            path.rsplit('.').next().unwrap_or(path).to_owned()
+        };
+        let name = format!("{} to {}", owner(&add.from), owner(&add.to));
+        let numbered = (2..).map(|it| format!("{name} {it}"));
+        let mut names = std::iter::once(name.clone()).chain(numbered);
+        let proposals = self.proposals()?;
+        let is_free = |name: &String| {
+            let is_proposed = |it: &Proposal| it.arguments.get("key") == Some(&name[..].into());
+            self.model.item(name).is_err() && !proposals.iter().any(is_proposed)
+        };
+        names.find(is_free).ok_or("This needs a name.".into())
     }
 
     pub fn add_item(&mut self, add: &AddItem) -> Result<String> {
@@ -462,20 +571,27 @@ impl<'a> Draft<'a> {
         self.begin()?;
         let name = add.title.as_deref().unwrap_or_default().trim();
         if name.is_empty() {
-            return Err("A part needs a name, as its `title`.".into());
+            return Err("A part or port needs a name, as its `title`.".into());
+        }
+        let owner = add.parent.as_ref().map(|it| self.model.item(it));
+        let is_in_part = owner.transpose()?.map(|it| it.kind == Kind::Part);
+        if is_in_part == Some(false) || (add.kind == Kind::Port && is_in_part.is_none()) {
+            return Err("It needs to be in a part, as its `parent`.".into());
         }
         let key = match &add.parent {
             Some(parent) => format!("{parent}.{name}"),
             None => name.into(),
         };
-        let key = self.free_name(Kind::Part, Some(&key))?;
+        let key = self.free_name(add.kind, Some(&key))?;
         let parent = add.parent.as_deref();
         let text = &self.files.model;
         let text = self
             .model
-            .add_part(text, stage, parent, name, &add.statement)?;
+            .add_part(text, add.kind, stage, parent, name, &add.statement)?;
         self.edit(text, std::slice::from_ref(&key))?;
-        self.show_new(&key, add.block)?;
+        if add.kind == Kind::Part {
+            self.show_new(&key, add.block)?;
+        }
         Ok(key)
     }
 
@@ -500,7 +616,7 @@ impl<'a> Draft<'a> {
         if title.is_empty() {
             return Err("The title is empty.".into());
         }
-        if self.model.item(key)?.kind != Kind::Part {
+        if self.model.item(key)?.kind.letter().is_some() {
             let text = self.model.set_title(&self.files.model, key, title)?;
             self.edit(text, std::slice::from_ref(key))?;
             return Ok(key.clone());
@@ -550,7 +666,9 @@ impl<'a> Draft<'a> {
         let item = self.model.item(&set.key)?;
         let check = match item.kind {
             Kind::Check => Some(item.key.clone()),
-            Kind::Part => return Err(format!("{} is a part, not a requirement.", set.key)),
+            Kind::Part | Kind::Port | Kind::Interface => {
+                return Err(format!("{} is not a requirement.", set.key));
+            }
             _ => self
                 .model
                 .checks_of(&set.key)
@@ -600,6 +718,11 @@ impl<'a> Draft<'a> {
 
     pub fn delete_item(&mut self, DeleteItem { key, with_links }: &DeleteItem) -> Result<()> {
         let gone = self.model.goes_with(key)?;
+        let about = gone.iter().flat_map(|about| {
+            let items = self.model.about(about).filter(|it| !gone.contains(&it.key));
+            items.map(|it| (it.key.clone(), about.clone()))
+        });
+        let about: Vec<_> = about.collect();
         let links = self.model.links.iter();
         let designs = Evidence::read(&self.files)?.designs.into_iter();
         let designs = designs.filter(|it| gone.contains(&it.item));
@@ -607,6 +730,7 @@ impl<'a> Draft<'a> {
             .filter(|it| gone.contains(&it.from) || gone.contains(&it.to))
             .map(|it| format!("{} and {}", it.from, it.to))
             .chain(designs.map(|it| format!("{} and {} in {}", it.item, it.name, it.file)))
+            .chain(about.iter().map(|(it, about)| format!("{it} and {about}")))
             .collect();
         let others: Vec<_> = gone.iter().filter(|it| *it != key).cloned().collect();
         if !with_links && !(links.is_empty() && others.is_empty()) {
@@ -621,7 +745,8 @@ impl<'a> Draft<'a> {
             return Err(format!("Deleting {key} also deletes {losses}."));
         }
         let text = self.model.delete(&self.files.model, &gone)?;
-        self.edit(text, &gone)?;
+        let changed: Vec<_> = about.into_iter().map(|(it, _)| it).collect();
+        self.edit(text, &[&gone[..], &changed].concat())?;
         self.change_evidence(|it| {
             it.forget(&gone);
             Ok(())
@@ -690,12 +815,7 @@ impl<'a> Draft<'a> {
         if self.files.page(stage).is_some() {
             return;
         }
-        let items = self.model.items.iter();
-        let items = items.filter(|it| it.stage == Some(stage) && it.kind != Kind::Check);
-        let items = items.filter(|it| Some(it.key.as_str()) != except);
-        let text = items.fold(String::new(), |text, it| {
-            page::inserted(&text, None, &Block::of_item(it))
-        });
+        let text = page::with_items_of(String::new(), stage, &self.model, except);
         self.files.set(page_name(stage), text);
     }
 
@@ -730,7 +850,10 @@ impl<'a> Draft<'a> {
         if new.kind == BlockKind::Item {
             return Err("Use `turn_into_item` for that.".into());
         }
-        self.change_page(stage, |text| page::replaced(text, index, new))
+        let part = block.part.filter(|_| new.kind == BlockKind::Heading);
+        let mut new = new.clone();
+        new.part = part;
+        self.change_page(stage, |text| page::replaced(text, index, &new))
     }
 
     /// Makes an item from the text of a block and shows it in its place.
@@ -751,13 +874,66 @@ impl<'a> Draft<'a> {
             title: None,
             stage: Some(stage),
             parent: None,
+            about: None,
             block: Some(index),
             key: None,
         })
     }
 
-    pub fn move_block(&mut self, stage: Stage, from: usize, to: usize) -> Result<()> {
-        self.change_page(stage, |text| page::moved(text, from, to))
+    /// Moves a block. Gives what the person has to know first if that changes what a
+    /// requirement is about.
+    pub fn move_block(
+        &mut self,
+        stage: Stage,
+        from: usize,
+        to: usize,
+        with_about: bool,
+    ) -> Result<Option<String>> {
+        let moved = self.block(stage, from, None)?;
+        self.change_page(stage, |text| page::moved(text, from, to))?;
+        let item = moved.item.and_then(|it| self.model.item(&it).ok().cloned());
+        let Some(item) = item.filter(|it| it.kind == Kind::Requirement) else {
+            return Ok(None);
+        };
+        let blocks = page::blocks(self.files.page(stage).map_or("", |it| it));
+        let about = page::about(&blocks, to).cloned();
+        if about == item.about {
+            return Ok(None);
+        }
+        if !with_about {
+            let about = about.as_deref().unwrap_or("the whole system");
+            return Ok(Some(format!("{} would then be about {about}.", item.key)));
+        }
+        let about = about.as_deref();
+        let text = self.model.set_about(&self.files.model, &item.key, about)?;
+        self.edit(text, &[item.key])?;
+        Ok(None)
+    }
+
+    /// Adds a heading for the requirements of a part.
+    pub fn add_part_heading(
+        &mut self,
+        stage: Stage,
+        index: Option<usize>,
+        level: Option<usize>,
+        part: &str,
+    ) -> Result<()> {
+        let part = self.model.item(part)?.clone();
+        if !part.kind.is_built() {
+            return Err(format!("{} is not a part or an interface.", part.key));
+        }
+        self.start_page(stage, None);
+        let blocks = page::blocks(self.files.page(stage).map_or("", |it| it));
+        if blocks.iter().any(|it| it.part.as_ref() == Some(&part.key)) {
+            return Err(format!("There is a heading for {} already.", part.key));
+        }
+        // Requirements below it are about other things.
+        let index = index.map(|index| {
+            let rest = blocks.iter().enumerate().skip(index);
+            let mut rest = rest.skip_while(|(_, it)| it.item.is_some());
+            rest.next().map_or(blocks.len(), |(index, _)| index)
+        });
+        self.add_block(stage, index, &Block::of_part(&part, level))
     }
 
     pub fn remove_block(&mut self, stage: Stage, index: usize, was: Option<&str>) -> Result<()> {
@@ -806,7 +982,8 @@ impl<'a> Draft<'a> {
         let mut proposals = self.proposals()?;
         let is_known = |key: &str| {
             let is_proposed = |it: &Proposal| {
-                it.command == "add_item" && it.arguments.get("key") == Some(&Value::from(key))
+                ["add_item", "add_interface"].contains(&it.command.as_str())
+                    && it.arguments.get("key") == Some(&Value::from(key))
             };
             match self.model.item(key).is_ok() || proposals.iter().any(is_proposed) {
                 true => Ok(()),
@@ -818,17 +995,22 @@ impl<'a> Draft<'a> {
             "add_item" => {
                 let mut add: AddItem = read(arguments.clone())?;
                 Self::stage_for(&add)?;
-                if let Some(parent) = &add.parent {
-                    is_known(parent)?;
+                for known in [&add.parent, &add.about].into_iter().flatten() {
+                    is_known(known)?;
                 }
                 if add.kind.is_requirement() && one_paragraph(&add.statement).is_empty() {
                     return Err("A need or a requirement needs a statement.".into());
                 }
                 let key = match (add.kind, &add.title, &add.parent) {
-                    (Kind::Part, None, _) => {
-                        return Err("A part needs a name, as its `title`.".into());
+                    (Kind::Port, _, None) => {
+                        return Err("A port needs to be in a part, as its `parent`.".into());
                     }
-                    (Kind::Part, Some(name), Some(parent)) => format!("{parent}.{name}"),
+                    (Kind::Part | Kind::Port, None, _) => {
+                        return Err("A part or port needs a name, as its `title`.".into());
+                    }
+                    (Kind::Part | Kind::Port, Some(name), Some(parent)) => {
+                        format!("{parent}.{name}")
+                    }
                     (Kind::Part, Some(name), None) => name.clone(),
                     _ => {
                         let wanted = add.key.take().filter(|it| is_known(it).is_err());
@@ -837,6 +1019,19 @@ impl<'a> Draft<'a> {
                 };
                 proposal.arguments["key"] = key.clone().into();
                 reserved = Some(key);
+            }
+            "add_interface" => {
+                let add: AddInterface = read(arguments.clone())?;
+                is_known(&add.from)?;
+                is_known(&add.to)?;
+                let key = self.interface_name(&add)?;
+                proposal.arguments["key"] = key.clone().into();
+                reserved = Some(key);
+            }
+            "set_about" => {
+                let SetAbout { key, about } = read(arguments.clone())?;
+                is_known(&key)?;
+                about.as_deref().map_or(Ok(()), is_known)?;
             }
             "set_statement" => {
                 let SetStatement { key, .. } = read(arguments.clone())?;
@@ -914,6 +1109,12 @@ impl<'a> Draft<'a> {
         let arguments = proposal.arguments.clone();
         Ok(match proposal.command.as_str() {
             "add_item" => self.add_item(&read(arguments)?)?,
+            "add_interface" => self.add_interface(&read(arguments)?)?,
+            "set_about" => {
+                let set: SetAbout = read(arguments)?;
+                self.set_about(&set)?;
+                set.key
+            }
             "set_statement" => {
                 let set: SetStatement = read(arguments)?;
                 let now = &self.model.item(&set.key)?.statement;
@@ -992,7 +1193,11 @@ impl<'a> Draft<'a> {
             None => format!("{text}\n"),
         };
         self.files.set(page_name(stage), whole);
-        let found = page::find_requirements(text);
+        // The documents of the right side say how to test, and not what is required.
+        let found = match stage.is_left() {
+            true => page::find_requirements(text),
+            false => Vec::new(),
+        };
         let count = found.len();
         for page::Found {
             key,

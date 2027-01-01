@@ -24,6 +24,10 @@ pub fn page_name(stage: Stage) -> &'static str {
         Stage::SystemRequirements => "system-requirements.md",
         Stage::SystemArchitecture => "system-architecture.md",
         Stage::DetailedDesign => "detailed-design.md",
+        Stage::ComponentTests => "component-tests.md",
+        Stage::Integration => "integration.md",
+        Stage::SystemVerification => "system-verification.md",
+        Stage::Validation => "validation.md",
     }
 }
 

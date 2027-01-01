@@ -3,7 +3,9 @@
 
 use editor::{Editor, actions::Backspace};
 use engineering_workbench::MenuChoice;
-use gpui::{FontWeight, MouseButton, MouseDownEvent, Window, list, prelude::FluentBuilder as _};
+use gpui::{
+    FontWeight, MouseButton, MouseDownEvent, PromptLevel, Window, list, prelude::FluentBuilder as _,
+};
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use serde_json::json;
 use ui::{Tooltip, prelude::*};
@@ -36,6 +38,8 @@ enum Insert {
     New(NewBlock),
     Table,
     Diagram(DiagramId),
+    /// A heading over the requirements of a part or an interface.
+    Part(SharedString),
     /// An item that the model has already.
     Show(SharedString),
 }
@@ -130,9 +134,17 @@ impl SystemsCanvas {
             }
             Stage::SystemArchitecture => words.about_architecture(),
             Stage::DetailedDesign => words.about_design(),
+            Stage::ComponentTests => words.about_component_tests(),
+            Stage::Integration => words.about_integration(),
+            Stage::SystemVerification => {
+                "How somebody shows that the whole system does what its requirements say.".into()
+            }
+            Stage::Validation => {
+                "How the people who use the system find out that it does what they need.".into()
+            }
         };
         let items = self.view.iter().flat_map(|it| &it.items);
-        let waiting = items.filter(|it| it.stage == Some(stage) && it.kind != ItemKind::Check);
+        let waiting = items.filter(|it| it.stage == Some(stage) && it.kind.is_documented());
         let waiting: Vec<_> = waiting.map(|it| it.key.to_string()).collect();
         let waiting = (!waiting.is_empty()).then(|| {
             Label::new(format!("It will include {}.", waiting.join(", "))).size(LabelSize::Small)
@@ -251,9 +263,11 @@ impl SystemsCanvas {
                 end.border_t_2()
                     .border_color(cx.theme().colors().border_focused)
             })
-            .on_drop(cx.listener(move |this, dragged: &DraggedBlock, _, cx| {
-                this.drop_block(dragged, count, cx)
-            }))
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedBlock, window, cx| {
+                    this.drop_block(dragged, count, window, cx)
+                }),
+            )
             .when(self.editing.is_none(), |end| {
                 let add = Icon::new(IconName::Plus)
                     .size(IconSize::Small)
@@ -272,14 +286,41 @@ impl SystemsCanvas {
             .into_any_element()
     }
 
-    fn drop_block(&mut self, dragged: &DraggedBlock, before: usize, cx: &mut Context<Self>) {
+    fn drop_block(
+        &mut self,
+        dragged: &DraggedBlock,
+        before: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let DraggedBlock { stage, index, .. } = *dragged;
         // The block leaves its place first, so the others after it move up.
         let to = if index < before { before - 1 } else { before };
-        if to != index {
-            let arguments = json!({ "stage": stage, "from": index, "to": to });
-            self.change("move_block", arguments, cx).detach();
+        if to == index {
+            return;
         }
+        let mut arguments = json!({ "stage": stage, "from": index, "to": to });
+        let moved = self.change("move_block", arguments.clone(), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(reply) = moved.await else {
+                return Ok(());
+            };
+            // The section of a part says what its requirements are about.
+            let Some(asks) = reply["asks"].as_str() else {
+                return Ok(());
+            };
+            let answers = ["Move", "Cancel"];
+            let answer =
+                cx.update(|window, cx| window.prompt(PromptLevel::Info, asks, None, &answers, cx))?;
+            if answer.await == Ok(0) {
+                arguments["with_about"] = true.into();
+                this.update(cx, |this, cx| {
+                    this.change("move_block", arguments, cx).detach();
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn render_typed_block(&self, stage: Stage, cx: &mut Context<Self>) -> AnyElement {
@@ -328,6 +369,11 @@ impl SystemsCanvas {
                 .text_size(heading_size(block.level))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(block.text.clone())
+                .children(block.part.as_ref().map(|part| {
+                    Label::new(Words::now(cx).about_below(part))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted)
+                }))
                 .into_any_element(),
             (None, BlockKind::Table) => self.render_stage_table(stage, cx),
             (None, BlockKind::Diagram) => self.render_diagram_block(index, &block.text, cx),
@@ -406,9 +452,11 @@ impl SystemsCanvas {
             .drag_over::<DraggedBlock>(|row, _, _, cx| {
                 row.border_color(cx.theme().colors().border_focused)
             })
-            .on_drop(cx.listener(move |this, dragged: &DraggedBlock, _, cx| {
-                this.drop_block(dragged, index, cx)
-            }))
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedBlock, window, cx| {
+                    this.drop_block(dragged, index, window, cx)
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -561,9 +609,11 @@ impl SystemsCanvas {
             (!keys.is_empty()).then(|| format!("{label} {}", keys.join(", ")))
         };
         let check = view.check_of(key).and_then(|it| it.method);
+        let about = item.about.as_ref().map(|it| format!("About {it}"));
         let parts = match item.kind {
             ItemKind::Part => vec![named(words.fulfils(), view.targets(LinkKind::Satisfy, key))],
             _ => vec![
+                about,
                 named(words.comes_from(), view.sources(LinkKind::Derive, key)),
                 named(words.leads_to(), view.targets(LinkKind::Derive, key)),
                 named(&words.fulfilled_by(), view.sources(LinkKind::Satisfy, key)),
@@ -665,7 +715,7 @@ impl SystemsCanvas {
                 kinds.push(Self::change_choice(label, "set_block", arguments, cx));
             }
             let words = Words::now(cx);
-            for kind in item_kinds(stage).filter(|it| *it != ItemKind::Part) {
+            for kind in item_kinds(stage).filter(|it| !it.is_named()) {
                 let mut arguments = place.clone();
                 arguments["kind"] = json!(kind);
                 let label = format!("Turn into {}", words.kind(kind));
@@ -703,7 +753,11 @@ impl SystemsCanvas {
         let items =
             item_kinds(stage).map(|it| (words.kind(it).into(), Insert::New(NewBlock::Item(it))));
         let mut inserts: Vec<(SharedString, Insert)> = items.collect();
-        inserts.push(("Table of Requirements".into(), Insert::Table));
+        let table = match stage.is_left() {
+            true => "Table of Requirements",
+            false => "Table of Tests",
+        };
+        inserts.push((table.into(), Insert::Table));
         for id in [DiagramId::TRACE, DiagramId::structure(None)] {
             let label = words.diagram_entry(id.kind);
             inserts.push((label.into(), Insert::Diagram(id)));
@@ -733,9 +787,21 @@ impl SystemsCanvas {
             let is_wanted =
                 |(label, _): &(SharedString, Insert)| label.to_lowercase().contains(&query);
             inserts.extend(insides.filter(is_wanted).take(MOST_ITEMS));
+            let blocks = self.blocks(stage);
+            let has_heading =
+                |key: &SharedString| blocks.iter().any(|it| it.part.as_ref() == Some(key));
+            let built = view.items.iter().filter(|it| {
+                // Needs are about the whole system.
+                stage != Stage::ConceptOfOperations && it.kind.is_built() && !has_heading(&it.key)
+            });
+            let headings = built.map(|it| {
+                let label = format!("Heading for {}", it.key);
+                (label.into(), Insert::Part(it.key.clone()))
+            });
+            inserts.extend(headings.filter(is_wanted).take(MOST_ITEMS));
         }
         let known = self.view.iter().flat_map(|it| &it.items);
-        let known = known.filter(|it| it.kind != ItemKind::Check);
+        let known = known.filter(|it| it.kind.is_documented());
         let known = known.filter_map(|it| {
             let label = format!("Show {}: {}", it.key, it.statement);
             let is_wanted = !query.is_empty() && label.to_lowercase().contains(&query);
@@ -800,6 +866,11 @@ impl SystemsCanvas {
             Insert::Diagram(id) => {
                 arguments["kind"] = json!(BlockKind::Diagram);
                 arguments["text"] = id.written().into();
+            }
+            Insert::Part(part) => {
+                arguments["kind"] = json!(BlockKind::Heading);
+                arguments["level"] = json!(2);
+                arguments["part"] = json!(part);
             }
             Insert::Show(key) => {
                 arguments["kind"] = json!(BlockKind::Item);
@@ -968,6 +1039,11 @@ fn item_kinds(stage: Stage) -> impl Iterator<Item = ItemKind> {
         Stage::SystemArchitecture | Stage::DetailedDesign => {
             &[ItemKind::Part, ItemKind::Requirement]
         }
+        // What they test belongs to the left side.
+        Stage::ComponentTests
+        | Stage::Integration
+        | Stage::SystemVerification
+        | Stage::Validation => &[],
     };
     kinds.iter().copied()
 }

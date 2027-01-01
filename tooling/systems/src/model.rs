@@ -27,15 +27,29 @@ pub enum Stage {
     SystemRequirements,
     SystemArchitecture,
     DetailedDesign,
+    ComponentTests,
+    Integration,
+    SystemVerification,
+    Validation,
 }
 
 impl Stage {
-    pub const ALL: [Self; 4] = [
+    /// Down the left side of the V, and up the right one.
+    pub const ALL: [Self; 8] = [
         Self::ConceptOfOperations,
         Self::SystemRequirements,
         Self::SystemArchitecture,
         Self::DetailedDesign,
+        Self::ComponentTests,
+        Self::Integration,
+        Self::SystemVerification,
+        Self::Validation,
     ];
+
+    /// Whether the stage says what to build. The others say how that is checked.
+    pub fn is_left(self) -> bool {
+        self <= Self::DetailedDesign
+    }
 
     pub fn title(self) -> &'static str {
         match self {
@@ -43,6 +57,10 @@ impl Stage {
             Self::SystemRequirements => "System Requirements",
             Self::SystemArchitecture => "System Architecture",
             Self::DetailedDesign => "Detailed Design",
+            Self::ComponentTests => "Component Tests",
+            Self::Integration => "Integration",
+            Self::SystemVerification => "System Verification",
+            Self::Validation => "Validation",
         }
     }
 
@@ -52,6 +70,11 @@ impl Stage {
             Self::SystemRequirements => "SystemRequirements",
             Self::SystemArchitecture => "SystemArchitecture",
             Self::DetailedDesign => "DetailedDesign",
+            // Where a check belongs follows from what it checks, so all are together.
+            Self::ComponentTests
+            | Self::Integration
+            | Self::SystemVerification
+            | Self::Validation => CHECKS_PACKAGE,
         }
     }
 }
@@ -63,17 +86,26 @@ pub enum Kind {
     Requirement,
     Part,
     Check,
+    /// Where a part can be connected.
+    Port,
+    /// What joins two ports.
+    Interface,
 }
 
 impl Kind {
-    /// What the short names of this kind begin with. Parts go by their names.
+    /// What the short names of this kind begin with. The others go by their names.
     pub fn letter(self) -> Option<char> {
         match self {
             Self::Need => Some('N'),
             Self::Requirement => Some('R'),
             Self::Check => Some('V'),
-            Self::Part => None,
+            Self::Part | Self::Port | Self::Interface => None,
         }
+    }
+
+    /// Whether requirements can be about it, and it can fulfil them.
+    pub fn is_built(self) -> bool {
+        matches!(self, Self::Part | Self::Interface)
     }
 
     pub fn is_requirement(self) -> bool {
@@ -114,7 +146,7 @@ pub enum LinkKind {
     Satisfy,
     /// From a check to the requirement that it is about.
     Verify,
-    /// Between two parts.
+    /// Between two parts or two ports.
     Connect,
 }
 
@@ -123,11 +155,15 @@ pub struct Item {
     /// The short name, or the path of names for what has none.
     pub key: String,
     pub kind: Kind,
+    /// Of a check, this follows from what it checks.
     pub stage: Option<Stage>,
     pub title: Option<String>,
     pub statement: String,
     /// The part that this one belongs to.
     pub parent: Option<String>,
+    /// The part or interface that a requirement is about. Without it, the whole system.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
     pub method: Option<Method>,
     #[serde(skip)]
     place: Place,
@@ -147,6 +183,8 @@ struct Place {
     statement: Option<Range<usize>>,
     /// What says how a check is done.
     method: Option<Range<usize>>,
+    /// What says what a requirement is about.
+    subject: Option<Range<usize>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -154,8 +192,28 @@ pub struct Link {
     pub kind: LinkKind,
     pub from: String,
     pub to: String,
+    /// The interface that it is, if it is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
     #[serde(skip)]
     whole: Range<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapKind {
+    /// A requirement that follows from nothing.
+    NoSource,
+    /// A need or requirement that no part fulfils and nothing follows from.
+    Unfulfilled,
+    /// A part that no requirement asks for.
+    Unasked,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Gap {
+    pub key: String,
+    pub kind: GapKind,
 }
 
 #[derive(Clone, Debug)]
@@ -198,6 +256,7 @@ pub struct NewRequirement {
     pub statement: String,
     /// What it follows from.
     pub origin: Option<String>,
+    pub about: Option<String>,
 }
 
 impl NewRequirement {
@@ -360,7 +419,8 @@ impl Reader<'_> {
     fn stage(&self, element: ElementId) -> Option<Stage> {
         self.owners(element).find_map(|owner| {
             let name = self.declared(owner, "declaredName")?;
-            Stage::ALL.into_iter().find(|it| it.package() == name)
+            let mut stages = Stage::ALL.into_iter().filter(|it| it.is_left());
+            stages.find(|it| it.package() == name)
         })
     }
 
@@ -398,6 +458,21 @@ impl Reader<'_> {
         if is_any(&[K::VerificationCaseDefinition, K::VerificationCaseUsage]) {
             return Some(Kind::Check);
         }
+        if is_any(&[K::InterfaceUsage]) {
+            return Some(Kind::Interface);
+        }
+        let is_kind = |id: ElementId, kind: K| model.kind(id).is_a(kind);
+        if is_any(&[K::PortUsage]) {
+            // The ends of an interface are ports for SysML.
+            let is_end = self
+                .owners(element)
+                .take(1)
+                .any(|it| is_kind(it, K::ConnectionUsage) || is_kind(it, K::ConnectionDefinition));
+            let is_of_part = self
+                .owners(element)
+                .any(|it| is_kind(it, K::PartUsage) || is_kind(it, K::PartDefinition));
+            return (is_of_part && !is_end).then_some(Kind::Port);
+        }
         // A connection is a part for SysML.
         let is_link = is_any(&[K::ConnectionDefinition, K::ConnectionUsage]);
         let is_part = is_any(&[K::PartDefinition, K::PartUsage]);
@@ -433,14 +508,14 @@ impl Reader<'_> {
         text
     }
 
-    /// Parts are known by their names without the packages around them.
+    /// What has no short name is known by its names without the packages around it.
     fn key(&self, element: ElementId, kind: Kind) -> String {
         if let Some(name) = self.declared(element, "declaredShortName") {
             return name.into();
         }
         let model = self.workspace.model();
         let mut names = vec![self.declared(element, "declaredName").unwrap_or_default()];
-        if kind == Kind::Part {
+        if kind.letter().is_none() {
             let owners = self.owners(element);
             let owners = owners.take_while(|it| !model.kind(*it).is_a(ElementKind::Package));
             names.extend(owners.filter_map(|it| self.declared(it, "declaredName")));
@@ -469,13 +544,24 @@ impl Reader<'_> {
             text.starts_with('@') && text.contains("VerificationMethod")
         });
         let name = node.children().find(|it| it.kind() == SyntaxKind::NAME);
+        let subject = self.subject(&node);
         Place {
+            subject: subject.map(|it| bytes(it.text_range())),
             name: name.map(|it| bytes(it.text_range())),
             body: body.map_or(whole.end..whole.end, |it| bytes(it.text_range())),
             statement,
             method: method.map(|it| bytes(it.text_range())),
             whole,
         }
+    }
+
+    fn subject(&self, node: &SyntaxNode) -> Option<SyntaxNode> {
+        let body = node.children().find(|it| it.kind() == SyntaxKind::BODY)?;
+        let mut parts = body.children();
+        parts.find(|it| {
+            let first = it.first_token();
+            first.is_some_and(|it| it.kind() == SyntaxKind::SUBJECT_KW)
+        })
     }
 
     /// The last name that is written in a part of the text, by what it stands for.
@@ -504,12 +590,17 @@ impl Reader<'_> {
         let Some(node) = self.node(element) else {
             return;
         };
+        let interface = kind
+            .is_a(ElementKind::InterfaceUsage)
+            .then(|| self.keys.get(&element).cloned())
+            .flatten();
         let mut add = |kind, from: Option<&String>, to: Option<&String>, whole: &SyntaxNode| {
             if let (Some(from), Some(to)) = (from, to) {
                 links.push(Link {
                     kind,
                     from: from.clone(),
                     to: to.clone(),
+                    interface: interface.clone(),
                     whole: bytes(whole.text_range()),
                 });
             }
@@ -621,7 +712,11 @@ fn read_model(mut workspace: Workspace, text: &str) -> Model {
             let word = word.trim_end_matches(|it: char| !it.is_alphabetic());
             Method::ALL.into_iter().find(|(_, it)| *it == word)
         });
-        let parent = (*kind == Kind::Part)
+        let about = (kind.is_requirement())
+            .then(|| reader.subject(&reader.node(*element)?))
+            .flatten()
+            .and_then(|it| reader.target(&it).cloned());
+        let parent = (kind.letter().is_none())
             .then(|| reader.owners(*element).find_map(|it| reader.keys.get(&it)))
             .flatten();
         Item {
@@ -631,16 +726,18 @@ fn read_model(mut workspace: Workspace, text: &str) -> Model {
             title: reader.declared(*element, "declaredName").map(String::from),
             statement: one_paragraph(&workspace.documentation_of(*element).unwrap_or_default()),
             parent: parent.cloned(),
+            about,
             method: method.map(|(method, _)| method),
             place,
             reference: reader.reference(*element),
         }
     });
-    let items: Vec<_> = items.collect();
+    let mut items: Vec<_> = items.collect();
     let mut links = Vec::new();
     for element in &elements {
         reader.links(*element, &mut links);
     }
+    place_checks(&mut items, &links);
     let packages = elements.iter().filter_map(|it| {
         let model = workspace.model();
         if !model.kind(*it).is_a(ElementKind::Package) {
@@ -663,6 +760,40 @@ fn read_model(mut workspace: Workspace, text: &str) -> Model {
         links,
         errors,
         packages,
+    }
+}
+
+/// Puts each check beside the stage that says what it checks. One that is about several
+/// requirements belongs to the widest of them.
+fn place_checks(items: &mut [Item], links: &[Link]) {
+    let parents: HashSet<_> = items
+        .iter()
+        .filter(|it| it.kind == Kind::Part)
+        .filter_map(|it| it.parent.clone())
+        .collect();
+    let stages = items
+        .iter()
+        .filter(|it| it.kind.is_requirement())
+        .map(|it| {
+            let about = it.about.as_ref();
+            let about = about.and_then(|key| items.iter().find(|it| it.key == *key));
+            let stage = match (it.kind, about) {
+                (Kind::Need, _) => Stage::Validation,
+                (_, None) => Stage::SystemVerification,
+                (_, Some(about)) => {
+                    match about.kind == Kind::Interface || parents.contains(&about.key) {
+                        true => Stage::Integration,
+                        false => Stage::ComponentTests,
+                    }
+                }
+            };
+            (it.key.clone(), stage)
+        });
+    let stages: HashMap<_, _> = stages.collect();
+    for check in items.iter_mut().filter(|it| it.kind == Kind::Check) {
+        let verified = links.iter();
+        let verified = verified.filter(|it| it.kind == LinkKind::Verify && it.from == check.key);
+        check.stage = verified.filter_map(|it| stages.get(&it.to).copied()).max();
     }
 }
 
@@ -770,6 +901,68 @@ impl Model {
             .filter(move |it| it.from == key || it.to == key)
     }
 
+    /// The requirements that are about a part or an interface.
+    pub fn about<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a Item> {
+        let items = self.items.iter();
+        items.filter(move |it| it.about.as_deref() == Some(key))
+    }
+
+    /// What may be missing. These are hints and not errors.
+    pub fn gaps(&self) -> Vec<Gap> {
+        let has = |key: &str, kind: LinkKind, is_from: bool| {
+            self.links_of(key)
+                .any(|it| it.kind == kind && (if is_from { &it.from } else { &it.to }) == key)
+        };
+        let is_asked_for =
+            |key: &str| has(key, LinkKind::Satisfy, true) || self.about(key).next().is_some();
+        let parent = |key: &String| self.item(key).ok()?.parent.as_ref();
+        let parts = || self.items.iter().filter(|it| it.kind == Kind::Part);
+        // A part is there for a reason if anything around it or inside it is.
+        let mut wanted = HashSet::new();
+        for part in parts().filter(|it| is_asked_for(&it.key)) {
+            wanted.extend(std::iter::successors(Some(&part.key), |it| parent(it)));
+        }
+        // So are both sides of an interface that has to be a certain way.
+        for link in &self.links {
+            if link.interface.as_deref().is_some_and(is_asked_for) {
+                for end in [&link.from, &link.to] {
+                    wanted.extend(std::iter::successors(parent(end), |it| parent(it)));
+                }
+            }
+        }
+        let asked: HashSet<_> = parts()
+            .filter(|it| is_asked_for(&it.key))
+            .map(|it| &it.key)
+            .collect();
+        let mut gaps = Vec::new();
+        for item in &self.items {
+            let key = &item.key;
+            let mut add = |kind| {
+                gaps.push(Gap {
+                    key: key.clone(),
+                    kind,
+                })
+            };
+            match item.kind {
+                Kind::Requirement if !has(key, LinkKind::Derive, false) => add(GapKind::NoSource),
+                _ => {}
+            }
+            let is_passed_on = has(key, LinkKind::Derive, true);
+            if item.kind.is_requirement() && !is_passed_on && !has(key, LinkKind::Satisfy, false) {
+                add(GapKind::Unfulfilled);
+            }
+            if item.kind == Kind::Part && !wanted.contains(key) {
+                let mut around = std::iter::successors(parent(key), |it| parent(it)).peekable();
+                // The outermost part that nothing asks for stands for those in it.
+                let is_outermost = around.peek().is_none_or(|it| wanted.contains(it));
+                if is_outermost && !around.any(|it| asked.contains(it)) {
+                    add(GapKind::Unasked);
+                }
+            }
+        }
+        gaps
+    }
+
     /// The checks of a requirement, in their order.
     pub fn checks_of<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a Item> {
         let checks = self.links_of(key);
@@ -795,7 +988,7 @@ impl Model {
             |package: &str, lines: &str| format!("package {package} {{\n{}}}\n", indented(lines));
         // The packages follow the V, however the model was begun.
         let order = |name: &str| {
-            let mut stages = Stage::ALL.into_iter();
+            let mut stages = Stage::ALL.into_iter().filter(|it| it.is_left());
             stages.position(|it| it.package() == name)
         };
         let later = |package: &str| {
@@ -829,14 +1022,19 @@ impl Model {
     pub fn add_requirements(&self, text: &str, new: &[NewRequirement]) -> Result<String> {
         let mut additions = Vec::new();
         let mut has_origins = false;
-        for stage in Stage::ALL {
+        for stage in Stage::ALL.into_iter().filter(|it| it.is_left()) {
             let mut lines = String::new();
             for it in new.iter().filter(|it| it.stage == stage) {
                 let title = it.title.as_deref();
                 let title = title.map_or(String::new(), |it| format!(" {}", quote(it)));
                 let key = quote(&it.key);
                 let statement = comment(&it.statement)?;
-                lines += &format!("requirement <{key}>{title} {{\n{INDENT}doc {statement}\n}}\n");
+                let about = match &it.about {
+                    Some(about) => format!("{INDENT}{}\n", self.subject(about)?),
+                    None => String::new(),
+                };
+                lines +=
+                    &format!("requirement <{key}>{title} {{\n{about}{INDENT}doc {statement}\n}}\n");
                 let Some(origin) = &it.origin else {
                     continue;
                 };
@@ -865,18 +1063,83 @@ impl Model {
         })
     }
 
+    fn subject(&self, about: &str) -> Result<String> {
+        let about = self.item(about)?;
+        match about.kind.is_built() {
+            true => Ok(format!("subject :> {};", about.reference)),
+            false => Err(format!("{} is not a part or an interface.", about.key)),
+        }
+    }
+
+    /// Says which part or interface a requirement is about, or that it is about the
+    /// whole system.
+    pub fn set_about(&self, text: &str, key: &str, about: Option<&str>) -> Result<String> {
+        let item = self.item(key)?;
+        if item.kind != Kind::Requirement {
+            return Err(format!("{key} is not a requirement."));
+        }
+        let Place {
+            whole,
+            body,
+            subject,
+            ..
+        } = &item.place;
+        let line = about.map(|it| self.subject(it)).transpose()?;
+        Ok(match (line, subject) {
+            (Some(line), Some(range)) => {
+                let mut text = text.to_owned();
+                text.replace_range(range.clone(), &line);
+                text
+            }
+            (Some(line), None) => insert_in_body(text, body, whole.start, &line),
+            (None, Some(range)) => without(text, vec![range.clone()]),
+            (None, None) => text.into(),
+        })
+    }
+
+    /// Joins two ports.
+    pub fn add_interface(
+        &self,
+        text: &str,
+        name: &str,
+        from: &str,
+        to: &str,
+        statement: &str,
+    ) -> Result<String> {
+        let (source, target) = (self.item(from)?, self.item(to)?);
+        for it in [source, target] {
+            if it.kind != Kind::Port {
+                return Err(format!("{} is not a port.", it.key));
+            }
+        }
+        if from == to {
+            return Err("An interface needs two ports.".into());
+        }
+        let end = match statement.trim() {
+            "" => ";".to_owned(),
+            _ => format!(" {{\n{INDENT}doc {}\n}}", comment(statement)?),
+        };
+        let (name, from, to) = (quote(name), &source.reference, &target.reference);
+        let lines = format!("interface {name} connect {from} to {to}{end}");
+        let stage = source.stage.unwrap_or(Stage::SystemArchitecture);
+        self.insert(text, stage.package(), &lines)
+    }
+
+    /// Adds a part, or a port of one.
     pub fn add_part(
         &self,
         text: &str,
+        kind: Kind,
         stage: Stage,
         parent: Option<&str>,
         name: &str,
         statement: &str,
     ) -> Result<String> {
+        let word = if kind == Kind::Port { "port" } else { "part" };
         let lines = match statement.trim() {
-            "" => format!("part {};", quote(name)),
+            "" => format!("{word} {};", quote(name)),
             _ => format!(
-                "part {} {{\n{INDENT}doc {}\n}}",
+                "{word} {} {{\n{INDENT}doc {}\n}}",
                 quote(name),
                 comment(statement)?
             ),
@@ -955,7 +1218,7 @@ impl Model {
         let (source, target) = (self.item(from)?, self.item(to)?);
         let fits = match kind {
             LinkKind::Derive => source.kind.is_requirement() && target.kind.is_requirement(),
-            LinkKind::Satisfy => source.kind == Kind::Part && target.kind.is_requirement(),
+            LinkKind::Satisfy => source.kind.is_built() && target.kind.is_requirement(),
             LinkKind::Verify => source.kind == Kind::Check && target.kind.is_requirement(),
             LinkKind::Connect => source.kind == Kind::Part && target.kind == Kind::Part,
         };
@@ -1062,6 +1325,18 @@ impl Model {
             .filter(is_inside)
             .map(|it| it.key.clone())
             .collect();
+        let joins = |it: &Item| {
+            let inside = |link: &&Link| {
+                link.whole.start >= it.place.whole.start && link.whole.end <= it.place.whole.end
+            };
+            let mut links = self.links.iter().filter(|it| it.kind == LinkKind::Connect);
+            links
+                .any(|link| inside(&link) && (gone.contains(&link.from) || gone.contains(&link.to)))
+        };
+        let interfaces = self.items.iter().filter(|it| it.kind == Kind::Interface);
+        let interfaces = interfaces.filter(|it| !gone.contains(&it.key) && joins(it));
+        let interfaces: Vec<_> = interfaces.map(|it| it.key.clone()).collect();
+        gone.extend(interfaces);
         for check in self.items.iter().filter(|it| it.kind == Kind::Check) {
             let mut verified = self
                 .links_of(&check.key)
@@ -1082,6 +1357,8 @@ impl Model {
         for key in keys {
             ranges.push(self.item(key)?.place.whole.clone());
             ranges.extend(self.links_of(key).map(|it| it.whole.clone()));
+            let about = self.about(key);
+            ranges.extend(about.filter_map(|it| it.place.subject.clone()));
         }
         Ok(without(text, ranges))
     }
