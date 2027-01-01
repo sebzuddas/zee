@@ -1,11 +1,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
 use fs::Fs;
-use gpui::App;
+use gpui::{App, Global};
 use settings::{
     AllowedSaves, HeldDecision, RegisterSetting, Settings, SettingsContent, UndoLabelContent,
     update_settings_file,
@@ -21,6 +21,7 @@ pub struct AgentRules {
     undo_labels: BTreeMap<String, UndoLabelContent>,
     allowed_tools: BTreeMap<String, String>,
     parallel_jobs: usize,
+    parallel_tasks: usize,
     held_decisions: Vec<HeldDecision>,
 }
 
@@ -33,7 +34,38 @@ impl Settings for AgentRules {
             allowed_tools: content.allowed_tools.unwrap_or_default(),
             held_decisions: content.held_decisions.unwrap_or_default(),
             parallel_jobs: content.parallel_jobs.map_or(1, |jobs| jobs.get() as usize),
+            parallel_tasks: content
+                .parallel_tasks
+                .map_or(1, |tasks| tasks.get() as usize),
         }
+    }
+}
+
+/// Folders that were made for the tasks of agents, and the project of each. What an
+/// agent does there reaches the project only after a person reviewed it.
+#[derive(Default)]
+pub struct TaskFolders(pub BTreeMap<PathBuf, PathBuf>);
+
+impl Global for TaskFolders {}
+
+impl TaskFolders {
+    /// Whether agents save and export here without asking.
+    pub fn contain(project: &Path, cx: &App) -> bool {
+        let folders = cx.try_global::<Self>();
+        folders.is_some_and(|it| it.0.contains_key(project))
+    }
+
+    /// The project that a file or folder is a copy of, where its rules are kept.
+    pub fn original(path: &Path, cx: &App) -> PathBuf {
+        let folders = cx.try_global::<Self>().into_iter().flat_map(|it| &it.0);
+        let mut originals = folders.filter_map(|(folder, project)| {
+            let inside = path.strip_prefix(folder).ok()?;
+            Some(match inside.as_os_str().is_empty() {
+                true => project.clone(),
+                false => project.join(inside),
+            })
+        });
+        originals.next().unwrap_or_else(|| path.to_path_buf())
     }
 }
 
@@ -55,6 +87,11 @@ impl AgentRules {
     pub fn allows_tool(&self, folder: &Path, fingerprint: &str) -> bool {
         let allowed = self.allowed_tools.get(&*folder.to_string_lossy());
         allowed.is_some_and(|allowed| allowed == fingerprint)
+    }
+
+    /// How many tasks agents work on at once.
+    pub fn parallel_tasks(&self) -> usize {
+        self.parallel_tasks
     }
 
     pub fn parallel_jobs(&self) -> usize {

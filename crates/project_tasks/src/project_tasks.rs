@@ -7,9 +7,11 @@ mod calendar;
 mod comments;
 mod details;
 mod list;
+mod runs;
 mod systems;
 mod task_file;
 mod task_form;
+mod task_place;
 mod task_store;
 mod tasks_view;
 #[cfg(test)]
@@ -22,8 +24,13 @@ use workspace::{
     Workbench, WorkbenchKind, Workspace, register_serializable_item, register_workbench,
 };
 
-pub use task_file::Task;
-pub use task_store::TaskStore;
+pub use runs::{
+    AgentChoice, Queue, Queued, Run, RunState, TaskAction, TaskAgents, TaskRuns, open_project,
+    tasks_for_agent,
+};
+pub use task_file::{Task, TaskContext};
+pub use task_place::TaskPlaceButton;
+pub use task_store::{StoredTask, TaskStore};
 pub use tasks_view::TasksView;
 
 actions!(
@@ -37,6 +44,7 @@ actions!(
 pub fn init(cx: &mut App) {
     register_serializable_item::<TasksView>(cx);
     TaskKeeper(task_form::ask).register(cx);
+    TaskRuns::init(cx);
     register_workbench(
         WorkbenchKind::Tasks,
         Workbench {

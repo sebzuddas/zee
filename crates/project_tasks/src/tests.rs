@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use workspace::{MultiWorkspace, Workspace};
 
 use crate::{
+    AgentChoice, Queued, TaskRuns,
     list::Row,
     task_file::{self, Task},
     task_form,
@@ -368,6 +369,79 @@ async fn test_changes_from_elsewhere_are_kept(cx: &mut TestAppContext) {
     );
     tasks.center("task-message-0");
     drop(tasks.folder);
+}
+
+#[gpui::test]
+async fn test_the_person_decides_about_proposals_and_the_queue(cx: &mut TestAppContext) {
+    let proposed = "---\nid: TASK-1\ntitle: One\nstatus: To Do\nzee:\n  proposed_by: Codex\n---\n";
+    let other = "---\nid: TASK-2\ntitle: Two\nstatus: To Do\n---\n";
+    let files = [
+        ("backlog/tasks/task-1 - One.md", proposed),
+        ("backlog/tasks/task-2 - Two.md", other),
+    ];
+    let mut test = open(&files, cx).await;
+    test.wait_for_tasks(&["One", "Two"]);
+    let root = test.root.clone();
+    let choices = |test: &mut TestTasks, id: &str| {
+        test.view.update(test.cx, |view, cx| {
+            let task = view.store.read(cx).task(id).unwrap().task.clone();
+            let choices = view.agent_choices(&task, cx).into_iter().flatten();
+            choices.collect::<Vec<_>>()
+        })
+    };
+    // Without agents there is nothing to give a task to, and a proposal still asks.
+    assert!(choices(&mut test, "TASK-2").is_empty());
+    let accept = choices(&mut test, "TASK-1").remove(0);
+    test.cx.update(|window, cx| accept.choose(window, cx));
+    test.wait_until("the task is accepted", |view, cx| {
+        let task = &view.store.read(cx).task("TASK-1").unwrap().task;
+        task.context.proposed_by.is_none()
+    });
+    let text = std::fs::read_to_string(test.root.join(files[0].0)).unwrap();
+    assert!(!text.contains("proposed_by"), "{text}");
+
+    let agent = || AgentChoice {
+        id: "stub".into(),
+        name: "Stub".into(),
+    };
+    let queue = |test: &mut TestTasks| {
+        let root = root.clone();
+        test.cx.update(|_, cx| {
+            let queue = TaskRuns::global(cx).read(cx).queue(&root).cloned();
+            let queue = queue.unwrap_or_default();
+            let tasks: Vec<_> = queue.tasks.into_iter().map(|it| it.task).collect();
+            (tasks, queue.paused.is_some())
+        })
+    };
+    test.cx.update(|_, cx| {
+        TaskRuns::global(cx).update(cx, |runs, cx| {
+            runs.change_queue(
+                &root,
+                |queue| {
+                    queue.tasks = ["TASK-1", "TASK-2"]
+                        .map(|task| Queued {
+                            task: task.into(),
+                            agent: agent(),
+                        })
+                        .into();
+                },
+                cx,
+            );
+        });
+    });
+    test.cx.run_until_parked();
+    test.click("queue-later-TASK-1");
+    assert_eq!(
+        queue(&mut test),
+        (vec!["TASK-2".into(), "TASK-1".into()], false)
+    );
+    test.click("pause-queue");
+    assert!(queue(&mut test).1);
+    test.click("pause-queue");
+    assert!(!queue(&mut test).1);
+    test.click("empty-queue");
+    assert!(queue(&mut test).0.is_empty());
+    assert!(test.cx.debug_bounds("task-queue").is_none());
 }
 
 #[gpui::test]

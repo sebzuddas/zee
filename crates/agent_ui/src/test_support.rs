@@ -33,6 +33,14 @@ pub fn set_stub_agent_connection(connection: StubAgentConnection) -> StubAgentCo
     connection
 }
 
+pub(crate) fn stub_agent_server() -> StubAgentServer<StubAgentConnection> {
+    let connection = STUB_AGENT_CONNECTION.with(|cell| cell.borrow().clone());
+    match connection {
+        Some(connection) => StubAgentServer::new(connection),
+        None => StubAgentServer::default_response(),
+    }
+}
+
 pub struct StubAgentServer<C> {
     connection: C,
     agent_id: AgentId,

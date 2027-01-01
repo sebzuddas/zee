@@ -7248,7 +7248,7 @@ fn panels_page() -> SettingsPage {
 }
 
 fn engineering_page() -> SettingsPage {
-    fn agents_section() -> [SettingsPageItem; 3] {
+    fn agents_section() -> [SettingsPageItem; 4] {
         [
             SettingsPageItem::SectionHeader("Agents"),
             SettingsPageItem::SubPageLink(SubPageLink {
@@ -7282,6 +7282,29 @@ fn engineering_page() -> SettingsPage {
                             .engineering_agents
                             .get_or_insert_default()
                             .parallel_jobs = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Agent Tasks at Once",
+                description: "How many tasks from the queue agents work on at the same time. Warning: more than 2 can slow down your computer, and use up the plan of your agents faster.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("engineering_agents.parallel_tasks"),
+                    pick: |settings_content| {
+                        settings_content
+                            .engineering_agents
+                            .as_ref()?
+                            .parallel_tasks
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .engineering_agents
+                            .get_or_insert_default()
+                            .parallel_tasks = value;
                     },
                 }),
                 metadata: None,

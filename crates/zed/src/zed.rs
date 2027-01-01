@@ -616,6 +616,8 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let background_button =
             cx.new(|cx| engineering_workbench::BackgroundButton::new(workspace, cx));
 
+        let task_place_button = cx.new(|cx| project_tasks::TaskPlaceButton::new(workspace, cx));
+
         let lsp_button_menu_handle = PopoverMenuHandle::default();
         let lsp_button =
             cx.new(|cx| LspButton::new(workspace, lsp_button_menu_handle.clone(), window, cx));
@@ -633,6 +635,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let merge_conflict_indicator =
             cx.new(|cx| git_ui::MergeConflictIndicator::new(workspace, cx));
         workspace.status_bar().update(cx, |status_bar, cx| {
+            status_bar.add_left_item(task_place_button, window, cx);
             status_bar.add_left_item(search_button, window, cx);
             status_bar.add_left_item(lsp_button, window, cx);
             status_bar.add_left_item(diagnostic_summary, window, cx);

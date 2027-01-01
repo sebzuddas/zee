@@ -49,7 +49,8 @@ use workspace::{
 };
 
 pub use agent_rules::{
-    AgentRules, UndoLabel, allow_saves, allow_tool, hold_decision, release_decision, set_undo_label,
+    AgentRules, TaskFolders, UndoLabel, allow_saves, allow_tool, hold_decision, release_decision,
+    set_undo_label,
 };
 pub use apply::{Applied, applied_line};
 pub use background::{

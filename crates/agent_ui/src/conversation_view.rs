@@ -933,6 +933,17 @@ impl ConversationView {
             .pending_tool_call(&session_id, cx)
     }
 
+    /// Why the agent cannot work, before it has a thread.
+    pub fn connection_problem(&self) -> Option<SharedString> {
+        match &self.server_state {
+            ServerState::LoadError { error } => Some(error.to_string().into()),
+            ServerState::Connected(connected) if !connected.auth_state.is_ok() => {
+                Some("The agent asks you to sign in.".into())
+            }
+            ServerState::Connected(_) | ServerState::Loading { .. } => None,
+        }
+    }
+
     pub fn root_thread_is_waiting_for_input(&self, cx: &App) -> bool {
         let Some(root_thread) = self.root_thread_view() else {
             return false;

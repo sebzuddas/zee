@@ -9,7 +9,7 @@ use context_server::{
     types::ToolAnnotations,
 };
 use engineering_workbench::{
-    AgentRules, RequirementKeeper, beyond_limits, read_measure, require_trust,
+    AgentRules, RequirementKeeper, TaskFolders, beyond_limits, read_measure, require_trust,
 };
 use gpui::{App, AsyncApp, Entity, WeakEntity};
 use language::Buffer;
@@ -381,7 +381,8 @@ impl McpServerTool for WriteNote {
             );
         }
         let held: BTreeSet<_> = cx.update(|cx| {
-            let held = AgentRules::get_global(cx).held_decisions(&folder);
+            let original = TaskFolders::original(&folder, cx);
+            let held = AgentRules::get_global(cx).held_decisions(&original);
             held.map(|held| held.name.clone()).collect()
         });
         if let Some(name) = &input.name {

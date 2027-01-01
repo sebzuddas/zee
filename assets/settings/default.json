@@ -140,6 +140,10 @@
     // processor core busy and take much memory, so more of them can slow down
     // the computer.
     "parallel_jobs": 2,
+    // How many tasks agents work on at once before the next one in the queue
+    // waits. Each one uses the plan of its agent, and more of them can slow down
+    // the computer.
+    "parallel_tasks": 2,
   },
   // Mechanical CAD settings
   "mechanical_cad": {

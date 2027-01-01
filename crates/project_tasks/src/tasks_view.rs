@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, collections::BTreeMap, sync::Arc};
+use std::{cmp::Ordering, collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use anyhow::{Result, anyhow};
 use collections::HashSet;
@@ -19,8 +19,10 @@ use workspace::{
 use crate::{
     calendar::{readable, today},
     comments::CodeComment,
+    runs::{Queue, RunState, TaskAction, TaskAgents, TaskRuns, state_label},
     systems::{self, System},
     task_file::{Task, TaskContext},
+    task_place::{back_to_tasks, run_of},
     task_store::{TaskStore, id_order},
 };
 
@@ -181,6 +183,7 @@ impl TasksView {
         let store = TaskStore::for_project(&project, cx);
         store.update(cx, |store, cx| store.reload(cx));
         let changes = cx.observe(&store, |_, _, cx| cx.notify());
+        let runs = cx.observe(&TaskRuns::global(cx), |_, _, cx| cx.notify());
         let files = cx.subscribe(&project, |this, project, event, cx| {
             if matches!(event, project::Event::WorktreeUpdatedEntries(..))
                 && systems::files(project.read(cx), cx).len() != this.systems.len()
@@ -208,7 +211,7 @@ impl TasksView {
             systems_error: None,
             _systems: Job::ready(()),
             _session_changes: Vec::new(),
-            _subscriptions: vec![changes, files],
+            _subscriptions: vec![changes, files, runs],
         };
         this.open_systems(cx);
         this
@@ -235,6 +238,43 @@ impl TasksView {
         let view = cx.new(|cx| Self::new(project, weak, cx));
         workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
         view
+    }
+
+    /// The tasks in the folder of an agent are an old copy, and changes to them are lost.
+    fn render_copy_notice(
+        &self,
+        root: PathBuf,
+        task: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let workspace = self.workspace.clone();
+        v_flex()
+            .debug_selector(|| "tasks-copy-notice".into())
+            .size_full()
+            .p_4()
+            .gap_2()
+            .items_start()
+            .bg(cx.theme().colors().editor_background)
+            .track_focus(&self.focus_handle)
+            .child(Label::new(format!(
+                "An agent works on {task} in this copy of the project."
+            )))
+            .child(Label::new("The tasks are in the project itself.").color(Color::Muted))
+            .child(
+                div().debug_selector(|| "tasks-of-project".into()).child(
+                    Button::new("tasks-of-project", "Go to Tasks")
+                        .style(ButtonStyle::Filled)
+                        .on_click(move |_, window, cx| {
+                            back_to_tasks(
+                                root.clone(),
+                                task.clone(),
+                                workspace.clone(),
+                                window,
+                                cx,
+                            );
+                        }),
+                ),
+            )
     }
 
     fn open_systems(&mut self, cx: &mut Context<Self>) {
@@ -616,7 +656,12 @@ impl TasksView {
         });
         let file = store.relative(&stored.path);
         let archived = id.to_owned();
-        vec![
+        let has_run = TaskRuns::global(cx)
+            .read(cx)
+            .run(store.root(), id)
+            .is_some();
+        let mut groups = self.agent_choices(&stored.task, cx);
+        groups.extend([
             statuses.collect(),
             vec![
                 Self::choice("Open as Text", cx, move |this, window, cx| {
@@ -627,9 +672,327 @@ impl TasksView {
                         .store
                         .update(cx, |store, cx| store.archive(&archived, cx));
                     this.perform(job, cx);
-                }),
+                })
+                .unavailable(has_run.then_some("An agent works on it.")),
             ],
-        ]
+        ]);
+        groups
+    }
+
+    /// Does something about the agent of a task.
+    pub(crate) fn act(
+        &mut self,
+        action: TaskAction,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agents) = TaskAgents::get(cx) else {
+            return;
+        };
+        let (workspace, id) = (self.workspace.clone(), id.to_owned());
+        // Going to another folder looks at all tabs, and so at this one.
+        let job = cx.spawn_in(window, async move |_, cx| {
+            let acted = workspace.update_in(cx, |workspace, window, cx| {
+                (agents.act)(action, id, workspace, window, cx)
+            });
+            acted?.await
+        });
+        self.perform(job, cx);
+    }
+
+    /// What a person can do with agents about a task now.
+    pub(crate) fn agent_choices(&self, task: &Task, cx: &Context<Self>) -> Vec<Vec<MenuChoice>> {
+        let store = self.store.read(cx);
+        let choice = |label: String, action: TaskAction| {
+            let id = task.id.clone();
+            Self::choice(label, cx, move |this, window, cx| {
+                this.act(action.clone(), &id, window, cx);
+            })
+        };
+        let runs = TaskRuns::global(cx).read(cx);
+        if runs.is_starting(store.root(), &task.id) {
+            return Vec::new();
+        }
+        if let Some(run) = runs.run(store.root(), &task.id) {
+            let next = match run.state {
+                RunState::Working => choice("Stop the Agent".into(), TaskAction::Stop),
+                _ => choice("Let the Agent Continue".into(), TaskAction::Continue),
+            };
+            return vec![vec![
+                choice("Show Conversation".into(), TaskAction::Show),
+                next,
+                choice("Discard Work…".into(), TaskAction::Discard),
+            ]];
+        }
+        if task.context.proposed_by.is_some() {
+            let (accepted, rejected) = (task.id.clone(), task.id.clone());
+            return vec![vec![
+                Self::choice("Accept Task", cx, move |this, _, cx| {
+                    let accept = |it: &mut Task| it.context.proposed_by = None;
+                    let store = this.store.clone();
+                    let job = store.update(cx, |store, cx| store.change(&accepted, accept, cx));
+                    this.perform(job, cx);
+                }),
+                Self::choice("Reject Task", cx, move |this, _, cx| {
+                    let store = this.store.clone();
+                    let job = store.update(cx, |store, cx| store.archive(&rejected, cx));
+                    this.perform(job, cx);
+                }),
+            ]];
+        }
+        let Some(agents) = TaskAgents::get(cx).filter(|_| !store.is_done(task)) else {
+            return Vec::new();
+        };
+        let blockers = store.blockers(task);
+        let names: Vec<_> = blockers.iter().map(|it| it.id.as_str()).collect();
+        let blocked =
+            (!names.is_empty()).then(|| format!("{} has to be done first.", names.join(" and ")));
+        let agents_of = agents;
+        let agents = (agents_of.choices)(&self.project, cx).into_iter();
+        let gives = agents.map(|agent| {
+            choice(format!("Give to {}", agent.name), TaskAction::Give(agent))
+                .unavailable(blocked.clone())
+        });
+        let gives = gives.collect();
+        if runs.is_queued(store.root(), &task.id) {
+            let id = task.id.clone();
+            let remove = Self::choice("Remove from Queue", cx, move |this, _, cx| {
+                this.change_queue(|queue| queue.tasks.retain(|it| it.task != id), cx);
+            });
+            return vec![gives, vec![remove]];
+        }
+        // A task can wait in the queue for those before it.
+        let queues = (agents_of.choices)(&self.project, cx).into_iter();
+        let queues = queues.map(|agent| {
+            choice(
+                format!("Add to Queue for {}", agent.name),
+                TaskAction::Queue(agent),
+            )
+        });
+        vec![gives, queues.collect()]
+    }
+
+    fn change_queue(&self, change: impl FnOnce(&mut Queue), cx: &mut Context<Self>) {
+        let root = self.store.read(cx).root().to_path_buf();
+        TaskRuns::global(cx).update(cx, |runs, cx| runs.change_queue(&root, change, cx));
+    }
+
+    fn swap_queued(&self, from: usize, to: usize, cx: &mut Context<Self>) {
+        self.change_queue(
+            |queue| {
+                if from.max(to) < queue.tasks.len() {
+                    queue.tasks.swap(from, to);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// The tasks that agents take next, in their order.
+    fn render_queue(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let store = self.store.read(cx);
+        let queue = TaskRuns::global(cx).read(cx).queue(store.root())?.clone();
+        let last = queue.tasks.len().saturating_sub(1);
+        let button = |id: String, icon, tooltip: &'static str| {
+            let selector = id.clone();
+            let button = IconButton::new(SharedString::from(id), icon)
+                .icon_size(IconSize::XSmall)
+                .tooltip(Tooltip::text(tooltip));
+            (button, selector)
+        };
+        let tasks = queue.tasks.iter().enumerate().map(|(index, queued)| {
+            let id = &queued.task;
+            let title = store.task(id).map(|it| it.task.title.clone());
+            let text = format!("{id} {}", title.unwrap_or_default());
+            let waits = store.task(id).is_some_and(|it| {
+                let blockers = store.blockers(&it.task);
+                !blockers.is_empty()
+            });
+            let agent = match waits {
+                true => format!("{}, waits for another task", queued.agent.name),
+                false => queued.agent.name.clone(),
+            };
+            let (earlier, earlier_id) = button(
+                format!("queue-earlier-{id}"),
+                IconName::ChevronLeft,
+                "Earlier",
+            );
+            let (later, later_id) =
+                button(format!("queue-later-{id}"), IconName::ChevronRight, "Later");
+            let (remove, remove_id) = button(
+                format!("queue-remove-{id}"),
+                IconName::Close,
+                "Remove from Queue",
+            );
+            let removed = id.clone();
+            h_flex()
+                .debug_selector(move || remove_id.replace("remove", "task"))
+                .flex_none()
+                .gap_0p5()
+                .pl_2()
+                .pr_0p5()
+                .rounded_sm()
+                .bg(cx.theme().colors().element_background)
+                .child(
+                    v_flex()
+                        .py_0p5()
+                        .pr_1()
+                        .max_w(rems(14.))
+                        .child(Label::new(text).size(LabelSize::XSmall).truncate())
+                        .child(
+                            Label::new(agent)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        ),
+                )
+                .when(index > 0, |it| {
+                    let earlier = earlier.on_click(cx.listener(move |this, _, _, cx| {
+                        this.swap_queued(index, index.saturating_sub(1), cx)
+                    }));
+                    it.child(div().debug_selector(move || earlier_id).child(earlier))
+                })
+                .when(index < last, |it| {
+                    let later =
+                        later.on_click(cx.listener(move |this, _, _, cx| {
+                            this.swap_queued(index, index + 1, cx)
+                        }));
+                    it.child(div().debug_selector(move || later_id).child(later))
+                })
+                .child(remove.on_click(cx.listener(move |this, _, _, cx| {
+                    this.change_queue(|queue| queue.tasks.retain(|it| it.task != removed), cx);
+                })))
+        });
+        let tasks: Vec<_> = tasks.collect();
+        let is_paused = queue.paused.is_some();
+        let (label, tooltip) = match is_paused {
+            true => ("Resume", "Start the next task when there is room"),
+            false => ("Pause", "Start nothing more. Agents that work go on."),
+        };
+        Some(
+            v_flex()
+                .debug_selector(|| "task-queue".into())
+                .w_full()
+                .flex_none()
+                .px_2()
+                .py_1()
+                .gap_1()
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            Label::new("Queue")
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(
+                            h_flex()
+                                .id("queued-tasks")
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .overflow_x_scroll()
+                                .children(tasks),
+                        )
+                        .child(
+                            div().debug_selector(|| "pause-queue".into()).child(
+                                Button::new("pause-queue", label)
+                                    .label_size(LabelSize::Small)
+                                    .tooltip(Tooltip::text(tooltip))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let paused =
+                                            (!is_paused).then(|| "You paused it.".to_owned());
+                                        this.change_queue(|queue| queue.paused = paused, cx);
+                                    })),
+                            ),
+                        )
+                        .child(
+                            div().debug_selector(|| "empty-queue".into()).child(
+                                Button::new("empty-queue", "Empty")
+                                    .label_size(LabelSize::Small)
+                                    .tooltip(Tooltip::text(
+                                        "Take all tasks out of the queue. Agents that work go on.",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.change_queue(|queue| queue.tasks.clear(), cx);
+                                    })),
+                            ),
+                        ),
+                )
+                .children(queue.paused.map(|reason| {
+                    Label::new(format!("Paused. {reason}"))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Warning)
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// The state of the work of an agent, which leads to its conversation.
+    fn render_state(&self, task: &Task, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (label, state) = state_label(self.store.read(cx).root(), &task.id, cx)?;
+        let color = match state {
+            RunState::Working => Color::Accent,
+            RunState::Waiting => Color::Warning,
+            RunState::Stopped => Color::Muted,
+            RunState::Ready => Color::Success,
+        };
+        let (id, selector) = (task.id.clone(), task.id.clone());
+        Some(
+            div()
+                .id(SharedString::from(format!("agent-{id}")))
+                .debug_selector(move || format!("agent-{selector}"))
+                .cursor_pointer()
+                .child(
+                    Label::new(label)
+                        .size(LabelSize::XSmall)
+                        .color(color)
+                        .single_line(),
+                )
+                .tooltip(Tooltip::text("Show Conversation"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.act(TaskAction::Show, &id, window, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// What the details of a task say about its agent.
+    pub(crate) fn render_agent(&self, task: &Task, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let choices = self.agent_choices(task, cx).into_iter().flatten().collect();
+        let state = self.render_state(task, cx);
+        let store = self.store.read(cx);
+        let run = TaskRuns::global(cx).read(cx).run(store.root(), &task.id);
+        let small = |text: String, color| Label::new(text).size(LabelSize::XSmall).color(color);
+        let branch = run.map(|it| small(format!("Branch {}", it.branch), Color::Muted));
+        let problem = run.and_then(|it| it.problem.clone());
+        let summary = run.and_then(|it| it.summary.clone());
+        if state.is_none() && Vec::is_empty(&choices) {
+            return None;
+        }
+        let proposed = &task.context.proposed_by;
+        let label = match (run, proposed) {
+            (Some(_), _) => "More…",
+            (None, Some(_)) => "Accept or Reject…",
+            (None, None) => "Give to Agent…",
+        };
+        Some(
+            v_flex()
+                .w_full()
+                .gap_0p5()
+                .children(state)
+                .children(branch)
+                .children(summary.map(|it| Label::new(it).size(LabelSize::Small)))
+                .children(problem.map(|it| small(it, Color::Warning)))
+                .when(!choices.is_empty(), |it| {
+                    it.child(choice_menu("task-agent", label, choices))
+                })
+                .into_any_element(),
+        )
     }
 
     fn filter_text(&self, cx: &App) -> String {
@@ -869,7 +1232,9 @@ impl TasksView {
     }
 
     /// Small facts of a task, the same on a row and on a card.
-    pub(crate) fn render_facts(&self, task: &Task, cx: &App) -> Vec<AnyElement> {
+    pub(crate) fn render_facts(&self, task: &Task, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let state = self.render_state(task, cx);
+        let has_agent = state.is_some();
         let store = self.store.read(cx);
         let small = |text: String, color: Color| {
             Label::new(text)
@@ -877,7 +1242,11 @@ impl TasksView {
                 .color(color)
                 .single_line()
         };
-        let mut facts = Vec::new();
+        let mut facts: Vec<_> = state.into_iter().collect();
+        if let Some(agent) = &task.context.proposed_by {
+            let text = format!("Proposed by {agent}");
+            facts.push(small(text, Color::Accent).into_any_element());
+        }
         let blockers = store.blockers(task);
         if !blockers.is_empty() {
             let names: Vec<_> = blockers.iter().map(|it| it.id.as_str()).collect();
@@ -890,7 +1259,8 @@ impl TasksView {
             let color = if is_late { Color::Error } else { Color::Muted };
             facts.push(small(format!("Due {}", readable(date)), color).into_any_element());
         }
-        if !task.assignees.is_empty() {
+        // The state names the agent already.
+        if !task.assignees.is_empty() && !has_agent {
             let text = task.assignees.join(", ");
             facts.push(small(text, Color::Muted).into_any_element());
         }
@@ -976,9 +1346,17 @@ impl Render for TasksView {
         });
         let bar = self.render_bar(window, cx);
         let messages = self.render_messages(cx);
+        let queue = match self.page {
+            Page::List | Page::Board => self.render_queue(cx),
+            Page::Breakdown => None,
+        };
         let new_task = self
             .typed_text(&Typing::NewTask(Spot::Top), cx)
             .map(|it| div().w_full().p_2().child(it));
+        let copy = run_of(&self.project, cx).map(|run| (run.root.clone(), run.task.clone()));
+        if let Some((root, task)) = copy {
+            return self.render_copy_notice(root, task, cx).into_any_element();
+        }
         let page = match self.page {
             _ if !self.store.read(cx).has_folder() => v_flex()
                 .p_4()
@@ -1001,6 +1379,7 @@ impl Render for TasksView {
             .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| this.cancel(window, cx)))
             .child(bar)
             .children(messages)
+            .children(queue)
             .children(new_task)
             .child(
                 h_flex()
@@ -1012,6 +1391,7 @@ impl Render for TasksView {
                     .children(details),
             )
             .children(self.menu.as_ref().map(|it| it.render()))
+            .into_any_element()
     }
 }
 

@@ -69,6 +69,11 @@ impl MenuChoice {
         self.is_on = Some(is_on);
         self
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn choose(&self, window: &mut Window, cx: &mut App) {
+        (self.choose)(window, cx)
+    }
 }
 
 impl ToolButton {

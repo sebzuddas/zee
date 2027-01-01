@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, bail, ensure};
 use engineering_engine::{AgentRequest, EngineSession};
-use engineering_workbench::{AgentRules, beyond_limits, read_measure};
+use engineering_workbench::{AgentRules, TaskFolders, beyond_limits, read_measure};
 use gpui::{App, AsyncApp, Entity, WeakEntity};
 use project::Project;
 use settings::{HeldDecision, Measure, Settings as _};
@@ -23,6 +23,7 @@ fn held_in(project: &Entity<Project>, cx: &App) -> Vec<HeldDecision> {
         return Vec::new();
     };
     let rules = AgentRules::get_global(cx);
+    let folder = TaskFolders::original(&folder, cx);
     rules.held_decisions(&folder).cloned().collect()
 }
 

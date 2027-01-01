@@ -11,6 +11,7 @@ use anyhow::{Context as _, Result};
 use engineering_engine::AgentRequest;
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{App, AppContext as _, Entity, EventEmitter, Global};
+use project_tasks::TaskRuns;
 use serde::{Deserialize, Serialize};
 use settings::Measure;
 use time::OffsetDateTime;
@@ -36,8 +37,31 @@ pub(crate) struct Entry {
     /// The version of the design after this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
+    /// The task that the agent worked on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskPlace>,
     #[serde(flatten)]
     pub event: Event,
+}
+
+/// A task and where the work on it was done, which is gone once it is accepted.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct TaskPlace {
+    pub id: String,
+    /// The main folder of the project.
+    pub project: PathBuf,
+    /// The folder that the agent had for the task.
+    pub folder: PathBuf,
+}
+
+impl Entry {
+    pub fn is_about(&self, places: &[Arc<Path>]) -> bool {
+        let mut places = places.iter();
+        places.any(|place| {
+            let task = self.task.as_ref();
+            self.place.starts_with(place) || task.is_some_and(|it| it.project.starts_with(place))
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -78,6 +102,12 @@ pub(crate) enum Event {
     Note {
         name: String,
         text: String,
+    },
+    /// The agent suggested, took, or finished a task.
+    Task {
+        name: String,
+        text: String,
+        what: String,
     },
     /// The person holds a decision from now on, or does not any more.
     Hold {
@@ -159,6 +189,13 @@ pub(crate) fn record(
     let Some(activity) = cx.try_global::<Activity>() else {
         return;
     };
+    let runs = TaskRuns::try_global(cx);
+    let run = runs.and_then(|runs| runs.read(cx).run_in(&place).cloned());
+    let task = run.map(|run| TaskPlace {
+        id: run.task,
+        project: run.root,
+        folder: run.folder,
+    });
     let entry = Entry {
         time: OffsetDateTime::now_utc().unix_timestamp(),
         agent: request.agent.to_string(),
@@ -166,6 +203,7 @@ pub(crate) fn record(
         request: request.number,
         place,
         version,
+        task,
         event,
     };
     let new_entries = activity.new_entries.clone();
@@ -221,10 +259,7 @@ pub(crate) fn read(folder: &Path, places: &[Arc<Path>]) -> Result<Vec<Entry>> {
         let read = text
             .lines()
             .filter_map(|line| serde_json::from_str::<Entry>(line).ok());
-        entries.extend(read.filter(|entry| {
-            let mut places = places.iter();
-            places.any(|place| entry.place.starts_with(place))
-        }));
+        entries.extend(read.filter(|entry| entry.is_about(places)));
     }
     let extra = entries.len().saturating_sub(SHOWN_ENTRIES);
     entries.drain(..extra);
@@ -244,6 +279,7 @@ mod tests {
             request: 1,
             place: "/project/parts/plate.sc".into(),
             version: Some(2),
+            task: None,
             event,
         };
         let hole = serde_json::json!({ "diameter": 6 });
@@ -273,5 +309,15 @@ mod tests {
         assert_eq!(read(folder.path(), &places).unwrap(), entries);
         let elsewhere = [Arc::from(Path::new("/other"))];
         assert!(read(folder.path(), &elsewhere).unwrap().is_empty());
+
+        // Work on a task is in another folder, and still belongs to the project.
+        let mut on_task = entry(Event::Undo { steps: 1 });
+        on_task.task = Some(TaskPlace {
+            id: "TASK-1".into(),
+            project: "/other".into(),
+            folder: "/project".into(),
+        });
+        append(folder.path(), &on_task).unwrap();
+        assert_eq!(read(folder.path(), &elsewhere).unwrap(), [on_task]);
     }
 }

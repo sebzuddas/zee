@@ -30,7 +30,7 @@ Measured on an M1 with 16 GB of memory:
 ## Test the workbench code
 
 ```sh
-script/zee test -p engineering_materials -p engineering_heat -p engineering_engine -p engineering_workbench -p electrical_workbench -p mechanical_workbench -p circuit_workbench -p mechanism_workbench -p study_workbench -p systems_workbench -p project_tasks
+script/zee test -p engineering_materials -p engineering_heat -p engineering_engine -p engineering_workbench -p electrical_workbench -p mechanical_workbench -p circuit_workbench -p mechanism_workbench -p study_workbench -p systems_workbench -p project_tasks -p task_agents
 script/zee test -p workspace -p project -p project_panel -p file_finder --lib --test integration
 ```
 
@@ -166,3 +166,7 @@ Reading the library takes about 0.2 seconds, so a thread has it ready before the
 `comments.rs` finds `TODO` and `FIXME`. It looks for the words first and parses only the files that have them, because a project can have thousands. Files that git ignores are left out.
 
 The work breakdown structure belongs to the system model, so `zee-systems` keeps it, in `breakdown.rs`. Other workbenches add tasks through `TaskKeeper` in `engineering_workbench`. A canvas says with `whole_part` which part the selection belongs to.
+
+`task_agents` brings agents to the tasks. It is a crate of its own, so that `project_tasks` works without agents and only knows the hook `TaskAgents` and the state in `runs.rs`. `git_work.rs` is all that touches git, `watcher.rs` follows the conversations and commits after each turn, and `queue.rs` starts the next task. Folders, conversations, and the queue belong to one computer, so they are in the database of Zee and not in the files of the tasks. `TaskFolders` in `engineering_workbench` tells the rules for agents which folders belong to tasks.
+
+Look up workspaces through the `MultiWorkspace` entity, not through its window handle: a handle cannot be read while its window is being updated, and the lookup then finds nothing without an error.

@@ -738,6 +738,7 @@ fn main() {
         study_workbench::init(cx);
         systems_workbench::init(cx);
         project_tasks::init(cx);
+        task_agents::init(cx);
         circuit_workbench::init(cx);
         engineering_agent::init(cx);
         #[cfg(target_os = "macos")]

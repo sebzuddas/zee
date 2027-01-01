@@ -33,6 +33,7 @@ menu.workspace = true
 net.workspace = true
 paths.workspace = true
 project.workspace = true
+project_tasks.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -47,6 +48,8 @@ workspace.workspace = true
 
 [dev-dependencies]
 acp_thread = { workspace = true, features = ["test-support"] }
+db = { workspace = true, features = ["test-support"] }
+editor = { workspace = true, features = ["test-support"] }
 engineering_engine = { workspace = true, features = ["test-support"] }
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }

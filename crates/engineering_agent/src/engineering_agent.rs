@@ -8,6 +8,7 @@ mod job_tools;
 mod notes;
 mod outside;
 mod own_tools;
+mod task_tools;
 mod timeline;
 mod tool_folder;
 mod tools;
@@ -32,7 +33,7 @@ use context_server::{
     },
 };
 use engineering_engine::EngineSession;
-use engineering_workbench::{AgentRules, allow_saves, has_workbench};
+use engineering_workbench::{AgentRules, TaskFolders, allow_saves, has_workbench};
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, Global, Subscription, Task, WeakEntity,
 };
@@ -213,6 +214,10 @@ impl AgentServer {
                 server.add_tool(job_tools::ReadJob(this.clone()));
                 server.add_tool(notes::ReadNotes(this.clone()));
                 server.add_tool(notes::WriteNote(this.clone()));
+                server.add_tool(task_tools::ListTasks(this.clone()));
+                server.add_tool(task_tools::TakeTask(this.clone()));
+                server.add_tool(task_tools::ProposeTask(this.clone()));
+                server.add_tool(task_tools::FinishTask(this.clone()));
                 let started = this.update(cx, |this, cx| {
                     let socket = server.socket_path().to_owned();
                     this.server = Some(server);
@@ -407,7 +412,10 @@ impl Conversation {
         let is_allowed = cx.update(|cx| {
             let rules = AgentRules::get_global(cx);
             let mut saves = saves.iter();
-            saves.any(|saves| rules.allows_saves(&saves.project, &saves.file_types))
+            saves.any(|saves| {
+                TaskFolders::contain(&saves.project, cx)
+                    || rules.allows_saves(&saves.project, &saves.file_types)
+            })
         });
         if is_allowed {
             return Ok(());
@@ -563,6 +571,7 @@ mod tests {
     use gpui::TestAppContext;
     use net::async_net::UnixStream;
     use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    use project_tasks::{AgentChoice, Run, RunState, TaskAction, TaskAgents, TaskRuns, TaskStore};
     use serde_json::{Value, json};
     use settings::SettingsStore;
     use smol::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -717,7 +726,7 @@ mod tests {
         client.ask("initialize", hello).await;
         assert_eq!(client.reply().await["serverInfo"]["name"], "zee");
         client.ask("tools/list", json!({})).await;
-        assert_eq!(client.reply().await["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(client.reply().await["tools"].as_array().unwrap().len(), 18);
 
         client.call("overview", json!({})).await;
         let overview = client.reply().await["structuredContent"].take();
@@ -1164,6 +1173,169 @@ mod tests {
         outside.call("overview", json!({})).await;
         let next = outside.reply().await;
         assert!(next["structuredContent"]["designs"].is_array(), "{next}");
+    }
+
+    /// Calls a tool and gives its answer, or what went wrong.
+    async fn called(client: &mut Client, tool: &str, arguments: Value) -> (bool, String) {
+        client.call(tool, arguments).await;
+        let reply = client.reply().await;
+        (reply["isError"] == false, text(&reply).to_owned())
+    }
+
+    fn task_run(root: &Path, folder: &Path) -> Run {
+        Run {
+            root: root.to_path_buf(),
+            task: "TASK-1".into(),
+            agent: AgentChoice {
+                id: "stub".into(),
+                name: "Stub".into(),
+            },
+            branch: "task-1".into(),
+            base_branch: None,
+            base: String::new(),
+            checkout: folder.to_path_buf(),
+            folder: folder.to_path_buf(),
+            thread: None,
+            state: RunState::Working,
+            problem: None,
+            summary: None,
+            is_in_turn: true,
+        }
+    }
+
+    #[gpui::test]
+    async fn test_agents_take_propose_and_finish_tasks(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().canonicalize().unwrap();
+        let (root, folder) = (base.join("main"), base.join("task-1"));
+        for place in [&root, &folder] {
+            std::fs::create_dir_all(place.join("backlog/tasks")).unwrap();
+        }
+        for (id, title, status) in [
+            ("TASK-1", "Print it", "To Do"),
+            ("TASK-2", "Paint it", "To Do"),
+            ("TASK-3", "Draw it", "Done"),
+        ] {
+            let text = format!(
+                "---\nid: {id}\ntitle: {title}\nstatus: {status}\ndependencies: [{}]\n---\n",
+                if id == "TASK-2" { "TASK-1" } else { "" }
+            );
+            let file = root.join(format!("backlog/tasks/{id} - t.md"));
+            std::fs::write(file, text).unwrap();
+        }
+        let records = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            project_tasks::init(cx);
+            activity::init(records.path().into(), cx);
+            TaskAgents {
+                choices: |_, _| {
+                    vec![AgentChoice {
+                        id: "stub".into(),
+                        name: "Stub".into(),
+                    }]
+                },
+                act: |action, id, workspace, _, cx| {
+                    assert!(matches!(action, TaskAction::Give(_)) && id == "TASK-1");
+                    let project = workspace.project().read(cx);
+                    let root = project.visible_worktrees(cx).next().unwrap();
+                    let root = root.read(cx).abs_path();
+                    let folder = root.parent().unwrap().join("task-1");
+                    TaskRuns::global(cx).update(cx, |runs, cx| {
+                        runs.add(task_run(&root, &folder), cx);
+                    });
+                    Task::ready(Ok(()))
+                },
+            }
+            .register(cx);
+        });
+        let files = fs::RealFs::new(None, cx.executor());
+        let project = Project::test(files.clone(), [root.as_path()], cx).await;
+        let setup = Setup::for_project(project.clone(), &root, cx).await;
+        let (_windows, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let store = cx.update(|_, cx| TaskStore::for_project(&project, cx));
+        for _ in 0..400 {
+            cx.run_until_parked();
+            if store.read_with(cx, |store, _| store.tasks().len() == 3) {
+                break;
+            }
+            cx.executor().advance_clock(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut agent = Client::new(&setup.socket, &setup.token).await;
+        let (_, listed) = called(&mut agent, "list_tasks", json!({})).await;
+        let listed: Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(listed["your_task"], Value::Null);
+        assert_eq!(listed["tasks"].as_array().unwrap().len(), 2, "{listed}");
+        assert_eq!(listed["tasks"][1]["waits_for"], json!(["TASK-1"]));
+
+        let proposal = json!({
+            "title": "Order  PLA",
+            "description": "One roll.",
+            "depends_on": ["TASK-1"],
+        });
+        let (is_done, text) = called(&mut agent, "propose_task", proposal.clone()).await;
+        assert!(is_done && text.contains("TASK-4"), "{text}");
+        store.read_with(cx, |store, _| {
+            let task = &store.task("TASK-4").unwrap().task;
+            assert_eq!(task.title, "Order PLA");
+            assert_eq!(task.status, "To Do");
+            assert_eq!(task.context.proposed_by.as_deref(), Some("stub"));
+        });
+        let (is_done, text) = called(&mut agent, "propose_task", proposal).await;
+        assert!(!is_done && text.contains("TASK-4 says the same"), "{text}");
+
+        let summary = json!({ "summary": "Printed in PLA." });
+        let (is_done, text) = called(&mut agent, "finish_task", summary.clone()).await;
+        assert!(
+            !is_done && text.contains("not in the folder of a task"),
+            "{text}"
+        );
+        let (is_done, text) = called(&mut agent, "take_task", json!({ "task": "TASK-1" })).await;
+        assert!(is_done && text.contains("Stub"), "{text}");
+
+        // The agent in the folder of the task sees the tasks of the project.
+        let own = Project::test(files, [folder.as_path()], cx).await;
+        let own = Setup::for_project(own, &folder, cx).await;
+        let mut worker = Client::new(&own.socket, &own.token).await;
+        let (_, listed) = called(&mut worker, "list_tasks", json!({ "task": "TASK-1" })).await;
+        let listed: Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(listed["your_task"], "TASK-1");
+        assert_eq!(listed["tasks"][0]["agent"], "Stub: Working");
+        let (is_done, text) = called(&mut worker, "take_task", json!({ "task": "TASK-2" })).await;
+        assert!(
+            !is_done && text.contains("You work on a task already"),
+            "{text}"
+        );
+        let (is_done, text) = called(&mut worker, "finish_task", summary).await;
+        assert!(is_done, "{text}");
+        let run = cx.update(|_, cx| {
+            let runs = TaskRuns::global(cx).read(cx);
+            runs.run(&root, "TASK-1").cloned().unwrap()
+        });
+        assert_eq!(run.summary.as_deref(), Some("Printed in PLA."));
+
+        // The record of the project has what was done in the folder of the task.
+        let places = [Arc::from(root.as_path())];
+        let mut entries = Vec::new();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            entries = activity::read(records.path(), &places).unwrap();
+            if entries.len() == 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let finished = entries.last().unwrap();
+        assert!(matches!(&finished.event, Event::Task { what, .. } if what == "Finished"));
+        assert_eq!(finished.task.as_ref().unwrap().id, "TASK-1");
     }
 
     fn start(design: &str, commands: &[&str]) -> Value {

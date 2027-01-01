@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use context_server::listener::{Caller, McpServerTool, ToolResponse};
 use context_server::types::{ToolAnnotations, ToolResponseContent};
 use engineering_engine::{AgentRequest, Author, CommandDefinition, EngineSession};
-use engineering_workbench::{AgentRules, UndoLabel};
+use engineering_workbench::{AgentRules, TaskFolders, UndoLabel};
 use futures::future::{Either, select};
 use gpui::{App, AppContext as _, AsyncApp, Entity, WeakEntity};
 use project::Project;
@@ -887,7 +887,7 @@ impl McpServerTool for Undo {
             let rules = AgentRules::get_global(cx);
             files
                 .chain([session.project().to_path_buf()])
-                .filter_map(|file| rules.undo_label(&file))
+                .filter_map(|file| rules.undo_label(&TaskFolders::original(&file, cx)))
                 .max()
         });
         if label == Some(UndoLabel::NeverUndo) {

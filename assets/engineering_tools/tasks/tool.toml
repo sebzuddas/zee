@@ -1,0 +1,13 @@
+# The tasks have no engine. Agents use the tools of Zee for them, which the skill
+# explains.
+title = "Tasks"
+extensions = []
+purpose = "What there is to do in the project, who does it, and in which order. Use `list_tasks` when the person talks about tasks, the board, or what comes next."
+
+# What a person can do here and an agent cannot. Check it whenever the tools for tasks
+# change (ENG-10).
+gaps = [
+  "Accepting proposed tasks, reviewing and accepting work, and moving a task to Done. The person decides about those.",
+  "Changing the title, date, owner, files, or order of a task that exists.",
+  "The work breakdown structure.",
+]

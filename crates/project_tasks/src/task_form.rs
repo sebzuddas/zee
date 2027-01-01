@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use editor::Editor;
-use engineering_workbench::{MenuChoice, TaskTarget, choice_menu};
+use engineering_workbench::{MenuChoice, TaskFolders, TaskTarget, choice_menu};
 use gpui::{App, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Task as Job, Window};
 use serde_json::Value;
 use ui::prelude::*;
@@ -11,6 +11,7 @@ use workspace::{ModalView, Workspace};
 
 use crate::{
     calendar::date_menu,
+    runs::tasks_for_agent,
     systems,
     task_file::{Task, TaskContext},
     task_store::TaskStore,
@@ -39,10 +40,15 @@ pub(crate) fn ask(
 ) {
     let weak = cx.weak_entity();
     let project = workspace.project().clone();
+    let store = match tasks_for_agent(&project, cx) {
+        Ok((store, _)) => store,
+        Err(error) => return workspace.show_error(error, cx),
+    };
     workspace.toggle_modal(window, cx, |window, cx| {
-        let store = TaskStore::for_project(&project, cx);
         store.update(cx, |store, cx| store.reload(cx));
-        let file = store.read(cx).relative(&target.abs_path);
+        let file = store
+            .read(cx)
+            .relative(&TaskFolders::original(&target.abs_path, cx));
         let about = match &target.part {
             Some((part, _)) => format!("{part} in {file}"),
             None => file.clone(),

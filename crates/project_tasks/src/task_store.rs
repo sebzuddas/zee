@@ -493,6 +493,22 @@ impl TaskStore {
         &self.root
     }
 
+    /// The folder with the files of the tasks, as seen from the project.
+    pub fn tasks_folder(&self) -> String {
+        self.relative(&self.config.folder)
+    }
+
+    /// The status with a name, or else the one at its usual place.
+    pub fn status_like(&self, name: &str) -> Option<String> {
+        let statuses = &self.config.statuses;
+        let found = statuses.iter().find(|it| it.eq_ignore_ascii_case(name));
+        let place = STATUSES.iter().position(|it| *it == name);
+        // A project can have fewer columns. Work that is not reviewed is not done.
+        let last = statuses.len().checked_sub(2);
+        let usual = place.and_then(|it| statuses.get(it.min(last?)));
+        found.or(usual).cloned()
+    }
+
     pub fn has_folder(&self) -> bool {
         self.worktree.is_some()
     }

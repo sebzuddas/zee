@@ -10,7 +10,7 @@ use std::{
 use editor::{Editor, scroll::Autoscroll};
 use engineering_engine::AgentRequest;
 use engineering_workbench::{
-    AgentRules, OpenAgentTimeline, RequirementKeeper, hold_decision, release_decision,
+    AgentRules, OpenAgentTimeline, RequirementKeeper, TaskFolders, hold_decision, release_decision,
 };
 use fs::Fs;
 use gpui::{
@@ -18,6 +18,7 @@ use gpui::{
     MouseButton, ScrollHandle, Stateful, Subscription, Task, WeakEntity,
 };
 use project::{DisableAiSettings, Project};
+use project_tasks::TaskRuns;
 use serde::{Deserialize, Serialize};
 use settings::{HeldDecision, Settings as _, SettingsStore};
 use time::{OffsetDateTime, UtcOffset};
@@ -91,6 +92,7 @@ enum Row {
     Request {
         time: i64,
         agent: SharedString,
+        task: Option<SharedString>,
     },
     Element(Arc<Element>),
 }
@@ -161,6 +163,26 @@ impl Element {
     }
 }
 
+/// Work on a task that is accepted is in the project itself, and its folder is gone.
+fn moved_back(entry: &Entry, gone: &BTreeSet<PathBuf>) -> Entry {
+    let mut entry = entry.clone();
+    let Some(task) = entry.task.as_ref().filter(|it| gone.contains(&it.folder)) else {
+        return entry;
+    };
+    let moved = |path: &Path| match path.strip_prefix(&task.folder) {
+        Ok(inside) if inside.as_os_str().is_empty() => task.project.clone(),
+        Ok(inside) => task.project.join(inside),
+        Err(_) => path.to_path_buf(),
+    };
+    entry.place = moved(&entry.place);
+    if let Event::Command { files, .. } | Event::Create { files } = &mut entry.event {
+        for file in files {
+            *file = moved(file);
+        }
+    }
+    entry
+}
+
 /// The oldest request comes first. Commands that worked and follow each other are
 /// one element, because an agent can run hundreds.
 fn rows(entries: &[Entry], places: &[Arc<Path>], only_decisions: bool) -> Vec<Row> {
@@ -208,6 +230,9 @@ fn rows(entries: &[Entry], places: &[Arc<Path>], only_decisions: bool) -> Vec<Ro
         let request = Row::Request {
             time: first.position.time,
             agent: first.agent.clone(),
+            task: entries
+                .iter()
+                .find_map(|it| Some(it.task.as_ref()?.id.clone().into())),
         };
         let elements = joined.into_iter().map(|it| Row::Element(Arc::new(it)));
         requests.push(std::iter::once(request).chain(elements).collect::<Vec<_>>());
@@ -300,6 +325,9 @@ fn element(
         Event::Note { name, text } => {
             note = Some(name.clone());
             (IconName::Notepad, format!("Note {name}"), text.clone())
+        }
+        Event::Task { name, text, what } => {
+            (IconName::ListTodo, format!("{what} {name}"), text.clone())
         }
         Event::Hold {
             name,
@@ -415,6 +443,7 @@ pub(crate) struct Timeline {
     rows_in_strip: Vec<Row>,
     strip_scroll: NewestEnd,
     only_decisions: bool,
+    only_task: Option<SharedString>,
     is_started: bool,
     is_reading: bool,
     error: Option<SharedString>,
@@ -454,6 +483,7 @@ impl Timeline {
             rows_in_strip: Vec::new(),
             strip_scroll: NewestEnd::new(),
             only_decisions: false,
+            only_task: None,
             is_started: false,
             is_reading: false,
             error: None,
@@ -478,9 +508,7 @@ impl Timeline {
         };
         self.is_started = true;
         let changes = cx.subscribe(&new_entries, |this, _, entry: &Entry, cx| {
-            let places = Self::places(&this.project, cx);
-            let mut places = places.iter();
-            if places.any(|place| entry.place.starts_with(place)) {
+            if entry.is_about(&Self::places(&this.project, cx)) {
                 this.entries.push(entry.clone());
                 this.arrange(cx);
             }
@@ -525,12 +553,28 @@ impl Timeline {
     }
 
     fn arrange(&mut self, cx: &mut Context<Self>) {
-        let places = Self::places(&self.project, cx);
+        let mut places = Self::places(&self.project, cx);
+        let runs = TaskRuns::try_global(cx);
+        let tasks = self.entries.iter().filter_map(|it| it.task.as_ref());
+        let folders: BTreeSet<_> = tasks.map(|it| it.folder.clone()).collect();
+        let is_there = |folder: &PathBuf| {
+            let runs = runs.as_ref().map(|it| it.read(cx).runs());
+            runs.is_some_and(|runs| runs.iter().any(|it| it.folder == *folder))
+        };
+        let (there, gone): (BTreeSet<_>, BTreeSet<_>) = folders.into_iter().partition(is_there);
+        places.extend(there.into_iter().map(Arc::from));
+        let entries = self.entries.iter().map(|it| moved_back(it, &gone));
+        let entries: Vec<_> = entries.collect();
+        let wanted = |entry: &&Entry| {
+            let only = self.only_task.as_ref();
+            only.is_none_or(|only| entry.task.as_ref().is_some_and(|it| it.id == only.as_ref()))
+        };
+        let shown: Vec<_> = entries.iter().filter(wanted).cloned().collect();
         let details = self.details.as_ref();
         let has_popup = details.is_some_and(|details| details.upgrade().is_some());
-        self.rows = rows(&self.entries, &places, self.only_decisions);
+        self.rows = rows(&shown, &places, self.only_decisions);
         self.scroll.follow(self.rows.len(), has_popup);
-        self.rows_in_strip = rows(&self.entries, &places, false);
+        self.rows_in_strip = rows(&entries, &places, false);
         let older = self.rows_in_strip.len().saturating_sub(ROWS_IN_STRIP);
         self.rows_in_strip.drain(..older);
         self.strip_scroll
@@ -560,8 +604,9 @@ impl Timeline {
             found.map(|(index, _)| index)
         };
         let mut found = find(self);
-        if found.is_none() && self.only_decisions {
+        if found.is_none() && (self.only_decisions || self.only_task.is_some()) {
             self.only_decisions = false;
+            self.only_task = None;
             self.arrange(cx);
             found = find(self);
         }
@@ -615,11 +660,43 @@ impl Timeline {
         window.dispatch_action(Box::new(AddDesignItemsToAgent(vec![item])), cx);
     }
 
+    /// The task of a message. A click shows only what was done for it, or all again.
+    fn render_task(
+        &self,
+        index: usize,
+        task: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_only = self.only_task.as_ref() == Some(&task);
+        let tooltip = match is_only {
+            true => "Show everything again",
+            false => "Show only this task",
+        };
+        let color = if is_only { Color::Accent } else { Color::Muted };
+        let selector = format!("timeline-{task}");
+        div()
+            .id(("timeline-task", index))
+            .debug_selector(move || selector)
+            .cursor_pointer()
+            .child(
+                Label::new(task.clone())
+                    .size(LabelSize::XSmall)
+                    .color(color),
+            )
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.only_task = (!is_only).then(|| task.clone());
+                this.shown = None;
+                this.arrange(cx);
+            }))
+    }
+
     fn held(&self, cx: &App) -> Vec<HeldDecision> {
         let Some(folder) = notes_folder(&self.project, cx) else {
             return Vec::new();
         };
         let rules = AgentRules::get_global(cx);
+        let folder = TaskFolders::original(&folder, cx);
         rules.held_decisions(&folder).cloned().collect()
     }
 
@@ -1437,7 +1514,7 @@ impl Render for Timeline {
         };
         let rows: Vec<_> = self.rows.iter().enumerate().collect();
         let rows = rows.into_iter().map(|(index, row)| match row {
-            Row::Request { time, agent } => {
+            Row::Request { time, agent, task } => {
                 let clock = clock(*time);
                 let (date, time) = clock.split_once(' ').unwrap_or(("", &clock));
                 let line =
@@ -1453,6 +1530,7 @@ impl Render for Timeline {
                             .border_color(cx.theme().colors().border_variant)
                     })
                     .child(Label::new(agent.clone()).size(LabelSize::Small))
+                    .children(task.clone().map(|task| self.render_task(index, task, cx)))
                     .child(line(time.to_owned()))
                     .child(line(date.to_owned()))
                     .into_any_element()
@@ -1683,7 +1761,7 @@ impl Render for TimelineStrip {
         let held = timeline.held(cx);
         let rows = timeline.rows_in_strip.iter().enumerate();
         let rows = rows.map(|(index, row)| match row {
-            Row::Request { time, agent } => div()
+            Row::Request { time, agent, .. } => div()
                 .id(("strip-request", index))
                 .flex_none()
                 .px_1()
@@ -1740,6 +1818,7 @@ mod tests {
             request,
             place: "/project/plate.sc".into(),
             version: Some(request),
+            task: None,
             event,
         };
         let decision = |text: &str| {

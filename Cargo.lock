@@ -5786,6 +5786,7 @@ dependencies = [
  "assets",
  "collections",
  "context_server",
+ "db",
  "editor",
  "engineering_engine",
  "engineering_workbench",
@@ -5799,6 +5800,7 @@ dependencies = [
  "net",
  "paths",
  "project",
+ "project_tasks",
  "schemars 1.0.4",
  "serde",
  "serde_json",
@@ -19005,6 +19007,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "task_agents"
+version = "0.1.0"
+dependencies = [
+ "acp_thread",
+ "agent",
+ "agent-client-protocol",
+ "agent_ui",
+ "anyhow",
+ "collections",
+ "engineering_workbench",
+ "fs",
+ "gpui",
+ "language_model",
+ "log",
+ "project",
+ "project_tasks",
+ "serde_json",
+ "settings",
+ "smol",
+ "tempfile",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "tasks_ui"
 version = "0.1.0"
 dependencies = [
@@ -23715,6 +23742,7 @@ dependencies = [
  "systems_workbench",
  "tab_switcher",
  "tabular_data_preview",
+ "task_agents",
  "tasks_ui",
  "telemetry",
  "telemetry_events",

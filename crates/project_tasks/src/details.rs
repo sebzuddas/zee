@@ -303,6 +303,7 @@ impl TasksView {
         let requirements = self.requirement_choices(&task, cx);
         let others = self.dependency_choices(&task, cx);
         let menu_id = id.clone();
+        let agent = self.render_agent(&task, cx);
 
         let section = |label: &'static str| v_flex().w_full().gap_0p5().child(Self::label(label));
         let title = self.render_field(&task, Field::Title, task.title.clone(), "", cx);
@@ -391,6 +392,7 @@ impl TasksView {
                             }),
                     ),
                 )
+                .children(agent.map(|it| section("Agent").child(it)))
                 .child(section("Due Date").child(date))
                 .child(
                     section("Depends On")

@@ -41,10 +41,14 @@ pub struct TaskContext {
     pub element: Option<String>,
     /// The file with the comment that the task was made from.
     pub comment: Option<String>,
+    /// The git branch with the work of an agent.
+    pub branch: Option<String>,
+    /// The agent that suggested it. Nobody works on it before the person agrees.
+    pub proposed_by: Option<String>,
 }
 
 impl TaskContext {
-    fn fields(&self) -> [(&'static str, &Option<String>); 7] {
+    fn fields(&self) -> [(&'static str, &Option<String>); 9] {
         [
             ("design", &self.design),
             ("part", &self.part),
@@ -53,6 +57,8 @@ impl TaskContext {
             ("requirement", &self.requirement),
             ("element", &self.element),
             ("comment", &self.comment),
+            ("branch", &self.branch),
+            ("proposed_by", &self.proposed_by),
         ]
     }
 }
@@ -134,6 +140,8 @@ pub fn parse(text: &str) -> Result<Task> {
             requirement: own("requirement"),
             element: own("element"),
             comment: own("comment"),
+            branch: own("branch"),
+            proposed_by: own("proposed_by"),
         },
     })
 }

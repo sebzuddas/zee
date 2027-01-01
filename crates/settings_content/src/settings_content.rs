@@ -1598,6 +1598,12 @@ pub struct EngineeringAgentsSettingsContent {
     ///
     /// Default: 2
     pub parallel_jobs: Option<std::num::NonZeroU32>,
+    /// How many tasks agents work on at once before the next one in the queue
+    /// waits. Each one uses the plan of its agent, and more of them can slow down
+    /// the computer.
+    ///
+    /// Default: 2
+    pub parallel_tasks: Option<std::num::NonZeroU32>,
     /// Decisions that agents have to keep to. Zee adds to this list when you
     /// hold a decision in the timeline of agents. Only your own settings count,
     /// not those of a project.
