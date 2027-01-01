@@ -1819,12 +1819,16 @@ impl MessageEditor {
         let mention_set = self.mention_set.clone();
         let workspace = self.workspace.clone();
 
-        let paths_receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+        let options = gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("Select Images".into()),
-        });
+        };
+        let folder = workspace
+            .upgrade()
+            .and_then(|it| it.read(cx).project_folder(cx));
+        let paths_receiver = workspace::choose_paths(folder.as_deref(), options, cx);
 
         window
             .spawn(cx, async move |cx| {

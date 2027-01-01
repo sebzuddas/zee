@@ -33,7 +33,7 @@ fn signed(mut arguments: Value) -> Value {
 
 /// Measures the designs that a requirement is linked to. Gives an error if that
 /// says nothing about the requirement.
-async fn measure(
+pub(crate) async fn measure(
     project: &Entity<Project>,
     links: Vec<DesignLink>,
     cx: &mut AsyncApp,

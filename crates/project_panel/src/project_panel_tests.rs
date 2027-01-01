@@ -14256,6 +14256,7 @@ async fn test_files_are_linked_to_requirements(cx: &mut gpui::TestAppContext) {
             },
             link: |_, _, _, _| {},
             show: |_, _, _, _| gpui::Task::ready(Ok(false)),
+            check: |_, _, _, _| gpui::Task::ready(Ok(None)),
         }
         .register(cx)
     });

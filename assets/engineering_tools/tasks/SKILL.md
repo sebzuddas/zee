@@ -31,5 +31,6 @@ guess, and do not call `finish_task`.
 
 - Do not change files in the folder of the tasks, or the name of a task in a comment such as
   `TODO(TASK-5)`. When the work of that comment is done, remove the comment.
-- Do not commit, merge, or change branches. Zee does that.
+- Do not commit, merge, or change branches. Zee does that. If you are told that files have
+  both versions in them, edit those files until the changes of both sides work.
 - Files outside your folder belong to the person or to other agents.

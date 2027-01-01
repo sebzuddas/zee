@@ -1,8 +1,10 @@
 //! Lets agents work on tasks, each on a branch and in a folder of its own. Nothing
 //! reaches the files of the person before they reviewed it.
 
+mod accept;
 mod git_work;
 mod queue;
+mod review;
 #[cfg(test)]
 mod tests;
 mod watcher;
@@ -39,6 +41,7 @@ const LISTED_FILES: usize = 12;
 
 pub fn init(cx: &mut App) {
     Watchers::init(cx);
+    accept::init(cx);
     queue::init(cx);
     TaskAgents { choices, act }.register(cx);
 }
@@ -93,7 +96,18 @@ fn act(
         }
         (TaskAction::Show, Some(run)) => show(&source, &windows, &run, cx).await,
         (TaskAction::Stop, Some(run)) => stop(&windows, &run, cx),
-        (TaskAction::Continue, Some(run)) => go_on(&source, &windows, &store, &run, cx).await,
+        (TaskAction::Continue, Some(run)) => {
+            let message = "Go on with the task.".into();
+            go_on(&source, &windows, &store, &run, message, cx).await
+        }
+        (TaskAction::Review, Some(run)) => review::show(&source, run, cx),
+        (TaskAction::Accept, Some(run)) => {
+            accept::accept(&source, &windows, &store, &run, false, cx).await
+        }
+        (TaskAction::SendBack(comment), Some(run)) => {
+            let message = format!("The person reviewed your work on {id}:\n\n{comment}");
+            go_on(&source, &windows, &store, &run, message, cx).await
+        }
         (TaskAction::Discard, Some(run)) => discard(&windows, &store, &run, cx).await,
         (_, None) => bail!("No agent works on this task."),
     })
@@ -274,6 +288,15 @@ async fn repository(root: &Path, cx: &mut AsyncWindowContext) -> Result<Option<G
     }
 }
 
+/// Files for a question, one on each line.
+fn listed(files: &[String]) -> String {
+    let mut listed = files.iter().take(LISTED_FILES).cloned().collect::<Vec<_>>();
+    if files.len() > LISTED_FILES {
+        listed.push(format!("and {} more", files.len() - LISTED_FILES));
+    }
+    listed.join("\n")
+}
+
 /// What a person decided about work that is not committed.
 enum Uncommitted {
     None,
@@ -304,14 +327,10 @@ async fn take_uncommitted(
     if is_known {
         return Ok(Uncommitted::LeftOut(state));
     }
-    let mut listed = files.iter().take(LISTED_FILES).cloned().collect::<Vec<_>>();
-    if files.len() > LISTED_FILES {
-        listed.push(format!("and {} more", files.len() - LISTED_FILES));
-    }
     let detail = format!(
         "The agent gets a copy of what is committed, so it would not have your latest changes \
          in:\n\n{}",
-        listed.join("\n")
+        listed(&files)
     );
     let question = match files.len() {
         1 => "One file has changes that are not committed.".into(),
@@ -544,9 +563,16 @@ async fn go_on(
     windows: &Entity<MultiWorkspace>,
     store: &Entity<TaskStore>,
     run: &Run,
+    message: String,
     cx: &mut AsyncWindowContext,
 ) -> Result<()> {
     let workspace = reopen(source, windows, run, cx).await?;
+    let changed = store.update(cx, |store, cx| {
+        let status = store.status_like("In Progress");
+        let status = |it: &mut Task| it.status = status.unwrap_or_else(|| it.status.clone());
+        store.change(&run.task, status, cx)
+    });
+    changed.await?;
     cx.update(|_, cx| {
         TaskRuns::global(cx).update(cx, |runs, cx| {
             // What the agent said before is not about what it does now.
@@ -567,6 +593,7 @@ async fn go_on(
         })?;
         let mut prompt = prompt(&task, run, tasks_folder);
         prompt += "\nSomeone worked on this before you. Look at what is there first.\n";
+        prompt += &format!("\n{message}\n");
         return start_conversation(&workspace, run, &task, prompt, cx);
     };
     let is_asking = cx.update(|window, cx| {
@@ -580,7 +607,6 @@ async fn go_on(
             return Ok(true);
         }
         load(&panel, run, thread, false, window, cx);
-        let message = "Go on with the task.".to_owned();
         Watchers::watch(run, &panel, thread, Some(message), window, cx)?;
         anyhow::Ok(false)
     })??;
@@ -605,16 +631,12 @@ async fn discard(
         Ok(None) | Err(_) => Vec::new(),
     };
     if !files.is_empty() {
-        let mut listed = files.iter().take(LISTED_FILES).cloned().collect::<Vec<_>>();
-        if files.len() > LISTED_FILES {
-            listed.push(format!("and {} more", files.len() - LISTED_FILES));
-        }
         let question = format!("Discard the work on {}?", run.task);
         let detail = format!(
             "The branch {} and its folder will be deleted. This cannot be undone. Changed or \
              new files:\n\n{}",
             run.branch,
-            listed.join("\n")
+            listed(&files)
         );
         let answers = ["Discard Work", "Cancel"];
         let answer = cx.update(|window, cx| {

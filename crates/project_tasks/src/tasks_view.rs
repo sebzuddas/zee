@@ -719,11 +719,18 @@ impl TasksView {
                 RunState::Working => choice("Stop the Agent".into(), TaskAction::Stop),
                 _ => choice("Let the Agent Continue".into(), TaskAction::Continue),
             };
-            return vec![vec![
+            let mut choices = vec![
                 choice("Show Conversation".into(), TaskAction::Show),
                 next,
                 choice("Discard Work…".into(), TaskAction::Discard),
-            ]];
+            ];
+            if run.state == RunState::Ready {
+                choices.insert(0, choice("Accept Work".into(), TaskAction::Accept));
+            }
+            if !run.is_in_turn {
+                choices.insert(0, choice("Review…".into(), TaskAction::Review));
+            }
+            return vec![choices];
         }
         if task.context.proposed_by.is_some() {
             let (accepted, rejected) = (task.id.clone(), task.id.clone());
@@ -941,6 +948,13 @@ impl TasksView {
             RunState::Ready => Color::Success,
         };
         let (id, selector) = (task.id.clone(), task.id.clone());
+        let (action, hint) = match state {
+            RunState::Ready => (TaskAction::Review, "Review the Work"),
+            _ => (TaskAction::Show, "Show Conversation"),
+        };
+        let run = TaskRuns::global(cx).read(cx);
+        let run = run.run(self.store.read(cx).root(), &task.id);
+        let problem = run.and_then(|it| it.problem.clone()).unwrap_or_default();
         Some(
             div()
                 .id(SharedString::from(format!("agent-{id}")))
@@ -952,10 +966,10 @@ impl TasksView {
                         .color(color)
                         .single_line(),
                 )
-                .tooltip(Tooltip::text("Show Conversation"))
+                .tooltip(move |_, cx| Tooltip::with_meta(hint, None, problem.clone(), cx))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.act(TaskAction::Show, &id, window, cx);
+                    this.act(action.clone(), &id, window, cx);
                 }))
                 .into_any_element(),
         )
@@ -1091,6 +1105,33 @@ impl TasksView {
         )
     }
 
+    fn render_auto_accept(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        TaskAgents::get(cx)?;
+        let root = self.store.read(cx).root().to_path_buf();
+        let runs = TaskRuns::global(cx);
+        if runs.read(cx).run_in(&root).is_some() {
+            return None;
+        }
+        let accepts = runs.read(cx).accepts_by_itself(&root);
+        let button = Button::new("auto-accept", "Auto-Accept Work")
+            .label_size(LabelSize::Small)
+            .selected_style(ButtonStyle::Filled)
+            .toggle_state(accepts)
+            .tooltip(|_, cx| {
+                let more = "What agents finish from now on goes into your files without a \
+                            review. Work still waits for you if you changed the same files, or \
+                            if a check of its requirement fails.";
+                Tooltip::with_meta("Accept Finished Work Automatically", None, more, cx)
+            })
+            .on_click(move |_, _, cx| {
+                runs.update(cx, |runs, cx| {
+                    runs.set_accepts_by_itself(&root, !accepts, cx);
+                });
+            });
+        let button = div().debug_selector(|| "auto-accept".into()).child(button);
+        Some(button.into_any_element())
+    }
+
     fn render_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let filter = self.filter.get_or_insert_with(|| {
             let editor = cx.new(|cx| {
@@ -1183,6 +1224,7 @@ impl TasksView {
                         cx.notify();
                     })),
             )
+            .children(self.render_auto_accept(cx))
             .child(div().flex_1())
             .child(
                 div().debug_selector(|| "add-task".into()).child(

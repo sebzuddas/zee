@@ -55,6 +55,7 @@ use outside::{Address, Outside};
 use own_tools::{OwnTool, OwnTools};
 use tool_folder::ToolFolder;
 
+pub use activity::{TaskCommand, commands_of_task};
 pub use bridge::run_bridge;
 
 const ALWAYS_THESE_TYPES: &str = "always_these_types";
@@ -2238,6 +2239,7 @@ mod tests {
                 },
                 link: |_, _, _, _| {},
                 show: |_, _, _, _| Task::ready(Ok(false)),
+                check: |_, _, _, _| Task::ready(Ok(None)),
             }
             .register(cx);
         });

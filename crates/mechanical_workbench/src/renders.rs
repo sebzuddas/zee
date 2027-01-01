@@ -287,12 +287,14 @@ impl PartCanvas {
         let Some(session) = self.session(cx) else {
             return;
         };
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Save Images Here".into()),
-        });
+        };
+        let folder = self.design.read(cx).project_folder(cx);
+        let chosen = workspace::choose_paths(folder.as_deref(), options, cx);
         let (style, shots) = (self.renders.style(), self.renders.shots.clone());
         self.renders.running = Some(cx.spawn(async move |this, cx| {
             let saved: Result<_> = async {

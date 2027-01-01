@@ -498,6 +498,11 @@ impl TaskStore {
         self.relative(&self.config.folder)
     }
 
+    /// The status of work that is finished, which is the last one.
+    pub fn done_status(&self) -> Option<String> {
+        self.config.statuses.last().cloned()
+    }
+
     /// The status with a name, or else the one at its usual place.
     pub fn status_like(&self, name: &str) -> Option<String> {
         let statuses = &self.config.statuses;

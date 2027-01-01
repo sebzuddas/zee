@@ -13,7 +13,7 @@ use gpui::{
 use project_tasks::{Run, RunState, TaskRuns};
 use util::ResultExt as _;
 
-use crate::{TaskKey, git_work::Git, store_of, text_block};
+use crate::{TaskKey, accept, git_work::Git, store_of, text_block};
 
 #[derive(Default)]
 pub(crate) struct Watchers(HashMap<TaskKey, Entity<Watcher>>);
@@ -240,6 +240,7 @@ async fn end_turn(
             )
         });
         changed.await?;
+        cx.update(|cx| accept::by_itself(&root, &task, cx));
     }
     Ok(())
 }

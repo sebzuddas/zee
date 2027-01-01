@@ -445,12 +445,14 @@ impl TasksView {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
+        let options = gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("Add".into()),
-        });
+        };
+        let folder = self.store.read(cx).root().to_path_buf();
+        let chosen = workspace::choose_paths(Some(&folder), options, cx);
         let job = cx.spawn_in(window, async move |this, cx| {
             let Some(paths) = chosen.await?? else {
                 return Ok(());

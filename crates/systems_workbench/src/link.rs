@@ -19,6 +19,7 @@ use ui::prelude::*;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    evidence::measure,
     system_view::{ItemKind, SystemView},
     words::Words,
 };
@@ -27,6 +28,7 @@ pub(crate) const KEEPER: RequirementKeeper = RequirementKeeper {
     files: systems_of,
     link,
     show,
+    check,
 };
 
 fn systems_of(project: &Project, cx: &App) -> Vec<ProjectPath> {
@@ -329,6 +331,22 @@ fn show(
             return Ok(true);
         }
         Ok(false)
+    })
+}
+
+fn check(
+    project: Entity<Project>,
+    path: ProjectPath,
+    name: SharedString,
+    cx: &mut App,
+) -> Task<Result<Option<(bool, String)>>> {
+    cx.spawn(async move |cx| {
+        let system = open(&project, path, cx).await?;
+        if !system.view.is_measured(&name) {
+            return Ok(None);
+        }
+        let links = system.view.designs_of(&name).cloned().collect();
+        measure(&project, links, cx).await.map(Some)
     })
 }
 

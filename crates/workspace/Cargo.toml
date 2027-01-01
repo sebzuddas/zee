@@ -73,6 +73,12 @@ util.workspace = true
 uuid.workspace = true
 zed_actions.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSWindow", "block2"] }
+objc2-foundation.workspace = true
+
 [dev-dependencies]
 client = { workspace = true, features = ["test-support"] }
 ctor.workspace = true

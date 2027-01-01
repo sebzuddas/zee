@@ -55,6 +55,14 @@ pub struct RequirementKeeper {
         &mut Window,
         &mut gpui::Context<Workspace>,
     ) -> Task<Result<bool>>,
+    /// Measures the designs of a requirement in a file, without keeping the result.
+    /// None if it has nothing that can be measured.
+    pub check: fn(
+        Entity<Project>,
+        ProjectPath,
+        SharedString,
+        &mut App,
+    ) -> Task<Result<Option<(bool, String)>>>,
 }
 
 impl Global for RequirementKeeper {}

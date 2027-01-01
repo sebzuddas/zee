@@ -8,9 +8,10 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
+use collections::HashMap;
 use engineering_engine::AgentRequest;
 use futures::{StreamExt as _, channel::mpsc};
-use gpui::{App, AppContext as _, Entity, EventEmitter, Global};
+use gpui::{App, AppContext as _, Entity, EventEmitter, Global, Task};
 use project_tasks::TaskRuns;
 use serde::{Deserialize, Serialize};
 use settings::Measure;
@@ -266,6 +267,57 @@ pub(crate) fn read(folder: &Path, places: &[Arc<Path>]) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// A command of an agent that changed a design.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskCommand {
+    pub design: PathBuf,
+    /// With its arguments.
+    pub text: String,
+}
+
+/// What an agent did to the designs of a task, the oldest first.
+pub fn commands_of_task(project: &Path, task: &str, cx: &App) -> Task<Result<Vec<TaskCommand>>> {
+    let Some((folder, _)) = source(cx) else {
+        return Task::ready(Ok(Vec::new()));
+    };
+    let (project, task) = (Arc::<Path>::from(project), task.to_owned());
+    cx.background_spawn(async move {
+        let entries = read(&folder, std::slice::from_ref(&project))?;
+        let entries = entries.into_iter().filter(|entry| {
+            let place = entry.task.as_ref();
+            place.is_some_and(|it| it.id == task && *it.project == *project)
+        });
+        Ok(changes(entries))
+    })
+}
+
+fn changes(entries: impl Iterator<Item = Entry>) -> Vec<TaskCommand> {
+    let mut versions = HashMap::<PathBuf, u64>::default();
+    let mut commands = Vec::new();
+    for entry in entries {
+        let Some(version) = entry.version else {
+            continue;
+        };
+        // A design has the first version when it opens, and starts again with it when it
+        // is opened another time.
+        let before = versions.insert(entry.place.clone(), version).unwrap_or(1);
+        if let Event::Command {
+            command,
+            arguments,
+            problem: None,
+            ..
+        } = entry.event
+            && version > before
+        {
+            commands.push(TaskCommand {
+                design: entry.place,
+                text: format!("{command} {arguments}"),
+            });
+        }
+    }
+    commands
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +371,36 @@ mod tests {
         });
         append(folder.path(), &on_task).unwrap();
         assert_eq!(read(folder.path(), &elsewhere).unwrap(), [on_task]);
+    }
+    #[test]
+    fn test_lists_only_commands_that_changed_a_design() {
+        let entry = |place: &str, version, name: &str, problem: Option<&str>| Entry {
+            time: 1_767_100_000,
+            agent: "Codex".into(),
+            conversation: "one".into(),
+            request: 1,
+            place: place.into(),
+            version: Some(version),
+            task: None,
+            event: Event::Command {
+                command: name.into(),
+                arguments: "{}".into(),
+                problem: problem.map(Into::into),
+                files: Vec::new(),
+            },
+        };
+        let entries = [
+            entry("/plate.sc", 1, "inspect", None),
+            entry("/plate.sc", 2, "solid.box", None),
+            entry("/rail.sc", 2, "solid.hole", None),
+            entry("/plate.sc", 2, "inspect", None),
+            entry("/plate.sc", 3, "solid.fillet", Some("no edge")),
+            // It was closed and opened again.
+            entry("/plate.sc", 1, "inspect", None),
+            entry("/plate.sc", 2, "solid.move", None),
+        ];
+        let found = changes(entries.into_iter()).into_iter();
+        let found: Vec<_> = found.map(|it| it.text).collect();
+        assert_eq!(found, ["solid.box {}", "solid.hole {}", "solid.move {}"]);
     }
 }

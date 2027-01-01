@@ -1,5 +1,6 @@
 pub mod active_file_name;
 pub mod dock;
+mod file_dialog;
 pub mod history_manager;
 pub mod invalid_item_view;
 pub mod item;
@@ -31,6 +32,7 @@ pub mod workspace_error;
 mod workspace_settings;
 
 pub use dock::Panel;
+pub use file_dialog::choose_paths;
 pub use multi_workspace::{
     CloseWorkspaceSidebar, DraggedSidebar, FocusWorkspaceSidebar, MoveProjectDown,
     MoveProjectToNewWindow, MoveProjectUp, MultiWorkspace, MultiWorkspaceEvent, NewThread,
@@ -3712,6 +3714,14 @@ impl Workspace {
         self.debugger_provider.clone()
     }
 
+    /// The first folder of a local project, where a person expects its files.
+    pub fn project_folder(&self, cx: &App) -> Option<PathBuf> {
+        let project = self.project.read(cx);
+        let folder = project.visible_worktrees(cx).next()?;
+        let folder = folder.read(cx);
+        (project.is_local() && !folder.is_single_file()).then(|| folder.abs_path().to_path_buf())
+    }
+
     pub fn prompt_for_open_path(
         &mut self,
         mut path_prompt_options: PathPromptOptions,
@@ -3738,7 +3748,12 @@ impl Workspace {
                 }
                 .map(SharedString::from);
             }
-            let abs_path = cx.prompt_for_paths(path_prompt_options);
+            // A folder is usually another project, which is seldom inside this one.
+            let folder = path_prompt_options
+                .files
+                .then(|| self.project_folder(cx))
+                .flatten();
+            let abs_path = choose_paths(folder.as_deref(), path_prompt_options, cx);
 
             cx.spawn_in(window, async move |workspace, cx| {
                 let Ok(result) = abs_path.await else {

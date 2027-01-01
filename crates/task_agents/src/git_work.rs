@@ -25,6 +25,33 @@ pub(crate) struct Git {
     pub inside: PathBuf,
 }
 
+/// What happened to a file on a branch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Change {
+    Added,
+    Changed,
+    Deleted,
+}
+
+/// What a merge of a branch would do, found out without touching any file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Preview {
+    /// The commit that both sides come from.
+    pub base: String,
+    pub files: Vec<(String, Change)>,
+    /// The files that changed on both sides.
+    pub shared: Vec<String>,
+    /// Those of them that git cannot combine.
+    pub conflicts: Vec<String>,
+}
+
+/// Whose version of a file to keep that cannot be combined.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Keep {
+    Mine,
+    Agents,
+}
+
 /// A branch with a folder for one task.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Checkout {
@@ -219,10 +246,19 @@ impl Git {
         }
         let paths = without_own_files(tasks);
         let add = ["add", "--all"].map(String::from);
+        let is_merging = self.is_merging().await?;
+        if is_merging {
+            self.ensure_combined().await?;
+        }
         run(&folder, add.into_iter().chain(paths.clone())).await?;
         let commit = options.iter().copied();
         let commit = commit.chain(["commit", "--quiet", "-m", message]);
         let commit = commit.map(String::from);
+        if is_merging {
+            // Git commits a merge only as a whole.
+            run(&folder, commit).await?;
+            return Ok(true);
+        }
         // With the paths, what the person has prepared elsewhere stays as it is.
         run(&folder, commit.chain(paths)).await?;
         Ok(true)
@@ -297,6 +333,162 @@ impl Git {
             }
         }
         Ok(())
+    }
+
+    pub async fn is_merging(&self) -> Result<bool> {
+        let merging = ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"];
+        Ok(output(&self.top, merging).await?.status.success())
+    }
+
+    /// Fails if a file still has the marks of git around both of its versions.
+    async fn ensure_combined(&self) -> Result<()> {
+        let unmerged = ["diff", "--name-only", "-z", "--diff-filter=U"];
+        let unmerged = run(&self.top, unmerged).await?;
+        for file in unmerged.split_terminator('\0') {
+            let text = smol::fs::read(self.top.join(file))
+                .await
+                .unwrap_or_default();
+            let mut lines = text.split(|it| *it == b'\n');
+            if lines.any(|line| line.starts_with(b"<<<<<<< ")) {
+                bail!("{file} still has both versions in it.");
+            }
+        }
+        Ok(())
+    }
+
+    /// The names that a command lists with `-z`.
+    async fn names(&self, arguments: &[&str]) -> Result<Vec<String>> {
+        let names = run(&self.top, arguments).await?;
+        Ok(names.split_terminator('\0').map(String::from).collect())
+    }
+
+    /// What merging a branch into what is checked out here would do.
+    pub async fn preview(&self, branch: &str) -> Result<Preview> {
+        let base = run(&self.top, ["merge-base", "HEAD", branch]).await?;
+        let base = base.trim().to_owned();
+        let differ = ["diff", "--name-status", "-z", "--no-renames", &base, branch];
+        let listed = self.names(&differ).await?;
+        let files = listed.chunks_exact(2).filter_map(|pair| {
+            let [status, name] = pair else { return None };
+            let change = match status.as_str() {
+                "A" => Change::Added,
+                "D" => Change::Deleted,
+                _ => Change::Changed,
+            };
+            Some((name.clone(), change))
+        });
+        let files: Vec<_> = files.collect();
+        let here = ["diff", "--name-only", "-z", "--no-renames", &base, "HEAD"];
+        let here = self.names(&here).await?;
+        let shared = files.iter().map(|(name, _)| name);
+        let shared = shared.filter(|name| here.contains(name)).cloned().collect();
+        let merge = [
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+        ];
+        let merged = output(&self.top, merge.into_iter().chain(["HEAD", branch])).await?;
+        let conflicts = match merged.status.code() {
+            Some(0) => Vec::new(),
+            Some(1) => {
+                let listed = String::from_utf8(merged.stdout)?;
+                // The first is the tree that git made.
+                let names = listed.split_terminator('\0').skip(1);
+                let mut names: Vec<_> = names.map(String::from).collect();
+                names.dedup();
+                names
+            }
+            _ => bail!(
+                "Git said: {}",
+                String::from_utf8_lossy(&merged.stderr).trim()
+            ),
+        };
+        Ok(Preview {
+            base,
+            files,
+            shared,
+            conflicts,
+        })
+    }
+
+    /// What the person prepared for their next commit. Git merges nothing before that.
+    pub async fn staged(&self) -> Result<Vec<String>> {
+        self.names(&["diff", "--cached", "--name-only", "-z"]).await
+    }
+
+    /// The name that git has for a file of the project.
+    pub fn name_of(&self, file: &Path, project: &Path) -> Option<String> {
+        let inside = file.strip_prefix(project).ok()?;
+        Some(self.inside.join(inside).to_string_lossy().into_owned())
+    }
+
+    /// A file as it is in a commit. None if it is not there.
+    pub async fn read(&self, commit: &str, file: &str) -> Result<Option<Vec<u8>>> {
+        let object = format!("{commit}:{file}");
+        let known = output(&self.top, ["cat-file", "-e", &object]).await?;
+        if !known.status.success() {
+            return Ok(None);
+        }
+        let read = output(&self.top, ["cat-file", "blob", &object]).await?;
+        anyhow::ensure!(read.status.success(), "Git could not read {file}.");
+        Ok(Some(read.stdout))
+    }
+
+    /// Merges a branch. Afterwards nothing is half done, even if it fails.
+    pub async fn merge(&self, branch: &str, message: &str, with_hooks: bool) -> Result<()> {
+        let mut merge: Vec<&str> = match with_hooks {
+            true => Vec::new(),
+            false => WITHOUT_HOOKS.into(),
+        };
+        merge.extend(["merge", "--quiet", "--no-ff", "-m", message, branch]);
+        let merged = run(&self.top, merge).await;
+        if merged.is_err() && self.is_merging().await? {
+            run(&self.top, ["merge", "--abort"]).await?;
+        }
+        merged.map(|_| ())
+    }
+
+    /// Brings another commit into this folder of an agent, where nobody else works.
+    /// True if it could be committed. Otherwise some files have both versions in them,
+    /// and the agent has to combine those.
+    pub async fn bring_in(
+        &self,
+        commit: &str,
+        message: &str,
+        keep: &[(String, Keep)],
+    ) -> Result<bool> {
+        let mut merge: Vec<&str> = WITHOUT_HOOKS.into();
+        merge.extend(["merge", "--quiet", "--no-ff", "--no-commit", commit]);
+        let merged = output(&self.top, merge).await?;
+        if !self.is_merging().await? {
+            anyhow::ensure!(
+                merged.status.success(),
+                "Git said: {}",
+                String::from_utf8_lossy(&merged.stderr).trim()
+            );
+            return Ok(true);
+        }
+        for (file, keep) in keep {
+            let commit = match keep {
+                Keep::Mine => commit,
+                Keep::Agents => "HEAD",
+            };
+            match self.read(commit, file).await? {
+                Some(_) => run(&self.top, ["checkout", "--quiet", commit, "--", file]).await?,
+                // That side deleted it.
+                None => run(&self.top, ["rm", "--quiet", "--force", "--", file]).await?,
+            };
+        }
+        let unmerged = ["diff", "--name-only", "-z", "--diff-filter=U"];
+        if !self.names(&unmerged).await?.is_empty() {
+            return Ok(false);
+        }
+        let mut finish: Vec<&str> = WITHOUT_HOOKS.into();
+        finish.extend(["commit", "--quiet", "-m", message]);
+        run(&self.top, finish).await?;
+        Ok(true)
     }
 
     /// The files that differ from a commit, committed or not.
@@ -484,6 +676,111 @@ mod tests {
             let error = git.check_out("task-1", &root.join("worktrees")).await;
             let error = error.unwrap_err().to_string();
             assert_eq!(error, "Nothing is committed in this project yet.");
+        });
+    }
+
+    /// A task that changed `a.txt`, and the folder of its agent.
+    async fn work(folder: &Folder, git: &Git) -> (Checkout, Git) {
+        let checkout = git.check_out("task-1", &folder.folders).await.unwrap();
+        let agents = Git::of(&checkout.folder).await.unwrap().unwrap();
+        (checkout, agents)
+    }
+
+    #[test]
+    fn merges_in_one_commit_without_touching_other_work() {
+        smol::block_on(async {
+            let (folder, git) = project().await;
+            let (checkout, agents) = work(&folder, &git).await;
+            std::fs::write(checkout.folder.join("a.txt"), "by the agent\n").unwrap();
+            std::fs::write(checkout.folder.join("new.sc"), [0, 1, 2]).unwrap();
+            agents.commit_for_agent("Work", TASKS).await.unwrap();
+            std::fs::write(folder.project.join("b.txt"), "mine\n").unwrap();
+            git.commit("Mine", TASKS).await.unwrap();
+            std::fs::write(folder.project.join("b.txt"), "not ready\n").unwrap();
+
+            let preview = git.preview("task-1").await.unwrap();
+            let files = [
+                ("a.txt".to_owned(), Change::Changed),
+                ("new.sc".to_owned(), Change::Added),
+            ];
+            assert_eq!(preview.files, files);
+            assert!(preview.shared.is_empty() && preview.conflicts.is_empty());
+            let old = git.read(&preview.base, "a.txt").await.unwrap();
+            assert_eq!(old.as_deref(), Some("one\n".as_bytes()));
+            assert_eq!(git.read(&preview.base, "new.sc").await.unwrap(), None);
+
+            git.merge("task-1", "TASK-1: Work", true).await.unwrap();
+            let read = |name: &str| std::fs::read_to_string(folder.project.join(name)).unwrap();
+            assert_eq!(read("a.txt"), "by the agent\n");
+            assert_eq!(read("b.txt"), "not ready\n");
+            let log = ["log", "--first-parent", "--format=%s", "-2"];
+            let log = run(&folder.project, log).await.unwrap();
+            assert_eq!(log, "TASK-1: Work\nMine\n");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_merge_that_a_hook_refuses_leaves_nothing_behind() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        smol::block_on(async {
+            let (folder, git) = project().await;
+            let (checkout, agents) = work(&folder, &git).await;
+            std::fs::write(checkout.folder.join("a.txt"), "by the agent\n").unwrap();
+            agents.commit_for_agent("Work", TASKS).await.unwrap();
+            let hook = folder.project.join(".git/hooks/pre-merge-commit");
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            std::fs::write(&hook, "#!/bin/sh\necho no good >&2\nexit 1\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let refused = git.merge("task-1", "Work", true).await.unwrap_err();
+            assert!(refused.to_string().contains("no good"), "{refused}");
+            assert!(git.uncommitted(TASKS).await.unwrap().is_empty());
+            let text = std::fs::read_to_string(folder.project.join("a.txt")).unwrap();
+            assert_eq!(text, "one\n");
+            git.merge("task-1", "Work", false).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn both_versions_are_combined_in_the_folder_of_the_agent() {
+        smol::block_on(async {
+            let (folder, git) = project().await;
+            std::fs::write(folder.project.join("part.sc"), [0, 1]).unwrap();
+            git.commit("Part", TASKS).await.unwrap();
+            let (checkout, agents) = work(&folder, &git).await;
+            std::fs::write(checkout.folder.join("a.txt"), "by the agent\n").unwrap();
+            std::fs::write(checkout.folder.join("part.sc"), [0, 2]).unwrap();
+            agents.commit_for_agent("Work", TASKS).await.unwrap();
+            std::fs::write(folder.project.join("a.txt"), "mine\n").unwrap();
+            std::fs::write(folder.project.join("part.sc"), [0, 3]).unwrap();
+            git.commit("Mine", TASKS).await.unwrap();
+
+            let preview = git.preview("task-1").await.unwrap();
+            assert_eq!(preview.conflicts, ["a.txt", "part.sc"]);
+            assert_eq!(preview.shared, ["a.txt", "part.sc"]);
+            // Nothing of it is left half done here.
+            git.merge("task-1", "Work", true).await.unwrap_err();
+            assert!(git.uncommitted(TASKS).await.unwrap().is_empty());
+
+            let head = git.head().await.unwrap().unwrap();
+            let keep = [("part.sc".to_owned(), Keep::Mine)];
+            assert!(!agents.bring_in(&head, "Combine", &keep).await.unwrap());
+            let refused = agents.commit_for_agent("Combine", TASKS).await;
+            let refused = refused.unwrap_err().to_string();
+            assert_eq!(refused, "a.txt still has both versions in it.");
+            std::fs::write(checkout.folder.join("a.txt"), "both\n").unwrap();
+            assert!(agents.commit_for_agent("Combine", TASKS).await.unwrap());
+
+            let preview = git.preview("task-1").await.unwrap();
+            assert!(preview.conflicts.is_empty());
+            assert_eq!(preview.files, [("a.txt".to_owned(), Change::Changed)]);
+            git.merge("task-1", "Work", true).await.unwrap();
+            assert_eq!(
+                std::fs::read(folder.project.join("part.sc")).unwrap(),
+                [0, 3]
+            );
         });
     }
 }

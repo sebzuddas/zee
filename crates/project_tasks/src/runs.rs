@@ -2,7 +2,7 @@
 //! [`TaskAgents`], so that tasks also work without agents.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -99,6 +99,9 @@ pub struct Queue {
 struct Saved {
     runs: Vec<Run>,
     queues: BTreeMap<PathBuf, Queue>,
+    /// Projects that take in finished work without a review.
+    #[serde(default)]
+    auto_accept: BTreeSet<PathBuf>,
 }
 
 /// The work of agents in all projects. The folders are on this computer, so this is
@@ -268,6 +271,19 @@ impl TaskRuns {
         self.changed(cx);
     }
 
+    /// Whether finished work goes into the project without a review.
+    pub fn accepts_by_itself(&self, root: &Path) -> bool {
+        self.saved.auto_accept.contains(root)
+    }
+
+    pub fn set_accepts_by_itself(&mut self, root: &Path, accepts: bool, cx: &mut Context<Self>) {
+        match accepts {
+            true => self.saved.auto_accept.insert(root.to_path_buf()),
+            false => self.saved.auto_accept.remove(root),
+        };
+        self.changed(cx);
+    }
+
     /// How many tasks agents work on now.
     pub fn working(&self) -> usize {
         let runs = self.saved.runs.iter();
@@ -286,6 +302,12 @@ pub enum TaskAction {
     Stop,
     Continue,
     Discard,
+    /// Shows what the agent changed.
+    Review,
+    /// Takes the work into the files of the person.
+    Accept,
+    /// Lets the agent go on, with what the person wants changed.
+    SendBack(String),
 }
 
 /// Brings agents to the tasks.

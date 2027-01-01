@@ -1822,6 +1822,19 @@ mod tests {
             let result = it.result_of("R-1").unwrap();
             status(it, "R-1") == Status::Failed && result.note.contains("not at least 40")
         });
+
+        // A review asks for the same without a tab, and keeps no result.
+        let mut check = |name: &'static str| {
+            let canvas = system.canvas.clone();
+            system.cx.update(|_, cx| {
+                let design = canvas.read(cx).design.read(cx);
+                let (project, path) = (design.project().clone(), design.project_path().clone());
+                (crate::link::KEEPER.check)(project, path, name.into(), cx)
+            })
+        };
+        let (passed, note) = check("R-1").await.unwrap().unwrap();
+        assert!(!passed && note.contains("not at least 40"), "{note}");
+        assert_eq!(check("N-1").await.unwrap(), None);
     }
 
     #[gpui::test]
